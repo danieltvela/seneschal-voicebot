@@ -127,8 +127,8 @@ fi
 # (las dos GPU) servido como "gemma4" en :8007. nemotron-asr (STT) comparte
 # la GPU primaria y magpie-tts (TTS) la secundaria, así que el LLM reserva
 # solo el 85 % de cada tarjeta (GEMMA4_GPU_MEMORY_UTILIZATION=0.85).
-export LLM_MODEL="${LLM_MODEL:-gemma4}"
-export LLM_URL="${LLM_URL:-http://127.0.0.1:8007}"
+export LLM_MODEL="${LLM_MODEL:-tesla-model}"
+export LLM_URL="${LLM_URL:-http://127.0.0.1:8005}"
 if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${LLM_URL}/v1/models" >/dev/null 2>&1; then
     echo "LLM: ${LLM_MODEL} en ${LLM_URL}"
 else

@@ -344,7 +344,7 @@ services:
       - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
       - ./gemma4/google-gemma-4-31B-it-interleaved.jinja:/templates/google-gemma-4-31B-it-interleaved.jinja:ro
     ports:
-      - "8007:8000"
+      - "8005:8000"
     deploy:
       resources:
         reservations:
@@ -360,7 +360,7 @@ services:
       start_period: 600s
     command: >
       nvidia/gemma-4-31B-it-NVFP4
-      --served-model-name gemma4
+      --served-model-name tesla-model
       --host 0.0.0.0
       --port 8000
       --tensor-parallel-size 2
