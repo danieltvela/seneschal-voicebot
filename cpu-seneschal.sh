@@ -37,13 +37,35 @@ command -v cargo >/dev/null 2>&1 || missing+=("cargo (rustup: https://rustup.rs)
 command -v cmake >/dev/null 2>&1 || missing+=("cmake")
 command -v g++   >/dev/null 2>&1 || missing+=("g++ (build-essential)")
 
-PKGCONFIG="$(command -v pkg-config || command -v pkgconf || true)"
+# openssl-sys 0.9.x (sqlx/reqwest native-tls) solo soporta OpenSSL 1.x/3.x.
+# Homebrew en Linux coloca su pkg-config antes en PATH y, si tiene openssl@4,
+# `pkg-config openssl` devuelve 4.x y la build aborta con un error de versión.
+# Preferimos el pkg-config del sistema (libssl-dev 3.x) cuando existe.
+if [[ -x /usr/bin/pkg-config ]]; then
+    PKGCONFIG=/usr/bin/pkg-config
+else
+    PKGCONFIG="$(command -v pkg-config || command -v pkgconf || true)"
+fi
 if [[ -z "$PKGCONFIG" ]]; then
     missing+=("pkg-config")
 else
-    # openssl-sys (sqlx/reqwest native-tls) y alsa-sys (cpal) se localizan vía pkg-config
-    "$PKGCONFIG" --exists openssl 2>/dev/null || missing+=("libssl-dev")
-    "$PKGCONFIG" --exists alsa    2>/dev/null || missing+=("libasound2-dev")
+    if "$PKGCONFIG" --exists openssl 2>/dev/null; then
+        # openssl-sys aborta con OpenSSL >= 4: "only compatible ... 1.0.2 through 1.1.1, or 3"
+        openssl_version="$("$PKGCONFIG" --modversion openssl 2>/dev/null)"
+        if [[ -n "$openssl_version" ]] && (( ${openssl_version%%.*} > 3 )); then
+            echo "OpenSSL ${openssl_version} no es compatible con openssl-sys 0.9.x (máx. 3.x)." >&2
+            echo "Usa el OpenSSL del sistema (libssl-dev 3.x), no el de Homebrew (openssl@4)." >&2
+            exit 1
+        fi
+        # Fija las rutas del sistema para que cargo no vuelva a resolver el de Homebrew.
+        export OPENSSL_LIB_DIR="$("$PKGCONFIG" --variable=libdir openssl)"
+        export OPENSSL_INCLUDE_DIR="$("$PKGCONFIG" --variable=includedir openssl)"
+    else
+        missing+=("libssl-dev")
+    fi
+    # alsa-sys (cpal) también se localiza vía pkg-config
+    "$PKGCONFIG" --exists alsa 2>/dev/null || missing+=("libasound2-dev")
+    export PKG_CONFIG="$PKGCONFIG"
 fi
 
 # bindgen (espeak-rs-sys, que compila espeak-ng embebido para Kokoro) necesita libclang

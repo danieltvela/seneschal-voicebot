@@ -4,6 +4,10 @@
 # Diferencias frente a macOS:
 #   - Los features `speech` (SFSpeechRecognizer) y `avspeech` (AVSpeechSynthesizer)
 #     son exclusivos de macOS y NO se compilan aquí.
+#   - LLM: perfil `nvidia` de docker/docker-compose.yml: vllm-gemma4-31b-nvfp4
+#     sirve "gemma4" en :8007 con TP=2 (las dos GPU). El STT ocupa la GPU
+#     primaria y el TTS la secundaria, dentro de la VRAM que el LLM deja libre
+#     (GEMMA4_GPU_MEMORY_UTILIZATION=0.85 por GPU).
 #   - STT: provider `openai` contra un servicio remoto OpenAI-compatible. Se
 #     prefiere nemotron-asr (NeMo-Speech.cpp, Nemotron 3.5 ASR, :8026; issue #21)
 #     y se cae a seneschal-asr (vLLM Qwen3-ASR, :8024) si el primero no responde.
@@ -33,13 +37,35 @@ command -v cargo >/dev/null 2>&1 || missing+=("cargo (rustup: https://rustup.rs)
 command -v cmake >/dev/null 2>&1 || missing+=("cmake")
 command -v g++   >/dev/null 2>&1 || missing+=("g++ (build-essential)")
 
-PKGCONFIG="$(command -v pkg-config || command -v pkgconf || true)"
+# openssl-sys 0.9.x (sqlx/reqwest native-tls) solo soporta OpenSSL 1.x/3.x.
+# Homebrew en Linux coloca su pkg-config antes en PATH y, si tiene openssl@4,
+# `pkg-config openssl` devuelve 4.x y la build aborta con un error de versión.
+# Preferimos el pkg-config del sistema (libssl-dev 3.x) cuando existe.
+if [[ -x /usr/bin/pkg-config ]]; then
+    PKGCONFIG=/usr/bin/pkg-config
+else
+    PKGCONFIG="$(command -v pkg-config || command -v pkgconf || true)"
+fi
 if [[ -z "$PKGCONFIG" ]]; then
     missing+=("pkg-config")
 else
-    # openssl-sys (sqlx/reqwest native-tls) y alsa-sys (cpal) se localizan vía pkg-config
-    "$PKGCONFIG" --exists openssl 2>/dev/null || missing+=("libssl-dev")
-    "$PKGCONFIG" --exists alsa    2>/dev/null || missing+=("libasound2-dev")
+    if "$PKGCONFIG" --exists openssl 2>/dev/null; then
+        # openssl-sys aborta con OpenSSL >= 4: "only compatible ... 1.0.2 through 1.1.1, or 3"
+        openssl_version="$("$PKGCONFIG" --modversion openssl 2>/dev/null)"
+        if [[ -n "$openssl_version" ]] && (( ${openssl_version%%.*} > 3 )); then
+            echo "OpenSSL ${openssl_version} no es compatible con openssl-sys 0.9.x (máx. 3.x)." >&2
+            echo "Usa el OpenSSL del sistema (libssl-dev 3.x), no el de Homebrew (openssl@4)." >&2
+            exit 1
+        fi
+        # Fija las rutas del sistema para que cargo no vuelva a resolver el de Homebrew.
+        export OPENSSL_LIB_DIR="$("$PKGCONFIG" --variable=libdir openssl)"
+        export OPENSSL_INCLUDE_DIR="$("$PKGCONFIG" --variable=includedir openssl)"
+    else
+        missing+=("libssl-dev")
+    fi
+    # alsa-sys (cpal) también se localiza vía pkg-config
+    "$PKGCONFIG" --exists alsa 2>/dev/null || missing+=("libasound2-dev")
+    export PKG_CONFIG="$PKGCONFIG"
 fi
 
 # bindgen (espeak-rs-sys, que compila espeak-ng embebido para Kokoro) necesita libclang
@@ -59,6 +85,20 @@ if ((${#missing[@]} > 0)); then
     echo "Instálalas con:" >&2
     echo "  sudo apt-get install -y pkg-config libssl-dev libasound2-dev libclang-dev cmake build-essential" >&2
     exit 1
+fi
+
+# --- LLM
+# Perfil `nvidia` de docker/docker-compose.yml: Gemma 4 31B NVFP4 en TP=2
+# (las dos GPU) servido como "gemma4" en :8007. nemotron-asr (STT) comparte
+# la GPU primaria y magpie-tts (TTS) la secundaria, así que el LLM reserva
+# solo el 85 % de cada tarjeta (GEMMA4_GPU_MEMORY_UTILIZATION=0.85).
+export LLM_MODEL="${LLM_MODEL:-gemma4}"
+export LLM_URL="${LLM_URL:-http://127.0.0.1:8007}"
+if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${LLM_URL}/v1/models" >/dev/null 2>&1; then
+    echo "LLM: ${LLM_MODEL} en ${LLM_URL}"
+else
+    echo "LLM: no responde en ${LLM_URL}/v1/models; se reintentará en el runtime" >&2
+    echo "LLM: revisa 'docker compose --profile nvidia logs vllm-gemma4-31b-nvfp4'" >&2
 fi
 
 # ── Voz (STT + TTS) — DOS servicios NeMo independientes ──────────────────────
@@ -96,7 +136,7 @@ if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${OPENAI_TTS_URL}/v1/model
     export OPENAI_TTS_URL
     # OJO bug abierto en nemo: los nombres de voz no corresponden con las voces
     # reales (p.ej. "Sofia" suena como el hablante Jason). Ver issue.
-    export OPENAI_TTS_VOICE="${OPENAI_TTS_VOICE:-Sofia}"
+    export OPENAI_TTS_VOICE="${OPENAI_TTS_VOICE:-Aria}"
     # MagpieTTS exige un language_code real: "auto" -> "Auto" devuelve 400.
     export OPENAI_TTS_LANGUAGE="${OPENAI_TTS_LANGUAGE:-es-ES}"
     # NanoCodec emite 22050 Hz; sin esto el audio suena ~9% rápido.

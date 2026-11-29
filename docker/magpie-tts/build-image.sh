@@ -89,8 +89,8 @@ docker build -f "$BUILD_DIR/docker/converter.Dockerfile" \
 
 if [ "${PUSH:-0}" = "1" ]; then
   echo ">> Publicando en ${REGISTRY}/$(basename "${IMAGE%%:*}")"
-  docker tag "$IMAGE" "${REGISTRY}/$(basename "${IMAGE%%:*}")${IMAGE##*:}"
-  docker push "${REGISTRY}/$(basename "${IMAGE%%:*}")${IMAGE##*:}"
+  docker tag "$IMAGE" "${REGISTRY}/$(basename "${IMAGE%%:*}"):${IMAGE##*:}"
+  docker push "${REGISTRY}/$(basename "${IMAGE%%:*}"):${IMAGE##*:}"
 fi
 
 echo ">> Listo: $IMAGE"

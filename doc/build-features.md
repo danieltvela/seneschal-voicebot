@@ -53,7 +53,7 @@ most free VRAM; `VAD_GPU`, `PARAKEET_GPU` and `TTS_GPU` pin a model to a device
 index or to `cpu`. Whisper follows whisper.cpp's default device (GPU 0 of the
 visible devices) — use `CUDA_VISIBLE_DEVICES` to reorder devices for it. The
 runtime Nemotron ASR and Magpie TTS services are pinned separately in Docker
-(`GPU_SECONDARY`).
+(`GPU_PRIMARY` for ASR and `GPU_SECONDARY` for TTS in the `nvidia` profile).
 
 ```bash
 # Build with CUDA on a Linux/NVIDIA host
@@ -65,8 +65,9 @@ SENECHAL_CUDA=1 ./linux-seneschal.sh   # opt-in CUDA build via the launcher
 ```
 
 Device indices refer to the devices visible to the process (after
-`CUDA_VISIBLE_DEVICES` filtering). The external LLM server is pinned separately
-(e.g. `CUDA_VISIBLE_DEVICES=1 vllm serve ...`).
+`CUDA_VISIBLE_DEVICES` filtering). The external LLM server is pinned
+separately: the `nvidia` profile's Gemma 4 spans both GPUs with TP=2, while
+the `qwen` profile's Qwen3.8 uses `GPU_PRIMARY`.
 
 ## Build commands
 

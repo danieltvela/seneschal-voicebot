@@ -14,17 +14,22 @@ The file defines **two vendor profiles**:
 | Profile  | Model family | LLM | STT | TTS |
 |----------|--------------|-----|-----|-----|
 | `qwen`   | Qwen         | Qwen3.8-Flash-Next FP4 (TP=1) | Qwen3-ASR 1.7B (`qwen-asr`) | Qwen3-TTS 1.7B Base (`qwen-tts`) |
-| `nvidia` | NVIDIA       | Nemotron 3.5 Super VL 120B-A12B NVFP4 (TP=1) | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-asr`) | Magpie TTS Multilingual 357M (`magpie-tts`) |
+| `nvidia` | NVIDIA       | Gemma 4 31B IT NVFP4 (TP=2) | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-asr`) | Magpie TTS Multilingual 357M (`magpie-tts`) |
 
-Start one profile at a time. Both profiles are complete stacks: the LLM runs on
-the primary GPU and the STT/TTS services share the secondary GPU. Their LLM
-ports differ (`8005` for qwen, `8007` for nvidia), but both publish TTS on
-`8025`, so they cannot run simultaneously.
+Start one profile at a time. Both profiles are complete stacks, but they use
+the GPUs differently. In `qwen` the LLM runs on the primary GPU and the
+STT/TTS services share the secondary GPU. In `nvidia` the LLM spans **both**
+GPUs with TP=2, and each voice service owns one GPU: STT the primary, TTS the
+secondary. The LLM caps itself at 0.85 of each card so the voice services fit
+in the remaining ~14 GiB. Their LLM ports differ (`8005` for qwen, `8007` for
+nvidia), but both publish TTS on `8025`, so they cannot run simultaneously.
 
-> The qwen LLM is an NVIDIA FP4 quantization of a Qwen model. It is grouped
+> The Gemma 4 checkpoint is NVIDIA's FP4 quantization of a Google model, and
+> the Qwen3.8 checkpoint is NVIDIA's quantization of a Qwen model. The former
+> is grouped under `nvidia` because NVIDIA publishes it; the latter stays
 > under `qwen` because the model family is Qwen. NVIDIA-quantized checkpoints
-> of other families (GLM, Gemma) and the image-generation services from the
-> source file are intentionally **not** included.
+> of other families (GLM) and the image-generation services from the source
+> file are intentionally **not** included.
 
 ## Layout
 
@@ -34,6 +39,8 @@ docker/
 ├── .env.example                # configuration template (safe to commit)
 ├── .gitignore                  # ignores .env
 ├── README.md
+├── gemma4/
+│   └── google-gemma-4-31B-it-interleaved.jinja  # canonical Gemma 4 chat template
 ├── magpie-tts/
 │   ├── build-image.sh          # builds the NeMo-Speech.cpp image (TTS + ASR)
 │   ├── download-weights.sh     # downloads Magpie TTS weights
@@ -87,7 +94,6 @@ Model directories (absolute paths on the Docker host):
 | `QWEN38_MODEL_DIR` | `qwen38-flash-next-fp4-local` |
 | `QWEN_ASR_MODEL_DIR` | `qwen-asr` |
 | `QWEN_TTS_MODEL_DIR` | `qwen-tts` |
-| `NEMOTRON_VL_MODEL_DIR` | `nemotron-super-vl-120b-nvfp4-tp1` |
 | `NEMOTRON_ASR_MODEL_DIR` | `nemotron-asr` |
 | `MAGPIE_TTS_MODEL_DIR` | `magpie-tts` |
 
@@ -111,8 +117,9 @@ Other settings:
 | Variable | Default | Purpose |
 |---|---|---|
 | `HF_TOKEN` | empty | Hugging Face token for gated/private repos. Optional when checkpoints are already on disk. |
-| `GPU_PRIMARY` | `0` | Primary GPU: the LLM (`qwen38-flash-next-fp4-local` or `nemotron-super-vl-120b-nvfp4-tp1`). |
-| `GPU_SECONDARY` | `1` | Secondary GPU: the STT/TTS services (`qwen-asr`, `qwen-tts`, `nemotron-asr`, `magpie-tts`). |
+| `GPU_PRIMARY` | `0` | Primary GPU: the qwen LLM; in `nvidia`, `nemotron-asr` and the first Gemma 4 TP=2 shard. |
+| `GPU_SECONDARY` | `1` | Secondary GPU: `qwen-asr`/`qwen-tts`; in `nvidia`, `magpie-tts` and the second Gemma 4 TP=2 shard. |
+| `GEMMA4_GPU_MEMORY_UTILIZATION` | `0.85` | Per-GPU VRAM cap for the Gemma 4 LLM (TP=2). Leaves ~14 GiB on each 96 GiB card for the co-located voice service; raise towards `0.90` for more KV cache. |
 | `MAGPIE_TTS_IMAGE` | `magpie-tts:latest` | Local image or registry copy used by `magpie-tts` and `nemotron-asr`. |
 | `NEMOTRON_ASR_RNNT_RIGHT_CONTEXT` | `1` | Nemotron RNNT streaming chunk: `1`=160 ms; `0`, `3`, `6`, `13` map to 80, 320, 560, 1120 ms. |
 
@@ -130,9 +137,11 @@ set +a
 
 - Linux host with Docker Engine and Docker Compose v2.
 - NVIDIA driver + `nvidia-container-toolkit` (`runtime: nvidia`).
-- Two NVIDIA GPUs: the LLM runs on `GPU_PRIMARY` and the voice services share
-  `GPU_SECONDARY` (the recipes were tuned on 2x RTX PRO 6000 Blackwell 96 GB).
-  Override `GPU_PRIMARY` / `GPU_SECONDARY` if your indices differ.
+- Two NVIDIA GPUs. In `qwen` the LLM runs on `GPU_PRIMARY` and the voice
+  services share `GPU_SECONDARY`; in `nvidia` the LLM spans both GPUs with
+  TP=2, with STT on `GPU_PRIMARY` and TTS on `GPU_SECONDARY` (the recipes
+  were tuned on 2x RTX PRO 6000 Blackwell 96 GB). Override `GPU_PRIMARY` /
+  `GPU_SECONDARY` if your indices differ.
 - Model weights pre-downloaded on the host. The containers mount them
   read-only and do **not** download at runtime.
 - Optional: a Hugging Face token in `HF_TOKEN` for gated repositories.
@@ -145,8 +154,12 @@ With `.env` loaded (`set -a; . ./.env; set +a`):
 HF_HUB_DISABLE_XET=1 hf download nvidia/Qwen3.8-Flash-Next-FP4-Local \
   --local-dir "$QWEN38_MODEL_DIR"
 
-HF_HUB_DISABLE_XET=1 hf download nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 \
-  --local-dir "$NEMOTRON_VL_MODEL_DIR"
+# nvidia profile: the LLM and its MTP assistant are loaded by repo id from
+# the mounted HF cache.
+HF_HUB_DISABLE_XET=1 hf download nvidia/gemma-4-31B-it-NVFP4 \
+  --cache-dir "$HF_CACHE_DIR"
+HF_HUB_DISABLE_XET=1 hf download google/gemma-4-31B-it-assistant \
+  --cache-dir "$HF_CACHE_DIR"
 ```
 
 The `hf` CLI uses `HF_TOKEN` from the environment when it is set.
@@ -207,8 +220,8 @@ run without it. If the container restart-loops with
 | `qwen38-flash-next-fp4-local` | `qwen` | LLM (TP=1) | 8005 | `GPU_PRIMARY` | ~0.96 of that GPU |
 | `qwen-asr` | `qwen` | STT | 8024 | `GPU_SECONDARY` | 0.15 |
 | `qwen-tts` | `qwen` | TTS | 8025 | `GPU_SECONDARY` | 0.09 + 0.06 |
-| `nemotron-super-vl-120b-nvfp4-tp1` | `nvidia` | LLM (TP=1) | 8007 | `GPU_PRIMARY` | 0.96 |
-| `nemotron-asr` | `nvidia` | STT | 8026 | `GPU_SECONDARY` | small |
+| `vllm-gemma4-31b-nvfp4` | `nvidia` | LLM (TP=2) | 8007 | `GPU_PRIMARY` + `GPU_SECONDARY` | 0.85 of each GPU |
+| `nemotron-asr` | `nvidia` | STT | 8026 | `GPU_PRIMARY` | small |
 | `magpie-tts` | `nvidia` | TTS | 8025 | `GPU_SECONDARY` | small |
 
 ### What can run together
@@ -217,17 +230,17 @@ run without it. If the container restart-loops with
   ~0.96 of `GPU_PRIMARY`; `qwen-asr` (0.15) and `qwen-tts` (0.09 + 0.06) share
   `GPU_SECONDARY`. Start the whole profile with one command:
   `docker compose --profile qwen up -d`.
-- **nvidia:** the complete stack is designed to run together. The LLM reserves
-  ~0.96 of `GPU_PRIMARY`; `nemotron-asr` and `magpie-tts` share
-  `GPU_SECONDARY`. Start the whole profile with one command:
+- **nvidia:** the complete stack is designed to run together. The LLM takes
+  0.85 of **each** GPU (TP=2); `nemotron-asr` sits on `GPU_PRIMARY` and
+  `magpie-tts` on `GPU_SECONDARY`, inside the ~14 GiB each card has left.
+  Start the whole profile with one command:
   `docker compose --profile nvidia up -d`.
 
-Both profiles are complete stacks and can be started at once:
-
-```bash
-docker compose --profile qwen   up -d
-docker compose --profile nvidia up -d
-```
+The two profiles are **mutually exclusive** and cannot be started at once:
+in `qwen` the LLM reserves ~0.96 of `GPU_PRIMARY`, while in `nvidia` it
+reserves 0.85 of both GPUs; on top of that, both TTS services publish host
+port `8025`. Start one, then `docker compose --profile <name> down` before
+switching to the other.
 
 ## Quick start: Qwen profile
 
@@ -282,7 +295,7 @@ curl -s -X POST http://localhost:8025/v1/audio/speech \
 ```bash
 cd docker
 
-# LLM on GPU_PRIMARY; ASR + TTS on GPU_SECONDARY.
+# LLM on both GPUs (TP=2); ASR on GPU_PRIMARY and TTS on GPU_SECONDARY.
 docker compose --profile nvidia up -d
 
 docker compose ps
@@ -296,7 +309,7 @@ Chat request (thinking is enabled by default, allow generous `max_tokens`):
 ```bash
 curl -s http://localhost:8007/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"nemotron-3.5-super-vl-tp1","max_tokens":2048,
+  -d '{"model":"gemma4","max_tokens":2048,
        "messages":[{"role":"user","content":"hello"}]}' \
   | jq -r .choices[0].message.content
 ```
@@ -349,7 +362,7 @@ OPENAI_TTS_SAMPLE_RATE=24000
 ```dotenv
 # LLM
 LLM_URL=http://127.0.0.1:8007
-LLM_MODEL=nemotron-3.5-super-vl-tp1
+LLM_MODEL=gemma4
 
 # STT (Nemotron 3.5 realtime WebSocket)
 STT_URL=http://localhost:8026
@@ -398,12 +411,13 @@ docker compose logs <llm-service> 2>&1 \
 ## Migrating from the previous stack
 
 Container names mostly match the old stack. `qwen-asr` and `qwen-tts` replace
-the old `seneschal-asr` and `seneschal-tts`. The TP=2 variants
-`qwen38-flash-next-fp4-local-tp2` and `nemotron-super-vl-120b-nvfp4` were
-removed: the LLM now uses a single GPU and the voice services use the other.
-The old stack and this stack cannot run at the same time.
-Stop the old services before starting these. Set `OLD_STACK_DIR` to the
-directory that contains the previous compose file:
+the old `seneschal-asr` and `seneschal-tts`. The TP=2 variant
+`qwen38-flash-next-fp4-local-tp2` was removed (the qwen LLM now uses a single
+GPU and the voice services use the other), and `nemotron-super-vl-120b-nvfp4*`
+was replaced by `vllm-gemma4-31b-nvfp4`: the nvidia LLM now spans both GPUs
+with TP=2, with one voice service per GPU. The old stack and this stack cannot
+run at the same time. Stop the old services before starting these. Set
+`OLD_STACK_DIR` to the directory that contains the previous compose file:
 
 ```bash
 cd "$OLD_STACK_DIR"
@@ -431,12 +445,26 @@ from the old `docker-compose.yml`. This repository does not modify that file.
 - **`qwen-tts` voices:** the Base checkpoint has no presets. Register a voice
   with `POST /v1/audio/voices` (the `consent` field is required) and set
   `OPENAI_TTS_VOICE` to that registered name.
+- **Gemma 4 assets:** `vllm-gemma4-31b-nvfp4` loads both
+  `nvidia/gemma-4-31B-it-NVFP4` and the MTP assistant
+  `google/gemma-4-31B-it-assistant` by repo id from `HF_CACHE_DIR`, so both
+  must be pre-downloaded there. The canonical chat template is vendored in
+  `docker/gemma4/` and mounted read-only.
+- **Gemma 4 VRAM:** `GEMMA4_GPU_MEMORY_UTILIZATION=0.85` is a per-GPU cap
+  because TP=2 spans both cards. It leaves ~14 GiB free on each 96 GiB GPU for
+  `nemotron-asr` or `magpie-tts`; the source recipe lists 0.35 as its minimum
+  for a reduced-VRAM run. Measured on 2x RTX PRO 6000: 81.3 GiB reserved per
+  card, ~1.6 GiB for ASR, ~1.8 GiB for TTS, ~12.5 GiB still free.
+- **Gemma 4 TP=2:** the service passes `--disable-custom-all-reduce`. vLLM's
+  custom all-reduce kernel fails to capture on the RTX PRO 6000
+  (`custom_all_reduce.cuh:164 'invalid argument'`), so TP=2 uses NCCL over
+  PCIe instead.
 - **Host RAM:** the Qwen3.8 runtime keeps its PLE table in host RAM (~27 GiB).
   Check `free -g` before starting it. To move the table to disk, set
   `VLLM_PLE_TABLE_MEMORY=disk` and `B12X_DISK_BACKEND=io_uring`.
 - **First start:** LLM services can take minutes to tens of minutes (JIT
-  compilation + up to ~96 GiB of weights). Health checks use generous
-  `start_period` values.
+  compilation plus ~96 GiB of weights for Qwen3.8 or ~30 GiB for Gemma 4).
+  Health checks use generous `start_period` values.
 - **Configuration safety:** `docker-compose.yml` only contains `${VAR}`
   references. Real paths, tokens and GPU indices belong in `.env`, which is
   git-ignored. Run `git status` before committing to make sure `.env` is not
