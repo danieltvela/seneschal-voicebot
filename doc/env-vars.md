@@ -41,6 +41,12 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>` to the remote STT service. Empty = no auth header. |
 | `STT_MODEL` | `nemotron-3.5` | Model id from the service's `GET /v1/models`. |
 | `STT_TIMEOUT_MS` | `15000` | HTTP timeout for startup verification and the one-shot REST transcription; the streaming WebSocket itself reconnects with backoff. |
+| `STT_GATE_ENABLED` | `1` | Client-side utterance gating for the Nemotron transport. `1` streams only speech (plus pre-roll/hold) and resets the session (`input_audio_buffer.clear`) per utterance; `0` streams the raw microphone continuously, which is what loses the first words after ~20 s of audio (see `doc/stt-contract.md`, P4/N1). |
+| `STT_PREROLL_MS` | `300` | Real audio replayed after the per-utterance stream reset, so the onset that the amplitude gate crossed late is not lost. |
+| `STT_HOLD_MS` | `800` | Trailing silence still streamed after the last speech probe; never shorter than `VAD_SILENCE_MS + 300`. The service's own `endpointing_ms` fires the final on this audio; after it, the client stops feeding until the next onset. |
+| `STT_ONSET_PEAK` | `0.02` | Peak amplitude that starts an utterance while idle. Raise it if background noise opens turns, lower it for a quiet capture (USB/Bluetooth headsets often deliver 20–40 dB below full scale). |
+| `STT_ONSET_END_PEAK` | `0.01` | Peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
+| `STT_KEEPALIVE_SECS` | `15` | While no turn is being streamed, send `input_audio_buffer.clear` at this interval so the server's socket read timeout cannot drop the session. Minimum 5 s. |
 | `LLM_URL` | `http://127.0.0.1:8000` | LLM server URL (mlx-lm default; oMLX is 8001) |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>`; leave unset for local servers with no auth. Settings can write it to TOML, but never returns it in snapshots; an env override remains read-only. |
 | `LLM_MODEL` | `qwen3.8-27b` | Model name sent in the `model` field of API requests. |

@@ -385,7 +385,12 @@ mod tests {
 
     #[test]
     fn auto_assigns_round_robin_starting_with_freest_gpu() {
-        let config = Config::test_defaults();
+        // The embedded config pins the VAD; this test targets the round-robin
+        // algorithm, so start from an unpinned config.
+        let mut config = Config::test_defaults();
+        config.vad_gpu = None;
+        config.parakeet_gpu = None;
+        config.tts_gpu = None;
         let assignments = resolve_assignments(&config, &devices());
         // GPU 1 has more free memory, so it goes first.
         assert_eq!(assignments.vad, Device::Gpu(1));

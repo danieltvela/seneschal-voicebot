@@ -1585,7 +1585,8 @@ mod tests {
     #[test]
     fn llm_sampling_params_defaults() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
+        // Unset the env override so the assertion tracks the embedded config.
+        with_vars([("LLM_MODEL", None::<&str>)], || {
             let config = Config::from_env().unwrap();
             // Defaults from embedded seneschal.pro.toml
             assert!((config.llm_top_p - 0.95).abs() < 1e-6);
@@ -1593,7 +1594,7 @@ mod tests {
             assert!((config.llm_min_p - 0.0).abs() < 1e-6);
             assert!((config.llm_presence_penalty - 0.0).abs() < 1e-6);
             assert!((config.llm_repetition_penalty - 1.0).abs() < 1e-6);
-            assert_eq!(config.llm_model, "qwen3.8-27b");
+            assert_eq!(config.llm_model, "tesla-model");
             assert!((config.llm_temperature - 1.0).abs() < 1e-6);
         });
     }
@@ -1822,13 +1823,25 @@ mod tests {
     #[test]
     fn gpu_auto_defaults_true() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
-            let config = Config::from_env().unwrap();
-            assert!(config.gpu_auto);
-            assert!(config.vad_gpu.is_none());
-            assert!(config.parakeet_gpu.is_none());
-            assert!(config.tts_gpu.is_none());
-        });
+        // Clear the overrides so the assertion tracks the embedded config.
+        with_vars(
+            [
+                ("GPU_AUTO", None::<&str>),
+                ("VAD_GPU", None),
+                ("PARAKEET_GPU", None),
+                ("TTS_GPU", None),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(config.gpu_auto);
+                // The embedded pro config pins Silero VAD to CPU: with this
+                // whisper.cpp build the VAD crashes on the GPU backends (see
+                // seneschal.pro.toml). Keep this in sync with that file.
+                assert_eq!(config.vad_gpu.as_deref(), Some("cpu"));
+                assert!(config.parakeet_gpu.is_none());
+                assert!(config.tts_gpu.is_none());
+            },
+        );
     }
 
     #[test]

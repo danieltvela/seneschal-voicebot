@@ -28,6 +28,16 @@ pub fn session_update(sample_rate: usize, language: &str, endpointing_ms: u32) -
     .to_string()
 }
 
+/// Discard the streamed audio and reset the per-stream model state.
+///
+/// The service keeps the cache-aware encoder and RNNT predictor state across
+/// utterances; without a reset, a long stream progressively loses the onset of
+/// the next utterance (see [`crate::gate`]). `clear` is the documented reset
+/// (`input_audio_buffer.cleared`).
+pub fn clear() -> String {
+    json!({ "type": "input_audio_buffer.clear" }).to_string()
+}
+
 /// Parse one text frame as a JSON object.
 pub fn parse_event(text: &str) -> Result<Value> {
     let value: Value =

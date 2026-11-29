@@ -45,6 +45,18 @@ Model files: `models/ggml-large-v3-turbo.bin` + `models/*-encoder.mlmodelc` for 
 `libgomp`, so the final link fails with undefined `GOMP_*` symbols. The workspace
 `.cargo/config.toml` adds `-C link-arg=-fopenmp` for Linux targets to fix this.
 
+`whisper-cpp-plus` is **not optional**: `seneschal-core` declares it for every
+target (legacy providers plus the Silero VAD loaded through
+`WhisperVadProcessor`), so it compiles even when the runtime STT is the Nemotron
+service. There is no `whisper` cargo feature to drop it.
+
+Its `bindgen` step must use a compatible `libclang`. With LLVM >= 21 the
+generated bindings make `whisper_full_params` opaque and the build fails with
+`no field 'n_threads' ... available field: '_address'`. Homebrew's LLVM (23 on
+this host) is first in `PATH`, so `linux-seneschal.sh` pins `LIBCLANG_PATH` to a
+system LLVM <= 20 (here `/usr/lib/llvm-19/lib`); set `LIBCLANG_PATH` yourself
+when building outside the launcher.
+
 ## Multi-GPU (issue #14)
 
 On CUDA builds the legacy local models can be spread across GPUs. `GPU_AUTO` (default

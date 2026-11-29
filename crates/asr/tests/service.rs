@@ -79,6 +79,12 @@ async fn real_service_completes_a_fixture_turn() {
         endpointing_ms: 300,
         connect_timeout: Duration::from_secs(5),
         http_timeout: Duration::from_secs(15),
+        preroll_ms: asr::gate::DEFAULT_PREROLL_MS,
+        hold_ms: asr::gate::DEFAULT_HOLD_MS,
+        onset_peak: asr::gate::DEFAULT_ONSET_PEAK,
+        onset_end_peak: asr::gate::DEFAULT_ONSET_END_PEAK,
+        keepalive_secs: 60,
+        gate_enabled: true,
     };
 
     let (event_tx, mut event_rx) = mpsc::channel(256);
@@ -110,4 +116,102 @@ async fn real_service_completes_a_fixture_turn() {
         "endpointing should produce a non-empty final transcript"
     );
     eprintln!("Live Nemotron transcript: {final_text}");
+}
+
+/// Regression for the onset loss this transport had to work around: with a
+/// continuously streamed session (no per-turn reset), roughly 20 s of leading
+/// silence made the model drop the first words, and 21 s produced an empty
+/// final. The client now resets the stream before every utterance and replays a
+/// pre-roll, so the same phrase must keep its onset in every turn.
+///
+/// Run with `make test-stt-nemotron` (or
+/// `ASR_INTEGRATION_WAV=... cargo test -p asr --test service -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore = "live Nemotron service: set ASR_INTEGRATION_WAV (and optionally ASR_INTEGRATION_URL)"]
+async fn onset_survives_repeated_turns_after_long_silences() {
+    let Some(path) = std::env::var("ASR_INTEGRATION_WAV")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        eprintln!("ASR_INTEGRATION_WAV not set; skipping");
+        return;
+    };
+    let base_url = std::env::var("ASR_INTEGRATION_URL")
+        .unwrap_or_else(|_| "http://localhost:8026".to_string());
+    if reqwest::Client::new()
+        .get(format!("{}/ready", base_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map(|response| !response.status().is_success())
+        .unwrap_or(true)
+    {
+        eprintln!("ASR service is not reachable at {base_url}; skipping");
+        return;
+    }
+
+    let audio = read_mono_16k(&path).expect("valid WAV fixture");
+    assert!(!audio.is_empty(), "fixture has no samples");
+
+    let config = AsrConfig {
+        base_url,
+        api_key: std::env::var("STT_API_KEY").unwrap_or_default(),
+        model: std::env::var("STT_MODEL").unwrap_or_else(|_| "nemotron-3.5".to_string()),
+        language: std::env::var("STT_LANGUAGE").unwrap_or_else(|_| "auto".to_string()),
+        endpointing_ms: 300,
+        connect_timeout: Duration::from_secs(5),
+        http_timeout: Duration::from_secs(15),
+        preroll_ms: asr::gate::DEFAULT_PREROLL_MS,
+        hold_ms: asr::gate::DEFAULT_HOLD_MS,
+        onset_peak: asr::gate::DEFAULT_ONSET_PEAK,
+        onset_end_peak: asr::gate::DEFAULT_ONSET_END_PEAK,
+        keepalive_secs: 60,
+        gate_enabled: true,
+    };
+
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let mut provider = NemotronAsrProvider::new(config).unwrap();
+
+    let silence = vec![0.0f32; SAMPLES_PER_CHUNK];
+    let mut turns = Vec::new();
+    for turn in 1..=3 {
+        // 20 s of idle silence: the gate must withhold it, so the service sees
+        // a fresh stream for the utterance that follows.
+        for _ in 0..200 {
+            provider.process_audio(&silence, &event_tx).await.unwrap();
+        }
+        for chunk in audio.chunks(SAMPLES_PER_CHUNK) {
+            provider.process_audio(chunk, &event_tx).await.unwrap();
+        }
+        // Trailing silence so the service can endpoint.
+        for _ in 0..20 {
+            provider.process_audio(&silence, &event_tx).await.unwrap();
+        }
+
+        let mut text = String::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(20), event_rx.recv()).await
+        {
+            if let SpeechEvent::SpeechEnd { quality, .. } = event {
+                text = quality.text;
+                break;
+            }
+        }
+        eprintln!("[turn {turn}] {text:?}");
+        assert!(
+            !text.trim().is_empty(),
+            "turn {turn}: the service produced no final transcript"
+        );
+        turns.push(text);
+    }
+
+    // The fixture is a question about the time; every turn must keep its onset.
+    for (index, text) in turns.iter().enumerate() {
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("hora"),
+            "turn {}: the utterance onset was lost after long silences: {text:?}",
+            index + 1
+        );
+    }
 }

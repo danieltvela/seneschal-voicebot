@@ -38,6 +38,29 @@ The legacy sections below document the providers retained in
 `seneschal-core` and their locked contract; they are not initialized by the
 main runtime unless a test or audit explicitly selects them.
 
+### N1 — Per-utterance stream reset
+
+`nemotron-asr` keeps its cache-aware encoder and RNNT predictor state across
+utterances: a server EOU only resets the per-utterance output. A single
+continuously streamed session therefore degrades: after ~20 s of audio (speech
+or silence) the model loses the first words of the next utterance, and at ~21 s
+it produced an empty final. Measured deterministically against the reference
+service with leading silence before a fixed phrase (0–19 s: full transcript;
+20 s: onset lost; 21 s: empty; 23 s: full again).
+
+The transport must therefore reset the session for every utterance
+(`input_audio_buffer.clear`) and replay real audio (`STT_PREROLL_MS`), the same
+onset-preservation rule P4 applies to the segmenters. Audio outside an
+utterance is withheld: while idle only the pre-roll ring is kept, and after
+`STT_HOLD_MS` of trailing silence the client stops feeding so the server can
+endpoint on the audio it already has. A resumed onset inside the hold window
+opens a fresh stream. The sequence is superseded with an empty final so the
+pipeline leaves LISTENING and the next `.delta` opens the next `segment_seq`.
+
+*Locked by `gate::tests` (pure state machine), `provider::tests`
+(reset/seq pairing) and the live `onset_survives_repeated_turns_after_long_silences`
+audit: three turns preceded by 20 s of silence must each contain the onset.*
+
 ## Provider landscape
 
 | Provider | Machine | Probes | Pre-roll | Post-roll | Live partials |
@@ -181,6 +204,12 @@ properties. *Locked by the shared unit tests plus the audits running through
 | `STT_LIVE_ENABLED` | 1 | Live partial transcription during speech. |
 | `STT_LIVE_INTERVAL_MS` | 1000 | Min new audio between partial decodes. |
 | `STT_LIVE_WINDOW_MS` | 15000 | Max audio length per partial decode (tail beyond). |
+| `STT_GATE_ENABLED` | 1 | Nemotron transport: per-utterance stream reset + speech gating (N1). `0` streams continuously and loses onsets after ~20 s. |
+| `STT_PREROLL_MS` | 300 | Nemotron transport: real audio replayed after each stream reset. |
+| `STT_HOLD_MS` | 800 | Nemotron transport: trailing silence still fed after the last speech (`VAD_SILENCE_MS + 300` minimum). |
+| `STT_ONSET_PEAK` | 0.02 | Nemotron transport: chunk peak that opens an utterance. |
+| `STT_ONSET_END_PEAK` | 0.01 | Nemotron transport: chunk peak that keeps an utterance open. |
+| `STT_KEEPALIVE_SECS` | 15 | Nemotron transport: idle `clear` keepalive so the socket is not dropped. |
 
 ## Running the test layers
 

@@ -78,6 +78,41 @@ for p in /usr/lib/libclang.so* /usr/lib/*/libclang.so* /usr/lib/llvm-*/lib/libcl
 done
 (( libclang_found )) || missing+=("libclang-dev")
 
+# bindgen 0.69 (whisper-cpp-plus-sys) genera bindings incorrectas con libclang
+# >= 21: `whisper_full_params` queda como struct opaco y whisper-cpp-plus no
+# compila ("no field `n_threads` ... available field: `_address`"). Homebrew en
+# Linux instala LLVM 23 y su llvm-config va primero en PATH, así que clang-sys
+# lo elige por defecto. Fijamos un LLVM del sistema <= 20 cuando exista.
+# Nota: whisper.cpp se compila siempre (dependencia no opcional de
+# seneschal-core, que también aporta el VAD Silero de los providers legacy),
+# aunque el STT en runtime sea Nemotron.
+if [[ -z "${LIBCLANG_PATH:-}" ]]; then
+    for d in $(compgen -G "/usr/lib/llvm-*/lib" | sort -V -r); do
+        ver="${d#/usr/lib/llvm-}"
+        ver="${ver%/lib}"
+        [[ "$ver" =~ ^[0-9]+$ ]] || continue
+        (( ver <= 20 )) || continue
+        if compgen -G "$d/libclang.so*" >/dev/null; then
+            export LIBCLANG_PATH="$d"
+            break
+        fi
+    done
+    if [[ -z "${LIBCLANG_PATH:-}" ]] && compgen -G "/usr/lib/*/libclang-*.so*" >/dev/null; then
+        for d in /usr/lib/*/; do
+            if compgen -G "${d}libclang-*.so*" >/dev/null; then
+                export LIBCLANG_PATH="${d%/}"
+                break
+            fi
+        done
+    fi
+    if [[ -n "${LIBCLANG_PATH:-}" ]]; then
+        echo "libclang: $LIBCLANG_PATH"
+    else
+        echo "libclang: no hay un LLVM del sistema <= 20; bindgen usará el de PATH" >&2
+        echo "libclang: LLVM >= 21 rompe whisper-cpp-plus-sys; instala libclang-dev o fija LIBCLANG_PATH" >&2
+    fi
+fi
+
 if ((${#missing[@]} > 0)); then
     echo "Faltan dependencias de build para Linux:" >&2
     printf '  - %s\n' "${missing[@]}" >&2

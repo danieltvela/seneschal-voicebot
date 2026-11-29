@@ -1,6 +1,11 @@
 //! End-to-end transport test against an in-process fake
-//! NeMo-Speech.cpp realtime server. It verifies the wire order (config, PCM),
-//! PCM16LE encoding and the event mapping without loading the real model.
+//! NeMo-Speech.cpp realtime server. It verifies the wire order (config, stream
+//! reset, PCM), PCM16LE encoding and the event mapping without loading the real
+//! model.
+//!
+//! The client resets the stream for every utterance (`input_audio_buffer.clear`)
+//! because the service keeps its encoder/predictor state across turns; see
+//! `crates/asr/src/gate.rs`.
 
 use std::time::Duration;
 
@@ -22,6 +27,12 @@ fn cfg(port: u16) -> AsrConfig {
         endpointing_ms: 300,
         connect_timeout: Duration::from_secs(2),
         http_timeout: Duration::from_secs(2),
+        preroll_ms: 300,
+        hold_ms: 800,
+        onset_peak: 0.02,
+        onset_end_peak: 0.01,
+        keepalive_secs: 60,
+        gate_enabled: true,
     }
 }
 
@@ -45,6 +56,17 @@ async fn streams_pcm_and_maps_partials_and_finals() {
         assert_eq!(update["session"]["automatic_punctuation"], true);
         assert_eq!(update["session"]["language"], "es-ES");
         assert_eq!(update["session"]["endpointing_ms"], 300);
+
+        // Onset: the stream must be reset before the first audio frame so the
+        // service starts the utterance on fresh encoder/predictor state.
+        let clear = match ws.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected the stream reset before audio, got {other:?}"),
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&clear).unwrap()["type"],
+            "input_audio_buffer.clear"
+        );
 
         // One 100 ms chunk: 1600 f32 samples at 0.5 -> 1600 PCM16LE values.
         let audio = match ws.next().await {
@@ -135,4 +157,79 @@ async fn streams_pcm_and_maps_partials_and_finals() {
     // Normal shutdown closes the command channel; the fake server observes it.
     drop(provider);
     server.await.unwrap();
+}
+
+/// Trailing silence past the hold window must stop the client from streaming:
+/// the service endpoints on the audio it already has, and the next utterance
+/// starts on a fresh stream (another `clear`).
+#[tokio::test]
+async fn trailing_silence_is_held_and_the_next_turn_resets_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+
+        // First onset: clear + one binary frame.
+        let clear = match ws.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            other => panic!("expected clear, got {other:?}"),
+        };
+        assert!(clear.contains("input_audio_buffer.clear"));
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+
+        // The 800 ms hold window is still fed (8 × 100 ms) so the service's
+        // endpointing can fire on audio it actually received; the 9th silence
+        // frame crosses the window and is withheld.
+        for _ in 0..8 {
+            assert!(
+                matches!(ws.next().await, Some(Ok(Message::Binary(_)))),
+                "silence inside the hold window is streamed so endpointing can fire"
+            );
+        }
+
+        // Then the client goes quiet. The next frame must be the clear of the
+        // *next* utterance, not more silence.
+        let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("the client must not stay silent forever");
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                assert!(
+                    text.contains("input_audio_buffer.clear"),
+                    "the next utterance must reset the stream, got {text}"
+                );
+            }
+            other => panic!("expected the next-turn clear, got {other:?}"),
+        }
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+    });
+
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let mut provider = NemotronAsrProvider::new(cfg(port)).unwrap();
+
+    // Utterance 1: speech then long silence.
+    provider
+        .process_audio(&[0.5; 1_600], &event_tx)
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        provider
+            .process_audio(&[0.0; 1_600], &event_tx)
+            .await
+            .unwrap();
+    }
+
+    // Utterance 2: a new onset after the silence.
+    provider
+        .process_audio(&[0.5; 1_600], &event_tx)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("the fake server must observe both turns")
+        .unwrap();
 }

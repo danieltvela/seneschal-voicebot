@@ -15,10 +15,12 @@ cargo test <test_name> -- --nocapture
 
 The STT/VAD subsystem has a written contract (`doc/stt-contract.md`) and three
 test layers that lock it. The runtime Nemotron transport has deterministic
-tests under `crates/asr` (PCM16 encoding, protocol mapping, multi-turn
+tests under `crates/asr` (PCM16 encoding, protocol mapping, gated multi-turn
 endpointing, reconnect backoff and a fake realtime WebSocket server); the
 optional live-service audit is `cargo test -p asr --test service -- --ignored`
-with `ASR_INTEGRATION_WAV`.
+with `ASR_INTEGRATION_WAV`. Its
+`onset_survives_repeated_turns_after_long_silences` case is the N1 regression:
+three utterances each preceded by 20 s of silence must keep their first words.
 
 1. **L1 — deterministic unit tests** (no models, run in `make qa`): state
    machine + streaming orchestrator behavior in

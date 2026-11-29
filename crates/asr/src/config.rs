@@ -30,6 +30,22 @@ pub struct AsrConfig {
     pub connect_timeout: Duration,
     /// HTTP timeout for `verify_server` / one-shot REST transcription.
     pub http_timeout: Duration,
+
+    // ── Client-side utterance gating (see `gate.rs`) ──────────────────────
+    /// Real-audio pre-roll replayed after a stream reset (`STT_PREROLL_MS`).
+    pub preroll_ms: usize,
+    /// Trailing silence fed before the session stops streaming a turn
+    /// (`STT_HOLD_MS`); never shorter than `endpointing_ms + 300`.
+    pub hold_ms: usize,
+    /// Peak that starts an utterance while idle (`STT_ONSET_PEAK`).
+    pub onset_peak: f32,
+    /// Peak that keeps an open utterance alive (`STT_ONSET_END_PEAK`).
+    pub onset_end_peak: f32,
+    /// Idle keepalive interval for the WebSocket (`STT_KEEPALIVE_SECS`).
+    pub keepalive_secs: u64,
+    /// `STT_GATE_ENABLED=0` disables the gate (audio streams continuously,
+    /// which is the historical behaviour and loses onsets after ~20 s).
+    pub gate_enabled: bool,
 }
 
 impl AsrConfig {
@@ -56,6 +72,13 @@ impl AsrConfig {
             endpointing_ms: config.vad_silence_ms,
             connect_timeout: Duration::from_secs(5),
             http_timeout: Duration::from_millis(config.stt_timeout_ms.max(1_000)),
+            preroll_ms: env_usize("STT_PREROLL_MS", crate::gate::DEFAULT_PREROLL_MS),
+            hold_ms: env_usize("STT_HOLD_MS", crate::gate::DEFAULT_HOLD_MS)
+                .max(config.vad_silence_ms as usize + 300),
+            onset_peak: env_f32("STT_ONSET_PEAK", crate::gate::DEFAULT_ONSET_PEAK),
+            onset_end_peak: env_f32("STT_ONSET_END_PEAK", crate::gate::DEFAULT_ONSET_END_PEAK),
+            keepalive_secs: env_usize("STT_KEEPALIVE_SECS", 15).max(5) as u64,
+            gate_enabled: env_flag("STT_GATE_ENABLED", true),
         })
     }
 
@@ -86,6 +109,42 @@ pub fn websocket_url(base_url: &str) -> String {
         base.to_string()
     };
     format!("{scheme}/v1/audio/transcriptions/realtime")
+}
+
+// ── Environment helpers for the gating tunables ───────────────────────────────
+//
+// These knobs are internal to the Nemotron transport (they describe how the
+// session is driven, not pipeline segmentation), so they are read directly from
+// the environment instead of widening `seneschal_common::Config`. They are
+// documented in `doc/env-vars.md`.
+
+fn env_string(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env_string(name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_f32(name: &str, default: f32) -> f32 {
+    env_string(name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match env_string(name) {
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => default,
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 //! which applies to buffered CTC models only.
 
 pub mod config;
+pub mod gate;
 pub mod pcm;
 pub mod protocol;
 pub mod provider;

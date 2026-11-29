@@ -5,6 +5,22 @@
 //! closes it, and multiple utterances may arrive over one persistent session.
 //! Only the transport changed: events keep the existing `SpeechEvent` /
 //! `NoSpeechGate` contract.
+//!
+//! ## Why the client resets the stream per utterance
+//!
+//! `nemotron-asr` keeps the cache-aware encoder and RNNT predictor state across
+//! utterances (a server EOU only resets the per-utterance output). Streaming
+//! audio continuously — including the long silences between turns — makes the
+//! model progressively lose the onset of the next utterance after roughly 20 s,
+//! and occasionally emit an empty final. Reproduced deterministically against
+//! the reference service, and fixed by `input_audio_buffer.clear` before each
+//! turn (10/10 turns preserved the first words).
+//!
+//! [`UtteranceGate`] therefore withholds audio that is not part of an utterance
+//! and keeps a real-audio pre-roll (contract P4, the same fix already applied to
+//! the `speech` and legacy OpenAI providers). On onset the worker resets the
+//! session and replays the ring; after `hold_ms` of trailing silence it stops
+//! feeding and lets the service endpoint on the audio it already has.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +31,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -26,6 +43,7 @@ use seneschal_core::stt::wav::encode_pcm16_mono_16k;
 use seneschal_core::stt::{SpeechEvent, SttProvider, TranscriptionQuality};
 
 use crate::config::{AsrConfig, SAMPLE_RATE};
+use crate::gate::{GateAction, UtteranceGate};
 use crate::pcm::encode_pcm16_le;
 use crate::protocol;
 
@@ -33,7 +51,9 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Audio queued from the capture loop to the WebSocket worker.
 enum Command {
-    Audio(Vec<u8>),
+    /// 16 kHz mono f32 samples. The worker gates and encodes them so the
+    /// pre-roll ring can be replayed (f32 is the pipeline's native format).
+    Audio(Vec<f32>),
 }
 
 /// Per-connection turn state.
@@ -83,6 +103,19 @@ impl TurnState {
         }
         self.partial.clear();
     }
+
+    /// Supersede the open turn because the stream is being reset for a new
+    /// utterance. The pipeline drops the empty final (NoSpeechGate) and leaves
+    /// LISTENING; the next `.delta` opens the following sequence number.
+    async fn reset_for_new_stream(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) {
+        if self.current.is_some() {
+            debug!(
+                target: "asr",
+                "Resetting the realtime stream — closing the previous turn with an empty end"
+            );
+            self.close(event_tx).await;
+        }
+    }
 }
 
 /// Forward one event, ignoring a closed receiver (the audio loop is gone).
@@ -109,13 +142,24 @@ impl NemotronAsrProvider {
 
         info!(
             target: "asr",
-            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, endpointing_ms: {}, sample_rate: {})",
+            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, endpointing_ms: {}, sample_rate: {}, gate: {}, preroll_ms: {}, hold_ms: {}, onset_peak: {:.3})",
             cfg.base_url,
             cfg.model,
             cfg.language,
             cfg.endpointing_ms,
             SAMPLE_RATE,
+            if cfg.gate_enabled { "on" } else { "off" },
+            cfg.preroll_ms,
+            cfg.hold_ms,
+            cfg.onset_peak,
         );
+        if !cfg.gate_enabled {
+            warn!(
+                target: "asr",
+                "STT_GATE_ENABLED=0: audio streams continuously. The service keeps its encoder \
+                 state across turns, so the first words degrade after ~20 s of audio."
+            );
+        }
 
         Ok(Self {
             cfg,
@@ -250,8 +294,7 @@ impl SttProvider for NemotronAsrProvider {
     }
 
     async fn process_audio(&mut self, audio: &[f32], tx: &mpsc::Sender<SpeechEvent>) -> Result<()> {
-        let pcm = encode_pcm16_le(audio);
-        if pcm.is_empty() {
+        if audio.is_empty() {
             return Ok(());
         }
         self.ensure_session(tx.clone());
@@ -260,7 +303,7 @@ impl SttProvider for NemotronAsrProvider {
             .as_ref()
             .expect("ensure_session just populated the command channel");
         session
-            .send(Command::Audio(pcm))
+            .send(Command::Audio(audio.to_vec()))
             .await
             .context("Nemotron ASR WebSocket worker stopped")?;
         Ok(())
@@ -281,7 +324,7 @@ impl SttProvider for NemotronAsrProvider {
 
 /// Persistent worker: connect, exchange audio/events, reconnect on failure.
 ///
-/// While disconnected, queued audio is discarded rather than replayed after the
+/// Audio queued while disconnected is discarded rather than replayed after a
 /// reconnect; that avoids a transcript whose endpointing timestamp lags real
 /// time. The next successfully transported chunk starts the next turn.
 async fn run_session_loop(
@@ -369,23 +412,43 @@ async fn run_connected_session(
         .await
         .context("failed to send session.update")?;
 
+    let mut gate = UtteranceGate::new(
+        cfg.gate_enabled,
+        cfg.preroll_ms,
+        cfg.hold_ms,
+        cfg.onset_peak,
+        cfg.onset_end_peak,
+        SAMPLE_RATE,
+    );
+    // An idle WebSocket is dropped by the server's read timeout, so keep it
+    // alive with a no-op reset while nothing is being streamed. Consume the
+    // immediate first tick so no reset races the `session.update`.
+    let mut keepalive = tokio::time::interval(Duration::from_secs(cfg.keepalive_secs));
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    keepalive.tick().await;
+
     loop {
         tokio::select! {
             command = commands.recv() => {
                 match command {
                     None => return Ok(()),
-                    Some(Command::Audio(pcm)) => {
-                        ws.send(Message::binary(pcm))
-                            .await
-                            .context("failed to send audio to the realtime ASR session")?;
+                    Some(Command::Audio(samples)) => {
+                        send_gated(ws, event_tx, state, &mut gate, &samples, cfg).await?;
                     }
+                }
+            }
+            _ = keepalive.tick() => {
+                if cfg.gate_enabled && gate.is_idle() {
+                    ws.send(Message::text(protocol::clear()))
+                        .await
+                        .context("failed to send the idle keepalive")?;
                 }
             }
             message = ws.next() => {
                 match message {
                     None => anyhow::bail!("realtime ASR WebSocket closed"),
                     Some(Ok(Message::Text(text))) => {
-                        handle_event(&text, event_tx, state).await?;
+                        handle_event(&text, event_tx, state, &mut gate).await?;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         ws.send(Message::Pong(payload))
@@ -403,11 +466,54 @@ async fn run_connected_session(
     }
 }
 
+/// Gate one chunk and transport what the gate decided.
+async fn send_gated(
+    ws: &mut WsStream,
+    event_tx: &mpsc::Sender<SpeechEvent>,
+    state: &mut TurnState,
+    gate: &mut UtteranceGate,
+    samples: &[f32],
+    cfg: &AsrConfig,
+) -> Result<()> {
+    match gate.step(samples) {
+        GateAction::Silent => Ok(()),
+        GateAction::Open(audio) => {
+            // A fresh stream per utterance: supersede the open turn and reset
+            // the service's encoder/predictor state before replaying the onset.
+            state.reset_for_new_stream(event_tx).await;
+            ws.send(Message::text(protocol::clear()))
+                .await
+                .context("failed to reset the realtime ASR stream")?;
+            if !audio.is_empty() {
+                ws.send(Message::binary(encode_pcm16_le(&audio)))
+                    .await
+                    .context("failed to send the utterance onset")?;
+            }
+            Ok(())
+        }
+        GateAction::Feed(audio) => ws
+            .send(Message::binary(encode_pcm16_le(&audio)))
+            .await
+            .context("failed to send audio to the realtime ASR session"),
+        GateAction::Hold => {
+            // The service has already received enough trailing silence for its
+            // endpointing to fire; stop feeding until the next onset.
+            debug!(
+                target: "asr",
+                "Turn hold: waiting for the service final (endpointing_ms={})",
+                cfg.endpointing_ms
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Map one JSON server event onto the pipeline's `SpeechEvent` stream.
 async fn handle_event(
     text: &str,
     event_tx: &mpsc::Sender<SpeechEvent>,
     state: &mut TurnState,
+    gate: &mut UtteranceGate,
 ) -> Result<()> {
     let event = protocol::parse_event(text)?;
     let kind = protocol::event_type(&event).to_string();
@@ -466,14 +572,17 @@ async fn handle_event(
                 },
             )
             .await;
+            gate.on_final();
         }
         "error" => {
             anyhow::bail!("{}", protocol::error_message(&event));
         }
-        "session.created"
-        | "session.updated"
-        | "input_audio_buffer.committed"
-        | "input_audio_buffer.cleared" => {
+        "input_audio_buffer.cleared" => {
+            // Our own reset acknowledgement: the stream and its model state are
+            // gone; nothing is pending locally.
+            debug!(target: "asr", "Realtime ASR stream cleared");
+        }
+        "session.created" | "session.updated" | "input_audio_buffer.committed" => {
             debug!(target: "asr", "ASR realtime event: {text}");
         }
         other => {
@@ -587,15 +696,28 @@ mod tests {
             .expect("event channel must stay open")
     }
 
+    fn gate(enabled: bool) -> UtteranceGate {
+        UtteranceGate::new(
+            enabled,
+            crate::gate::DEFAULT_PREROLL_MS,
+            crate::gate::DEFAULT_HOLD_MS,
+            crate::gate::DEFAULT_ONSET_PEAK,
+            crate::gate::DEFAULT_ONSET_END_PEAK,
+            SAMPLE_RATE,
+        )
+    }
+
     #[tokio::test]
     async fn first_delta_opens_turn_and_accumulates_partials() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut state = TurnState::default();
+        let mut gate = gate(true);
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hola","audio_processed":0.16}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -603,6 +725,7 @@ mod tests {
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":" señor","audio_processed":0.32}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -632,11 +755,13 @@ mod tests {
     async fn completed_closes_turn_and_next_delta_starts_a_new_one() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut state = TurnState::default();
+        let mut gate = gate(true);
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"uno","audio_processed":0.2}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -644,6 +769,7 @@ mod tests {
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Uno.","audio_processed":1.2,"event_id":"event_9"}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -651,6 +777,7 @@ mod tests {
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"dos","audio_processed":1.5}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -683,11 +810,13 @@ mod tests {
     async fn completed_without_partial_emits_a_paired_start() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut state = TurnState::default();
+        let mut gate = gate(true);
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Directo.","audio_processed":0.8}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -707,11 +836,13 @@ mod tests {
     async fn empty_completed_without_turn_is_ignored() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut state = TurnState::default();
+        let mut gate = gate(true);
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"","audio_processed":0.4}"#,
             &tx,
             &mut state,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -743,6 +874,77 @@ mod tests {
         }
     }
 
+    /// Contract P2/P4: a stream reset for a new utterance supersedes the open
+    /// turn with an empty final (the gate rejects it), so the pipeline leaves
+    /// LISTENING and the next delta opens a fresh sequence number.
+    #[tokio::test]
+    async fn reset_for_new_stream_supersedes_the_open_turn() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = TurnState::default();
+        state.open(&tx).await;
+        state.partial.push_str("hola");
+        state.reset_for_new_stream(&tx).await;
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        match recv_event(&mut rx).await {
+            SpeechEvent::SpeechEnd {
+                segment_seq,
+                quality,
+            } => {
+                assert_eq!(segment_seq, 1);
+                assert!(quality.text.is_empty(), "the superseded text is dropped");
+            }
+            other => panic!("expected empty SpeechEnd, got {other:?}"),
+        }
+        assert_eq!(state.current, None);
+        assert!(state.partial.is_empty());
+
+        state.open(&tx).await;
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 2 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reset_without_an_open_turn_emits_nothing() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = TurnState::default();
+        state.reset_for_new_stream(&tx).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The server final that follows a held turn returns the gate to idle, so
+    /// the next utterance is opened on a fresh stream.
+    #[tokio::test]
+    async fn completed_returns_a_held_gate_to_idle() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut state = TurnState::default();
+        let mut gate = gate(true);
+
+        // Open and let the trailing silence reach the hold window.
+        let speech = vec![0.2f32; SAMPLE_RATE / 10];
+        let silence = vec![0.0f32; SAMPLE_RATE / 10];
+        assert!(matches!(gate.step(&speech), GateAction::Open(_)));
+        for _ in 0..12 {
+            gate.step(&silence);
+        }
+        assert!(!gate.is_streaming());
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hola.","audio_processed":1.0}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gate.phase(), crate::gate::GatePhase::Idle);
+    }
+
     #[test]
     fn reconnect_backoff_is_bounded() {
         assert_eq!(reconnect_backoff(0), Duration::from_millis(250));
@@ -761,7 +963,7 @@ mod tests {
         let session = provider.session.as_ref().unwrap().clone();
 
         session
-            .send(Command::Audio(vec![1, 2, 3, 4]))
+            .send(Command::Audio(vec![0.1, 0.2, 0.3, 0.4]))
             .await
             .unwrap();
         assert!(!session.is_closed());
