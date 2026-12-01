@@ -318,9 +318,67 @@ services:
   #          | jq -r .choices[0].message.content
   #
   # Env levers: GEMMA4_GPU_MEMORY_UTILIZATION (default 0.85, per GPU).
-  vllm-gemma4-31b-nvfp4:
-    image: vllm/vllm-openai:v0.31.0
-    container_name: vllm-gemma4-31b-nvfp4
+  # vllm-gemma4-31b-nvfp4:
+  #   image: vllm/vllm-openai:v0.31.0
+  #   container_name: vllm-gemma4-31b-nvfp4
+  #   profiles: ["nvidia"]
+  #   restart: unless-stopped
+  #   runtime: nvidia
+  #   ipc: host
+  #   shm_size: "16G"
+  #   ulimits:
+  #     memlock:
+  #       soft: -1
+  #       hard: -1
+  #     stack:
+  #       soft: 67108864
+  #       hard: 67108864
+  #   environment:
+  #     - HF_HOME=/root/.cache/huggingface
+  #     - HF_TOKEN=${HF_TOKEN:-}
+  #     - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  #   volumes:
+  #     - ${HF_CACHE_DIR:?HF_CACHE_DIR is required}:/root/.cache/huggingface
+  #     - ${VLLM_CACHE_DIR:?VLLM_CACHE_DIR is required}:/root/.cache/vllm
+  #     - ${TRITON_CACHE_DIR:?TRITON_CACHE_DIR is required}:/root/.triton
+  #     - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
+  #     - ./gemma4/google-gemma-4-31B-it-interleaved.jinja:/templates/google-gemma-4-31B-it-interleaved.jinja:ro
+  #   ports:
+  #     - "8005:8000"
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             device_ids: ["${GPU_PRIMARY:-0}", "${GPU_SECONDARY:-1}"]  # TP=2: both GPUs
+  #             capabilities: [gpu]
+  #   healthcheck:
+  #     test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 40
+  #     start_period: 600s
+  #   command: >
+  #     nvidia/gemma-4-31B-it-NVFP4
+  #     --served-model-name tesla-model
+  #     --host 0.0.0.0
+  #     --port 8000
+  #     --tensor-parallel-size 2
+  #     --disable-custom-all-reduce
+  #     --quantization modelopt
+  #     --max-model-len 262144
+  #     --gpu-memory-utilization ${GEMMA4_GPU_MEMORY_UTILIZATION:-0.85}
+  #     --kv-cache-dtype fp8
+  #     --enable-auto-tool-choice
+  #     --tool-call-parser gemma4
+  #     --reasoning-parser gemma4
+  #     --chat-template /templates/google-gemma-4-31B-it-interleaved.jinja
+  #     --async-scheduling
+  #     --speculative-config '{"model":"google/gemma-4-31B-it-assistant","num_speculative_tokens":4}'
+
+  vllm-inkling-2-mini:
+    image: vllm/vllm-openai:nightly
+    container_name: vllm-inkling-2-mini
     profiles: ["nvidia"]
     restart: unless-stopped
     runtime: nvidia
@@ -342,7 +400,6 @@ services:
       - ${VLLM_CACHE_DIR:?VLLM_CACHE_DIR is required}:/root/.cache/vllm
       - ${TRITON_CACHE_DIR:?TRITON_CACHE_DIR is required}:/root/.triton
       - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
-      - ./gemma4/google-gemma-4-31B-it-interleaved.jinja:/templates/google-gemma-4-31B-it-interleaved.jinja:ro
     ports:
       - "8005:8000"
     deploy:
@@ -350,7 +407,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["${GPU_PRIMARY:-0}", "${GPU_SECONDARY:-1}"]  # TP=2: both GPUs
+              device_ids: ["${GPU_PRIMARY:-0}"] #, "${GPU_SECONDARY:-1}"]  # TP=2: both GPUs
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -359,23 +416,22 @@ services:
       retries: 40
       start_period: 600s
     command: >
-      nvidia/gemma-4-31B-it-NVFP4
+      thinkingmachines/Inkling-2-Mini
       --served-model-name tesla-model
       --host 0.0.0.0
       --port 8000
-      --tensor-parallel-size 2
-      --disable-custom-all-reduce
-      --quantization modelopt
+      --tensor-parallel-size 1
       --max-model-len 262144
       --gpu-memory-utilization ${GEMMA4_GPU_MEMORY_UTILIZATION:-0.85}
       --kv-cache-dtype fp8
       --enable-auto-tool-choice
-      --tool-call-parser gemma4
-      --reasoning-parser gemma4
-      --chat-template /templates/google-gemma-4-31B-it-interleaved.jinja
+      --tool-call-parser inkling
+      --reasoning-parser inkling
       --async-scheduling
-      --speculative-config '{"model":"google/gemma-4-31B-it-assistant","num_speculative_tokens":4}'
-
+      --enable-chunked-prefill
+      --enable-prefix-caching
+      --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+  
   # --------------------------------------------------------------------------
   # NVIDIA Nemotron 3.5 ASR Streaming 0.6B - STT, primary GPU, :8026
   # --------------------------------------------------------------------------
