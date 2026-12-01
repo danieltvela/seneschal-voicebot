@@ -186,6 +186,26 @@ normalize_commit() {
     [[ -z "$(git status --porcelain)" ]]
 }
 
+# Build the review prompt from the *current* HEAD. Rebuilding it after a fix
+# pass is mandatory: a cached prompt would keep pointing at the pre-amend
+# commit and the reviewer would inspect stale code.
+build_review_prompt() {
+    local n="$1" base="$2" title="$3"
+    cat <<EOF
+Review the changes for GitHub issue #$n of $REPO: "$title".
+Base commit: $base. Current HEAD: $(git rev-parse HEAD).
+
+Read the issue with:
+  gh issue view $n --repo $REPO --json title,body,labels,comments
+Run \`git diff $base..HEAD\`, then read the changed files and tests.
+If the diff touches \`desktop/\`, verify the desktop checks
+(\`cd desktop && npm run check && npm test\`) were run or flag them as missing.
+
+Start with \`VERDICT: PASS\` or \`VERDICT: FAIL\`. If FAIL, list findings by
+severity with file:line and a concrete fix for each.
+EOF
+}
+
 if (( DRY_RUN )); then
     printf 'Queue (%d):\n' "${#QUEUE[@]}"
     for n in "${QUEUE[@]}"; do
@@ -305,20 +325,7 @@ The implementation produced no commit (or left a dirty tree). See
 
     if [[ "$SKIP_REVIEW" != "1" ]]; then
         local review_prompt
-        review_prompt="$(cat <<EOF
-Review the changes for GitHub issue #$n of $REPO: "$title".
-Base commit: $base. Current HEAD: $(git rev-parse HEAD).
-
-Read the issue with:
-  gh issue view $n --repo $REPO --json title,body,labels,comments
-Run \`git diff $base..HEAD\`, then read the changed files and tests.
-If the diff touches \`desktop/\`, verify the desktop checks
-(\`cd desktop && npm run check && npm test\`) were run or flag them as missing.
-
-Start with \`VERDICT: PASS\` or \`VERDICT: FAIL\`. If FAIL, list findings by
-severity with file:line and a concrete fix for each.
-EOF
-)"
+        review_prompt="$(build_review_prompt "$n" "$base" "$title")"
         log "reviewing with $HEAVY_MODEL"
         opencode run --agent reviewer --model "$HEAVY_MODEL" --archived --auto \
             "$review_prompt" 2>&1 | tee "$LOG_DIR/review-$n.log"
@@ -343,6 +350,9 @@ The review fix produced no single clean commit. See \`$LOG_DIR/fix-$n.log\`."
                 die "#$n: could not normalize the commit after review"
             fi
 
+            # Rebuild against the amended HEAD; reusing the pre-fix prompt was
+            # the reason a second review inspected the stale commit.
+            review_prompt="$(build_review_prompt "$n" "$base" "$title")"
             opencode run --agent reviewer --model "$HEAVY_MODEL" --archived --auto \
                 "$review_prompt" 2>&1 | tee "$LOG_DIR/review-$n-2.log"
             if ! grep -qE 'VERDICT:[[:space:]]*PASS' "$LOG_DIR/review-$n-2.log"; then
