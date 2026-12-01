@@ -777,6 +777,16 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// Compact, plain-language conversation-mode label and its status-bar color.
+/// The mode is an independent axis from the pipeline state.
+fn conversation_mode_label(mode: ConversationMode) -> (&'static str, Color) {
+    match mode {
+        ConversationMode::Active => ("ACTIVE · no wake word", Color::Cyan),
+        ConversationMode::Ambient => ("AMBIENT · wake word", Color::Rgb(100, 100, 100)),
+        ConversationMode::AmbientLocked => ("AMBIENT LOCKED · wake word", Color::Yellow),
+    }
+}
+
 /// Render the status bar at the bottom of the viewport.
 fn render_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let (state_label, state_color) = match app.state {
@@ -794,11 +804,7 @@ fn render_status(frame: &mut Frame, app: &mut App, area: Rect) {
         Color::Rgb(100, 100, 100)
     };
 
-    let (conv_label, conv_color) = match *app.conv_mode.lock().unwrap() {
-        ConversationMode::Active => ("ACTIVE", Color::Cyan),
-        ConversationMode::Ambient => ("AMBIENT", Color::Rgb(100, 100, 100)),
-        ConversationMode::AmbientLocked => ("AMBIENT🔒", Color::Yellow),
-    };
+    let (conv_label, conv_color) = conversation_mode_label(app.conv_mode.get());
 
     let new_lines = app.new_lines_below;
     let new_label = if new_lines > 0 {
@@ -1154,5 +1160,34 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mode_label_tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_has_a_plain_language_label() {
+        assert!(
+            conversation_mode_label(ConversationMode::Active)
+                .0
+                .contains("no wake word")
+        );
+        assert!(
+            conversation_mode_label(ConversationMode::Ambient)
+                .0
+                .contains("wake word")
+        );
+        assert!(
+            conversation_mode_label(ConversationMode::AmbientLocked)
+                .0
+                .contains("LOCKED")
+        );
+        assert!(
+            conversation_mode_label(ConversationMode::AmbientLocked)
+                .0
+                .contains("wake word")
+        );
     }
 }

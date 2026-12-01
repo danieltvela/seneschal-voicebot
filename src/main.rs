@@ -43,7 +43,7 @@ use seneschal_agents::{AcpSessionManager, AgentRegistry, OpenCodeHttpTransport};
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
-use seneschal_common::tools::{ConversationMode, ToolRegistry};
+use seneschal_common::tools::{ConversationMode, ConversationModeHandle, ToolRegistry};
 use seneschal_common::{PermissionGate, find_allow_option_id};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::audio_capture::{AudioCapture, AudioChunk, AudioLevels};
@@ -70,7 +70,7 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    RespondAgentPermissionTool, RunAgentTool, conversation_mode::SetConversationModeTool,
+    GetConversationModeTool, RespondAgentPermissionTool, RunAgentTool, SetConversationModeTool,
     run_agent::ActiveTask,
 };
 use seneschal_mcp::mcp::McpToolProxy;
@@ -323,7 +323,14 @@ async fn async_main() -> Result<()> {
     // ── Tools ─────────────────────────────────────────────────────────────────
     let mut tool_registry = ToolRegistry::new();
 
-    let conv_mode: Arc<Mutex<ConversationMode>> = Arc::new(Mutex::new(ConversationMode::Active));
+    let conv_mode: Arc<ConversationModeHandle> =
+        Arc::new(ConversationModeHandle::new(ConversationMode::Active));
+    // Runtime-switchable settings (issue #33). Shared with the mode-query tool
+    // so status answers use the effective language and full WAKE_WORD list.
+    let hot_settings = Arc::new(Mutex::new(HotSettings {
+        language: config.language.clone(),
+        wake_word: config.wake_word.clone(),
+    }));
     tool_registry.register(CurrentTimeTool);
     // Permission decision tool (issue #167). Lets the frontend LLM resolve a
     // pending backend-agent `session/request_permission` request by its
@@ -340,6 +347,10 @@ async fn async_main() -> Result<()> {
     // DISABLED (temp)
     // tool_registry.register(OpenAppTool);
     tool_registry.register(SetConversationModeTool::new(Arc::clone(&conv_mode)));
+    tool_registry.register(GetConversationModeTool::new(
+        Arc::clone(&conv_mode),
+        Arc::clone(&hot_settings),
+    ));
 
     let prompt_build_state: Arc<Mutex<PromptBuildState>> =
         Arc::new(Mutex::new(PromptBuildState::Inactive));
@@ -1328,12 +1339,8 @@ async fn async_main() -> Result<()> {
     let tts_muted = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Runtime-switchable settings (issue #33). Control applies TTS/volume
-    // directly and asks the audio loop to reload language/wake-word/prompt.
-    let hot_settings = Arc::new(Mutex::new(HotSettings {
-        language: config.language.clone(),
-        wake_word: config.primary_wake_word().to_string(),
-    }));
+    // Control applies TTS/volume directly and asks the audio loop to reload
+    // language/wake-word/prompt; `hot_settings` is constructed with the tools.
     let (_settings_tx, mut settings_rx) = mpsc::channel::<HotSettings>(8);
 
     // Pipeline FSM state — replaces AtomicBool flags (llm_busy, consolidation_active, etc.)
@@ -1343,6 +1350,15 @@ async fn async_main() -> Result<()> {
 
     #[cfg(feature = "control")]
     let control_broadcast = seneschal_control::control::broadcast::ControlBroadcast::new(256);
+
+    // Conversation-mode observer (issue #5): publish every real transition.
+    // Automatic Active → Ambient changes become visible to desktop/TUI clients
+    // without spoken output — this path never touches chat or TTS.
+    #[cfg(feature = "control")]
+    seneschal_control::control::state::spawn_conversation_mode_observer(
+        Arc::clone(&conv_mode),
+        control_broadcast.clone(),
+    );
 
     // Supervisor observer: logs every state transition (off the hot path).
     {
@@ -1417,18 +1433,16 @@ async fn async_main() -> Result<()> {
                     break;
                 }
                 let elapsed = last_speech_at_clone.lock().unwrap().elapsed().as_secs();
-                if elapsed >= clear_secs {
-                    let mut mode = conv_mode_clone.lock().unwrap();
-                    if *mode == ConversationMode::Active {
-                        *mode = ConversationMode::Ambient;
-                        *non_user_streak_clone.lock().unwrap() = 0;
-                        drop(mode);
-                        info!(
-                            target: "pipeline",
-                            "Ambient mode: {}s of silence — returning to Ambient",
-                            clear_secs
-                        );
-                    }
+                if elapsed >= clear_secs
+                    && conv_mode_clone
+                        .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
+                {
+                    *non_user_streak_clone.lock().unwrap() = 0;
+                    info!(
+                        target: "pipeline",
+                        "Ambient mode: {}s of silence — returning to Ambient",
+                        clear_secs
+                    );
                 }
             }
         });
@@ -2060,6 +2074,7 @@ async fn async_main() -> Result<()> {
         let ctrl_state = Arc::new(seneschal_control::control::state::ControlState {
             broadcast: control_broadcast.clone(),
             pipeline_state_rx: pipeline_state_rx.clone(),
+            conv_mode: Arc::clone(&conv_mode),
             tts_muted: Arc::clone(&tts_muted),
             play_cancel: Arc::clone(&play_cancel),
             barge_in_tx: events.barge_in_tx.clone(),

@@ -18,11 +18,15 @@ export type PipelineToken =
   | "speaking"
   | "paused";
 
+export type ConversationModeToken = "active" | "ambient" | "ambient_locked";
+
 export interface PipelineSnapshot {
   state: PipelineToken | string;
   utteranceId: number | null;
   pauseReason: string | null;
   ttsMuted: boolean | null;
+  /** Independent conversation-mode axis; absent/null on older daemons. */
+  conversationMode: ConversationModeToken | string | null;
 }
 
 export interface DesktopStatus {

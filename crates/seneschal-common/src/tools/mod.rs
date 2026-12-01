@@ -25,7 +25,7 @@ impl PromptBuildState {
 }
 
 /// Whether Seneschal is actively listening or only responding to its wake word.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationMode {
     /// Default — responds to the enrolled user's voice normally.
     Active,
@@ -34,6 +34,99 @@ pub enum ConversationMode {
     /// Quiet mode activated explicitly by the user via the tool.
     AmbientLocked,
 }
+
+impl ConversationMode {
+    /// Stable token used by the Control API (`/control/state` and SSE).
+    pub fn wire_token(self) -> &'static str {
+        match self {
+            ConversationMode::Active => "active",
+            ConversationMode::Ambient => "ambient",
+            ConversationMode::AmbientLocked => "ambient_locked",
+        }
+    }
+
+    /// Parse a stable Control wire token.
+    pub fn from_wire_token(token: &str) -> Option<Self> {
+        match token {
+            "active" => Some(ConversationMode::Active),
+            "ambient" => Some(ConversationMode::Ambient),
+            "ambient_locked" => Some(ConversationMode::AmbientLocked),
+            _ => None,
+        }
+    }
+}
+
+/// Observable conversation-mode state shared by the audio loop, tools, TUI and
+/// Control. Every production mutation must go through [`Self::update`],
+/// [`Self::compare_and_set`] or [`Self::set`] so a real transition is published
+/// to subscribers (SSE, TUI, future clients) exactly once and in order.
+#[derive(Debug)]
+pub struct ConversationModeHandle {
+    current: Mutex<ConversationMode>,
+    tx: tokio::sync::watch::Sender<ConversationMode>,
+}
+
+impl ConversationModeHandle {
+    pub fn new(initial: ConversationMode) -> Self {
+        let (tx, _) = tokio::sync::watch::channel(initial);
+        Self {
+            current: Mutex::new(initial),
+            tx,
+        }
+    }
+
+    pub fn get(&self) -> ConversationMode {
+        *self.current.lock().unwrap()
+    }
+
+    /// Atomically derive the next mode from the current one.
+    ///
+    /// The closure runs under the mode lock and returns `None` to refuse the
+    /// change. A real transition is published to the watch channel *before*
+    /// the lock is released, so subscribers can never observe a newer value
+    /// before an older one (the previous implementation dropped the guard
+    /// before `send_replace`, which let concurrent publishers reorder the
+    /// observable state).
+    pub fn update<F>(&self, f: F) -> bool
+    where
+        F: FnOnce(ConversationMode) -> Option<ConversationMode>,
+    {
+        let mut current = self.current.lock().unwrap();
+        let Some(next) = f(*current) else {
+            return false;
+        };
+        if next == *current {
+            return false;
+        }
+        *current = next;
+        // `send_replace` keeps the latest value even with no live subscribers,
+        // so a late observer still sees the current state instead of a stale
+        // pre-transition one.
+        self.tx.send_replace(next);
+        true
+    }
+
+    /// Set `next` only when the current mode is still `expected`.
+    ///
+    /// Used by automatic transitions that must not overwrite an explicit user
+    /// choice (for example `AmbientLocked`) made after their snapshot.
+    pub fn compare_and_set(&self, expected: ConversationMode, next: ConversationMode) -> bool {
+        self.update(|current| (current == expected).then_some(next))
+    }
+
+    /// Set the mode. Returns `true` only when the value actually changed; an
+    /// identical set is a no-op and publishes nothing.
+    pub fn set(&self, next: ConversationMode) -> bool {
+        self.update(|_| Some(next))
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ConversationMode> {
+        self.tx.subscribe()
+    }
+}
+
+/// Shared handle used throughout the pipeline.
+pub type SharedConversationMode = Arc<ConversationModeHandle>;
 
 use std::sync::{Arc, Mutex};
 
@@ -229,5 +322,130 @@ impl ToolRegistry {
         };
         info!(target: "tools", "Executing tool: {} args={}", name, args);
         tool.run(args).await
+    }
+}
+
+#[cfg(test)]
+mod conversation_mode_tests {
+    use super::*;
+
+    #[test]
+    fn wire_tokens_round_trip_exactly() {
+        for mode in [
+            ConversationMode::Active,
+            ConversationMode::Ambient,
+            ConversationMode::AmbientLocked,
+        ] {
+            assert_eq!(
+                ConversationMode::from_wire_token(mode.wire_token()),
+                Some(mode)
+            );
+        }
+        assert_eq!(ConversationMode::from_wire_token("locked"), None);
+        assert_eq!(ConversationMode::from_wire_token(""), None);
+    }
+
+    #[test]
+    fn active_is_the_default_initial_state() {
+        let handle = ConversationModeHandle::new(ConversationMode::Active);
+        assert_eq!(handle.get(), ConversationMode::Active);
+        assert_eq!(*handle.subscribe().borrow(), ConversationMode::Active);
+    }
+
+    #[test]
+    fn real_changes_notify_once_and_noop_sets_do_not_publish() {
+        let handle = ConversationModeHandle::new(ConversationMode::Active);
+        let mut rx = handle.subscribe();
+
+        assert!(handle.set(ConversationMode::Ambient));
+        assert!(rx.has_changed().expect("watch channel open"));
+        assert_eq!(*rx.borrow_and_update(), ConversationMode::Ambient);
+
+        assert!(!handle.set(ConversationMode::Ambient));
+        assert!(!rx.has_changed().expect("watch channel open"));
+
+        assert!(handle.set(ConversationMode::Active));
+        assert!(rx.has_changed().expect("watch channel open"));
+        assert_eq!(*rx.borrow_and_update(), ConversationMode::Active);
+    }
+
+    #[test]
+    fn latest_value_survives_without_subscribers() {
+        let handle = ConversationModeHandle::new(ConversationMode::Active);
+        assert!(handle.set(ConversationMode::AmbientLocked));
+        let rx = handle.subscribe();
+        assert_eq!(*rx.borrow(), ConversationMode::AmbientLocked);
+    }
+
+    #[test]
+    fn compare_and_set_only_applies_to_the_expected_value() {
+        let handle = ConversationModeHandle::new(ConversationMode::Active);
+        let mut rx = handle.subscribe();
+
+        assert!(handle.compare_and_set(ConversationMode::Active, ConversationMode::Ambient));
+        assert_eq!(handle.get(), ConversationMode::Ambient);
+        assert!(rx.has_changed().expect("watch channel open"));
+        assert_eq!(*rx.borrow_and_update(), ConversationMode::Ambient);
+
+        // The user switched to AmbientLocked after an automatic path took its
+        // snapshot: the automatic Active→Ambient transition must not overwrite it.
+        assert!(!handle.compare_and_set(ConversationMode::Active, ConversationMode::Ambient));
+        assert_eq!(handle.get(), ConversationMode::Ambient);
+        assert!(!rx.has_changed().expect("watch channel open"));
+    }
+
+    #[test]
+    fn update_refuses_none_and_noops() {
+        let handle = ConversationModeHandle::new(ConversationMode::Active);
+
+        assert!(!handle.update(|_| None));
+        assert_eq!(handle.get(), ConversationMode::Active);
+
+        assert!(!handle.update(|_| Some(ConversationMode::Active)));
+        assert_eq!(handle.get(), ConversationMode::Active);
+
+        assert!(handle.update(|current| {
+            (current == ConversationMode::Active).then_some(ConversationMode::AmbientLocked)
+        }));
+        assert_eq!(handle.get(), ConversationMode::AmbientLocked);
+    }
+
+    /// The published watch value must always match the guarded current value,
+    /// even with concurrent updaters. The previous implementation released the
+    /// mutex before `send_replace`, so two publishers could reach subscribers
+    /// out of order and leave the watch channel stale.
+    #[test]
+    fn published_value_matches_current_under_concurrent_updates() {
+        use std::sync::Arc;
+        use std::thread;
+
+        for _ in 0..100 {
+            let handle = Arc::new(ConversationModeHandle::new(ConversationMode::Active));
+            let rx = handle.subscribe();
+            let mut threads = Vec::new();
+            for _ in 0..4 {
+                let handle = Arc::clone(&handle);
+                threads.push(thread::spawn(move || {
+                    for _ in 0..100 {
+                        handle.update(|current| {
+                            Some(match current {
+                                ConversationMode::Active => ConversationMode::Ambient,
+                                ConversationMode::Ambient | ConversationMode::AmbientLocked => {
+                                    ConversationMode::Active
+                                }
+                            })
+                        });
+                    }
+                }));
+            }
+            for thread in threads {
+                thread.join().expect("updater thread");
+            }
+            assert_eq!(
+                *rx.borrow(),
+                handle.get(),
+                "watch channel diverged from the guarded current value"
+            );
+        }
     }
 }

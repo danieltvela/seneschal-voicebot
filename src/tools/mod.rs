@@ -16,12 +16,14 @@ pub use seneschal_tools_core::WebSearchTool;
 pub use seneschal_tools_core::{ReadClipboardTool, SetClipboardTool};
 
 // Re-export tools moved to seneschal-extras
-pub use seneschal_common::tools::ConversationMode;
+pub use seneschal_common::tools::{
+    ConversationMode, ConversationModeHandle, SharedConversationMode,
+};
 pub use seneschal_extras::DeepResearchTool;
 pub use seneschal_extras::RecoverHistoricalContextTool;
 pub use seneschal_extras::SwitchPluginTool;
 pub use seneschal_extras::TakeScreenshotTool;
-pub use seneschal_extras::conversation_mode::SetConversationModeTool;
+pub use seneschal_extras::conversation_mode::{GetConversationModeTool, SetConversationModeTool};
 pub use seneschal_extras::permission_tool::RespondAgentPermissionTool;
 pub use seneschal_extras::prompt_build::SetPromptBuildTool;
 pub use seneschal_extras::run_agent::{

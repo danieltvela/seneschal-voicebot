@@ -40,7 +40,7 @@ pub use permission::{
     find_deny_option_id, map_transcript_to_option_id, mint_authorization_id,
     permission_options_from_acp_json,
 };
-pub use tools::ConversationMode;
 pub use tools::PromptBuildState;
 pub use tools::Tool;
 pub use tools::ToolRegistry;
+pub use tools::{ConversationMode, ConversationModeHandle, SharedConversationMode};

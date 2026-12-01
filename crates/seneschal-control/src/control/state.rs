@@ -8,6 +8,7 @@ use super::models::ModelControl;
 use super::settings::SettingsService;
 use seneschal_common::PermissionGate;
 use seneschal_common::db::Database;
+use seneschal_common::tools::{ConversationMode, SharedConversationMode};
 use seneschal_core::llm::LlmSession;
 use seneschal_core::pipeline::frames::PipelineFrame;
 use seneschal_core::pipeline::fsm::PipelineState;
@@ -24,9 +25,35 @@ pub fn state_changed_event(state: &PipelineState) -> ControlEvent {
     }
 }
 
+/// Build the `ConversationModeChanged` Control event for a mode transition.
+pub fn conversation_mode_changed_event(mode: ConversationMode) -> ControlEvent {
+    ControlEvent::ConversationModeChanged {
+        mode: mode.wire_token().to_string(),
+    }
+}
+
+/// Forward every real conversation-mode transition to Control subscribers.
+///
+/// Subscribes before spawning so a transition racing startup is still
+/// observed (the watch channel retains the latest value). This observer never
+/// touches chat, notifications or TTS.
+pub fn spawn_conversation_mode_observer(
+    mode: SharedConversationMode,
+    broadcast: ControlBroadcast,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = mode.subscribe();
+    tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            broadcast.send(conversation_mode_changed_event(mode.get()));
+        }
+    })
+}
+
 pub struct ControlState {
     pub broadcast: ControlBroadcast,
     pub pipeline_state_rx: watch::Receiver<PipelineState>,
+    /// Observable conversation mode (issue #5). Independent of the pipeline FSM.
+    pub conv_mode: SharedConversationMode,
     pub tts_muted: Arc<AtomicBool>,
     pub play_cancel: Arc<AtomicBool>,
     pub barge_in_tx: broadcast::Sender<u64>,
@@ -69,6 +96,59 @@ mod tests {
                 assert_eq!(r.as_deref(), reason, "pause reason for {state:?}");
             }
             other => panic!("expected StateChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_forwards_real_transitions_and_skips_noops() {
+        let handle: SharedConversationMode = Arc::new(
+            seneschal_common::ConversationModeHandle::new(ConversationMode::Active),
+        );
+        let broadcast = ControlBroadcast::new(8);
+        let mut rx = broadcast.subscribe();
+        let task = spawn_conversation_mode_observer(Arc::clone(&handle), broadcast);
+
+        handle.set(ConversationMode::Ambient);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("mode event")
+            .expect("broadcast open");
+        assert!(matches!(
+            event,
+            ControlEvent::ConversationModeChanged { ref mode } if mode == "ambient"
+        ));
+
+        // A no-op set must not emit a duplicate event.
+        assert!(!handle.set(ConversationMode::Ambient));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
+
+        handle.set(ConversationMode::AmbientLocked);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("mode event")
+            .expect("broadcast open");
+        assert!(matches!(
+            event,
+            ControlEvent::ConversationModeChanged { ref mode } if mode == "ambient_locked"
+        ));
+        task.abort();
+    }
+
+    #[test]
+    fn maps_every_conversation_mode_to_a_control_event() {
+        for (mode, wire) in [
+            (ConversationMode::Active, "active"),
+            (ConversationMode::Ambient, "ambient"),
+            (ConversationMode::AmbientLocked, "ambient_locked"),
+        ] {
+            match conversation_mode_changed_event(mode) {
+                ControlEvent::ConversationModeChanged { mode } => assert_eq!(mode, wire),
+                other => panic!("expected ConversationModeChanged, got {other:?}"),
+            }
         }
     }
 

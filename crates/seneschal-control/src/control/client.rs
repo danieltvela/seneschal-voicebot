@@ -41,6 +41,9 @@ pub struct StateResponse {
     /// Present when `state == "paused"` (e.g. `"consolidation"`).
     #[serde(default)]
     pub pause_reason: Option<String>,
+    /// Conversation mode token, optional for older daemons (issue #5).
+    #[serde(default)]
+    pub conversation_mode: Option<String>,
 }
 
 /// Request body for the mute endpoint.
@@ -119,6 +122,9 @@ pub enum ClientControlEvent {
     },
     MuteChanged {
         muted: bool,
+    },
+    ConversationModeChanged {
+        mode: String,
     },
     ModelDownloadProgress {
         model_id: String,
@@ -707,6 +713,30 @@ mod tests {
             }
             _ => panic!("wrong event type"),
         }
+    }
+
+    #[test]
+    fn test_parse_sse_conversation_mode_changed() {
+        let event_text =
+            "data: {\"type\":\"conversation_mode_changed\",\"mode\":\"ambient_locked\"}";
+        let event = ControlClient::parse_sse_event(event_text).expect("parse");
+        match event {
+            ClientControlEvent::ConversationModeChanged { mode } => {
+                assert_eq!(mode, "ambient_locked");
+            }
+            _ => panic!("wrong event type"),
+        }
+    }
+
+    #[test]
+    fn state_response_accepts_legacy_payloads_without_mode() {
+        let legacy = r#"{"state":"idle","utterance_id":null,"tts_muted":false}"#;
+        let state: StateResponse = serde_json::from_str(legacy).expect("legacy state");
+        assert_eq!(state.conversation_mode, None);
+
+        let current = r#"{"state":"idle","utterance_id":null,"tts_muted":false,"conversation_mode":"ambient"}"#;
+        let state: StateResponse = serde_json::from_str(current).expect("current state");
+        assert_eq!(state.conversation_mode.as_deref(), Some("ambient"));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub struct PipelineSnapshot {
     pub utterance_id: Option<u64>,
     pub pause_reason: Option<String>,
     pub tts_muted: Option<bool>,
+    /// Conversation mode (`active` / `ambient` / `ambient_locked`) published by
+    /// the daemon as an independent axis; `None` for older daemons.
+    pub conversation_mode: Option<String>,
 }
 
 /// One complete desktop status update sent to the frontend.
@@ -187,6 +190,16 @@ impl StatusHub {
         });
     }
 
+    /// Apply a live conversation-mode transition without losing pipeline or
+    /// mute state. Ignored until a pipeline snapshot exists (no fabrication).
+    pub fn set_conversation_mode(&self, mode: String) {
+        self.publish(|status| {
+            if let Some(pipeline) = status.pipeline.as_mut() {
+                pipeline.conversation_mode = Some(mode);
+            }
+        });
+    }
+
     /// Wait for the next successful Control connection.
     ///
     /// Used after a restart-tier Settings apply so the caller does not race the
@@ -226,19 +239,20 @@ impl StatusHub {
                 utterance_id,
                 pause_reason,
             } => {
-                let tts_muted = self
-                    .snapshot()
-                    .pipeline
-                    .and_then(|pipeline| pipeline.tts_muted);
+                let current = self.snapshot().pipeline;
+                let tts_muted = current.as_ref().and_then(|pipeline| pipeline.tts_muted);
+                let conversation_mode = current.and_then(|pipeline| pipeline.conversation_mode);
                 self.set_pipeline(PipelineSnapshot {
                     state,
                     utterance_id,
                     pause_reason,
                     tts_muted,
+                    conversation_mode,
                 });
             }
             ControlEvent::Error(error) => self.set_error(error),
             ControlEvent::MuteChanged { muted } => self.set_tts_muted(muted),
+            ControlEvent::ConversationModeChanged { mode } => self.set_conversation_mode(mode),
             // Chat state is owned by `ChatHub`; audio and model progress are
             // consumed by their dedicated hubs.
             ControlEvent::Transcript { .. }
@@ -274,6 +288,7 @@ mod tests {
             utterance_id: None,
             pause_reason: None,
             tts_muted: Some(true),
+            conversation_mode: Some("ambient".into()),
         });
 
         hub.apply_control_event(ControlEvent::StateChanged {
@@ -287,6 +302,7 @@ mod tests {
         assert_eq!(pipeline.state, "speaking");
         assert_eq!(pipeline.utterance_id, Some(7));
         assert_eq!(pipeline.tts_muted, Some(true));
+        assert_eq!(pipeline.conversation_mode.as_deref(), Some("ambient"));
     }
 
     #[test]
@@ -297,6 +313,7 @@ mod tests {
             utterance_id: Some(9),
             pause_reason: None,
             tts_muted: Some(false),
+            conversation_mode: Some("active".into()),
         });
 
         hub.apply_control_event(ControlEvent::MuteChanged { muted: true });
@@ -305,6 +322,38 @@ mod tests {
         assert_eq!(pipeline.state, "speaking");
         assert_eq!(pipeline.utterance_id, Some(9));
         assert_eq!(pipeline.tts_muted, Some(true));
+        assert_eq!(pipeline.conversation_mode.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn conversation_mode_change_preserves_pipeline_and_mute_state() {
+        let hub = StatusHub::new();
+        hub.set_pipeline(PipelineSnapshot {
+            state: "thinking".into(),
+            utterance_id: Some(11),
+            pause_reason: None,
+            tts_muted: Some(true),
+            conversation_mode: Some("active".into()),
+        });
+
+        hub.apply_control_event(ControlEvent::ConversationModeChanged {
+            mode: "ambient".into(),
+        });
+
+        let pipeline = hub.snapshot().pipeline.expect("pipeline is present");
+        assert_eq!(pipeline.state, "thinking");
+        assert_eq!(pipeline.utterance_id, Some(11));
+        assert_eq!(pipeline.tts_muted, Some(true));
+        assert_eq!(pipeline.conversation_mode.as_deref(), Some("ambient"));
+    }
+
+    #[test]
+    fn conversation_mode_event_without_snapshot_does_not_fabricate_state() {
+        let hub = StatusHub::new();
+        hub.apply_control_event(ControlEvent::ConversationModeChanged {
+            mode: "ambient".into(),
+        });
+        assert!(hub.snapshot().pipeline.is_none());
     }
 
     #[test]
@@ -315,6 +364,7 @@ mod tests {
             utterance_id: Some(2),
             pause_reason: None,
             tts_muted: None,
+            conversation_mode: None,
         });
 
         hub.daemon_exited(DaemonStatus::Stopped, Some("daemon exited".into()));

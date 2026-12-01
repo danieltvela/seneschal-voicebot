@@ -145,6 +145,9 @@ async fn main() -> anyhow::Result<()> {
                     ClientControlEvent::AgentPermissionResolved { task_id, option_id } => {
                         println!("[Permission] resolved {} -> {}", task_id, option_id);
                     }
+                    ClientControlEvent::ConversationModeChanged { mode } => {
+                        println!("[Mode] {}", mode);
+                    }
                 }
 
                 if !complete_response.is_empty() && !search_results.is_empty() {

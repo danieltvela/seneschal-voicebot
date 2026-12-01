@@ -306,6 +306,26 @@ States match `src/pipeline/fsm.rs::PipelineState` enum. FSM observer logs every 
 
 ---
 
+## Conversation mode (issue #5)
+
+`ConversationMode` (`active` | `ambient` | `ambient_locked`) lives in an
+observable `ConversationModeHandle` shared by the audio loop, tools, TUI and
+Control. Every production mutation goes through `set()`; automatic
+transitions (silence timer, consecutive non-main voices) are published only
+when the value actually changes. A Control observer emits
+`conversation_mode_changed` for each real transition, and `GET /control/state`
+includes the current `conversation_mode` so reconnecting clients recover
+without a delta replay.
+
+`conversation_mode` is an independent axis from the pipeline FSM token:
+Listening/Thinking/Speaking never imply a mode. Automatic transitions are
+visual only — they never synthesize TTS, append a chat turn, or emit a
+`SystemNotification`. A main-user wake word in either ambient state returns to
+Active; a secondary voice using the wake word gets a response without flipping
+the main session.
+
+---
+
 ## Control API (HTTP + SSE)
 
 Available when compiled with `--features control`. Served on port from `CONTROL_PORT`.
@@ -313,7 +333,7 @@ Available when compiled with `--features control`. Served on port from `CONTROL_
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/control/events` | GET | SSE stream of `ControlEvent` JSON (state, tokens, tools, agents, permissions, …). No cumulative byte cap; lag → `Error` miss notice |
-| `/control/state` | GET | Structured state token (`idle`/`listening`/…), `utterance_id`, optional `pause_reason`, `tts_muted` |
+| `/control/state` | GET | Structured state token (`idle`/`listening`/…), `utterance_id`, optional `pause_reason`, `tts_muted`, and `conversation_mode` |
 | `/control/history` | GET | Retrieve conversation history |
 | `/control/sessions` | GET | List conversation sessions |
 | `/control/sessions/{id}/messages` | GET | Messages for a specific session |

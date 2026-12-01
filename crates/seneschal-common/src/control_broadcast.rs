@@ -39,6 +39,12 @@ pub enum ControlEvent {
     MuteChanged {
         muted: bool,
     },
+    /// Conversation-mode transition (issue #5). `mode` is a stable token:
+    /// `active` | `ambient` | `ambient_locked`. Emitted only for real changes,
+    /// including automatic transitions; never accompanied by speech.
+    ConversationModeChanged {
+        mode: String,
+    },
     /// Live input level for the desktop VU meter (issue #34). Linear values in
     /// `[0, 1]`; emitted at the capture chunk cadence.
     AudioLevel {
@@ -156,6 +162,24 @@ mod tests {
             roundtrip(&event),
             ControlEvent::AudioLevel { rms, peak } if rms == 0.25 && peak == 0.75
         ));
+    }
+
+    #[test]
+    fn conversation_mode_changed_uses_a_stable_wire_shape() {
+        for mode in ["active", "ambient", "ambient_locked"] {
+            let event = ControlEvent::ConversationModeChanged {
+                mode: mode.to_string(),
+            };
+            let json = serde_json::to_string(&event).unwrap();
+            assert_eq!(
+                json,
+                format!(r#"{{"type":"conversation_mode_changed","mode":"{mode}"}}"#)
+            );
+            assert!(matches!(
+                roundtrip(&event),
+                ControlEvent::ConversationModeChanged { mode: back } if back == mode
+            ));
+        }
     }
 
     #[test]

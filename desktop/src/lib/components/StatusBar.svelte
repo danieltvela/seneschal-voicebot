@@ -1,8 +1,21 @@
 <script lang="ts">
   import { pipelineLabel, status } from "../status";
+  import { settings } from "../settings";
+  import {
+    languageFromSettings,
+    modeStatus,
+    wakeWordFromSettings,
+  } from "../listeningModes";
+
+  const language = $derived(languageFromSettings($settings));
+  const wakeWord = $derived(wakeWordFromSettings($settings));
+  const mode = $derived($status?.pipeline?.conversationMode ?? null);
 </script>
 
 <footer aria-label="Pipeline status">
+  <div class="mode" data-mode={mode ?? "unknown"}>
+    <span class="mode-label">{modeStatus(mode, language, wakeWord)}</span>
+  </div>
   {#if $status?.pipeline}
     <div class="pipeline {$status.pipeline.state}">
       <span class="state">{pipelineLabel($status.pipeline.state)}</span>
@@ -25,6 +38,22 @@
     padding: 10px 32px;
     border-top: 1px solid #263141;
     background: #101317f2;
+  }
+
+  .mode {
+    margin-bottom: 8px;
+    color: #9aa7b5;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .mode[data-mode="active"] {
+    color: #8fd3a8;
+  }
+
+  .mode[data-mode="ambient"],
+  .mode[data-mode="ambient_locked"] {
+    color: #e6c66f;
   }
 
   .pipeline {

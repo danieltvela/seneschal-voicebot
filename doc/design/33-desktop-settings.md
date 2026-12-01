@@ -54,6 +54,14 @@ restart.
    The UI includes a disabled TTS preview placeholder. The real preview and
    audio tests belong to issue #34.
 
+8. **Listening-mode guide and full wake-word contract.**
+   Settings and the onboarding Finish step render the same reusable mode guide.
+   Re-entry copy reads the effective raw `WAKE_WORD` from the saved Settings
+   snapshot (not an unsaved form value) and preserves every comma-separated
+   alias. When Settings are unavailable the copy is generic and never claims
+   the default word. `HotSettings.wake_word` carries that same full value on
+   hot apply.
+
 ## Consequences
 
 - Config endpoints and Settings state live behind the existing Control API

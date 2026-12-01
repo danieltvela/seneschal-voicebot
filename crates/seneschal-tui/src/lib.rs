@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use app::{Action, App};
 use events::{TuiEvent, TuiEventRx};
 use input::KeyReader;
-use seneschal_common::tools::{ConversationMode, PromptBuildState};
+use seneschal_common::tools::{PromptBuildState, SharedConversationMode};
 use seneschal_core::pipeline::PipelineFrame;
 
 const TICK_MS: u64 = 33; // ~30fps
@@ -38,7 +38,7 @@ pub async fn run(
     mut event_rx: TuiEventRx,
     transcript_tx: mpsc::Sender<PipelineFrame>,
     tts_muted: Arc<AtomicBool>,
-    conv_mode: Arc<Mutex<ConversationMode>>,
+    conv_mode: SharedConversationMode,
     prompt_build_state: Arc<Mutex<PromptBuildState>>,
     initial_history: Vec<(String, String)>,
 ) -> Result<()> {
@@ -102,11 +102,12 @@ pub async fn run(
                                     app.tts_enabled = was_muted;
                                 }
                                 Action::ToggleConversationMode => {
-                                    let from = conv_mode.lock().unwrap().clone();
+                                    let from = conv_mode.get();
                                     app.toggle_conversation_mode();
                                     tracing::info!(
                                         target: "tui",
                                         from = ?from,
+                                        to = ?conv_mode.get(),
                                         "Conversation mode toggled by status bar click"
                                     );
                                 }

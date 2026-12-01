@@ -345,9 +345,12 @@ pub async fn consolidation_task(
         };
 
         // Hot settings (issue #33): reload wake word/language on every cycle.
+        // `wake_word` may be a comma-separated alias list for gating, but the
+        // rebuilt prompt renders a single identity (`Your name is {word}`), so
+        // use the primary alias only (issue #5 review).
         let (wake_word, language) = {
             let hot = hot_settings.lock().unwrap();
-            (hot.wake_word.clone(), hot.language.clone())
+            (hot.primary_wake_word().to_string(), hot.language.clone())
         };
 
         let (needs, approx_tokens, current_pct, msg_count, effective_threshold) = {
@@ -851,6 +854,96 @@ mod tests {
         // … then back to Idle when the cycle completes.
         wait_for(&mut rx, "idle").await;
         assert!(!rx.borrow().is_busy());
+
+        handle.abort();
+    }
+
+    /// Regression (issue #5): a multi-alias `WAKE_WORD` keeps the full list in
+    /// `HotSettings` for gating and mode answers, but the prompt rebuilt by
+    /// consolidation must still render a single identity — the primary alias.
+    #[tokio::test]
+    async fn consolidation_with_multi_alias_wake_word_keeps_primary_identity() {
+        let mut session = LlmSession::new(&"s".repeat(2000));
+        for i in 0..2 {
+            session.add_user_turn(&format!("Pregunta {i}"));
+            session.add_assistant_turn(&format!("Respuesta {i}"));
+        }
+        let session = Arc::new(Mutex::new(session));
+
+        let events = Arc::new(PipelineEvents::new());
+        let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let (transcript_tx, mut transcript_rx) = mpsc::channel::<PipelineFrame>(8);
+        let (proactive_tx, _proactive_rx) = mpsc::channel::<ProactiveEvent>(8);
+
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let db = Database::new(db_dir.path().join("t.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let session_id = db.get_or_create_session().await.unwrap();
+
+        // Never called on this path; the type is required by the signature.
+        let background_client: Arc<dyn LlmProvider> = Arc::new(crate::llm::OpenAiLlmProvider::new(
+            "http://127.0.0.1:1",
+            "unused",
+            16,
+            0.0,
+        ));
+
+        let handle = tokio::spawn(consolidation_task(
+            Arc::clone(&events),
+            Arc::new(state_tx),
+            state_rx.clone(),
+            transcript_tx,
+            Arc::clone(&session),
+            Arc::new(Mutex::new(PromptBuildState::Inactive)),
+            background_client,
+            db,
+            session_id,
+            10, // context_tokens — tiny → consolidation needed
+            10, // keep_turns — ≥ messages → nothing summarised
+            50, // threshold_pct
+            0,  // idle_consolidation_secs — announced path only
+            50, // idle_min_context_pct
+            "base".into(),
+            "seneschal".into(), // ignored: hot settings are authoritative
+            String::new(),
+            String::new(),
+            "es".into(),
+            proactive_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(seneschal_common::settings::HotSettings {
+                language: "es".to_string(),
+                wake_word: "seneschal,jardis".to_string(),
+            })),
+        ));
+
+        let mut rx = state_rx;
+        // Kick the post-turn consolidation cycle.
+        events.llm_post_finished.notify_one();
+
+        // The task announces, then waits for the second LLM-post-finished.
+        let announced = tokio::time::timeout(Duration::from_secs(5), transcript_rx.recv())
+            .await
+            .expect("consolidation should emit a notification")
+            .expect("transcript channel open");
+        assert!(matches!(
+            announced,
+            PipelineFrame::SystemNotification { .. }
+        ));
+        events.llm_post_finished.notify_one();
+
+        wait_for(&mut rx, "paused").await;
+        wait_for(&mut rx, "idle").await;
+
+        let prompt = session.lock().unwrap().system_prompt().to_string();
+        assert!(
+            prompt.contains("Your name is seneschal."),
+            "primary alias must survive consolidation: {prompt}"
+        );
+        assert!(
+            !prompt.contains("seneschal,jardis"),
+            "the raw alias list must never become the assistant identity: {prompt}"
+        );
 
         handle.abort();
     }

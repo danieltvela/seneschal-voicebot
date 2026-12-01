@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use super::events::{InputSource, PipelineState, TuiEvent};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::layout::Rect;
-use seneschal_common::tools::{ConversationMode, PromptBuildState};
+use seneschal_common::tools::{ConversationMode, PromptBuildState, SharedConversationMode};
 
 /// Action returned by key event handling.
 #[derive(Debug)]
@@ -132,7 +132,7 @@ pub struct App {
     /// Whether the app should quit.
     pub should_quit: bool,
     /// Shared conversation mode — read each render tick directly from the pipeline.
-    pub conv_mode: Arc<Mutex<ConversationMode>>,
+    pub conv_mode: SharedConversationMode,
     /// Shared prompt-build state — read each render tick directly from the pipeline.
     pub prompt_build_state: Arc<Mutex<PromptBuildState>>,
     /// Scroll offset in lines (first visible line in the history view).
@@ -157,7 +157,7 @@ pub struct App {
 
 impl App {
     pub fn new(
-        conv_mode: Arc<Mutex<ConversationMode>>,
+        conv_mode: SharedConversationMode,
         prompt_build_state: Arc<Mutex<PromptBuildState>>,
     ) -> Self {
         Self {
@@ -473,12 +473,13 @@ impl App {
     /// `Ambient`/`AmbientLocked` → `Active`. An operator click overrides the
     /// tool-set lock (`AmbientLocked`).
     pub fn toggle_conversation_mode(&mut self) {
-        let mut mode = self.conv_mode.lock().unwrap();
-        *mode = if matches!(*mode, ConversationMode::Active) {
-            ConversationMode::Ambient
-        } else {
-            ConversationMode::Active
-        };
+        self.conv_mode.update(|current| {
+            Some(if matches!(current, ConversationMode::Active) {
+                ConversationMode::Ambient
+            } else {
+                ConversationMode::Active
+            })
+        });
     }
 
     fn take_submit_action(&mut self) -> Option<Action> {
@@ -715,7 +716,9 @@ mod tests {
 
     fn test_app() -> App {
         App::new(
-            Arc::new(Mutex::new(ConversationMode::Active)),
+            Arc::new(seneschal_common::ConversationModeHandle::new(
+                ConversationMode::Active,
+            )),
             Arc::new(Mutex::new(PromptBuildState::Inactive)),
         )
     }
@@ -1069,19 +1072,19 @@ mod tests {
     fn toggle_conversation_mode_flips_active_ambient_active() {
         // test_app() arranca en Active. Dos clicks deben devolver al modo.
         let mut app = test_app();
-        assert_eq!(*app.conv_mode.lock().unwrap(), ConversationMode::Active);
+        assert_eq!(app.conv_mode.get(), ConversationMode::Active);
         app.toggle_conversation_mode();
-        assert_eq!(*app.conv_mode.lock().unwrap(), ConversationMode::Ambient);
+        assert_eq!(app.conv_mode.get(), ConversationMode::Ambient);
         app.toggle_conversation_mode();
-        assert_eq!(*app.conv_mode.lock().unwrap(), ConversationMode::Active);
+        assert_eq!(app.conv_mode.get(), ConversationMode::Active);
     }
 
     #[test]
     fn toggle_conversation_mode_unlocks_ambient_locked() {
         // Un click del operador anula el lock seteado por la tool LLM.
         let mut app = test_app();
-        *app.conv_mode.lock().unwrap() = ConversationMode::AmbientLocked;
+        app.conv_mode.set(ConversationMode::AmbientLocked);
         app.toggle_conversation_mode();
-        assert_eq!(*app.conv_mode.lock().unwrap(), ConversationMode::Active);
+        assert_eq!(app.conv_mode.get(), ConversationMode::Active);
     }
 }

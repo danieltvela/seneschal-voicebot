@@ -17,7 +17,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use seneschal_common::tools::ConversationMode;
+use seneschal_common::tools::{ConversationMode, SharedConversationMode};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::buffer::AudioBuffer;
 use seneschal_core::audio::filler::FillerController;
@@ -30,6 +30,49 @@ use crate::config::Config;
 /// Utterances shorter than this are only processed when they produced text
 /// (the macOS speech provider's short-utterance path can close in <50 ms).
 pub const MIN_SPEECH_DURATION_MS: u32 = 300;
+
+/// What the ambient/active gate does with one final transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeGateDecision {
+    /// Hand the transcript to the LLM; `switch_to_active` is true only for the
+    /// main user's wake word in an ambient mode.
+    Respond { switch_to_active: bool },
+    /// Keep the transcript out of the LLM (buffered when ambient + main user).
+    GatedOut,
+}
+
+/// Pure ambient/active gating decision (issue #5 extraction).
+///
+/// Preserves the long-standing behavior: Active responds only to the main
+/// speaker; ambient modes require a configured wake word. A main-user wake word
+/// returns to Active, while a secondary voice with the wake word gets a response
+/// without flipping the main session.
+pub fn mode_gate_decision(
+    mode: ConversationMode,
+    is_main_speaker: bool,
+    has_wake_word: bool,
+) -> ModeGateDecision {
+    match mode {
+        ConversationMode::Active => {
+            if is_main_speaker {
+                ModeGateDecision::Respond {
+                    switch_to_active: false,
+                }
+            } else {
+                ModeGateDecision::GatedOut
+            }
+        }
+        ConversationMode::Ambient | ConversationMode::AmbientLocked => {
+            if !has_wake_word {
+                ModeGateDecision::GatedOut
+            } else {
+                ModeGateDecision::Respond {
+                    switch_to_active: is_main_speaker,
+                }
+            }
+        }
+    }
+}
 
 /// Per-batch handler context. Holds mutable references to the audio loop's
 /// locals and clones of the shared Arcs; construct one per event batch.
@@ -47,7 +90,7 @@ pub struct AudioEvents<'a> {
     pub t_vad_end: Arc<Mutex<Option<Instant>>>,
     pub last_speech_at: Arc<Mutex<Instant>>,
     pub non_user_streak: Arc<Mutex<u8>>,
-    pub conv_mode: Arc<Mutex<ConversationMode>>,
+    pub conv_mode: SharedConversationMode,
     pub ambient_buffer: Arc<Mutex<AmbientBuffer>>,
     pub announcement_window: Arc<Mutex<AnnouncementWindow>>,
     pub no_speech_gate: NoSpeechGate,
@@ -231,17 +274,16 @@ impl<'a> AudioEvents<'a> {
                 if !is_main_speaker {
                     let mut streak = self.non_user_streak.lock().unwrap();
                     *streak = streak.saturating_add(1);
-                    if *streak >= self.config.speaker_ambient_trigger {
-                        let mut mode = self.conv_mode.lock().unwrap();
-                        if *mode == ConversationMode::Active {
-                            *mode = ConversationMode::Ambient;
-                            drop(mode);
-                            info!(
-                                target: "pipeline",
-                                "Ambient mode: {} consecutive non-user voices",
-                                *streak
-                            );
-                        }
+                    if *streak >= self.config.speaker_ambient_trigger
+                        && self
+                            .conv_mode
+                            .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
+                    {
+                        info!(
+                            target: "pipeline",
+                            "Ambient mode: {} consecutive non-user voices",
+                            *streak
+                        );
                     }
                     drop(streak);
                     // Buffer non-main-speaker transcript regardless of mode.
@@ -287,7 +329,7 @@ impl<'a> AudioEvents<'a> {
                 }
 
                 // ── Ambient/Active mode gating with wake word ─────────
-                let mode_snapshot = self.conv_mode.lock().unwrap().clone();
+                let mode_snapshot = self.conv_mode.get();
                 let is_ambient = matches!(
                     mode_snapshot,
                     ConversationMode::Ambient | ConversationMode::AmbientLocked
@@ -296,20 +338,27 @@ impl<'a> AudioEvents<'a> {
                 // list; any entry triggers a response.
                 let has_wake_word = self.config.has_wake_word(&segment_text);
 
-                if is_ambient {
-                    if has_wake_word && is_main_speaker {
+                match mode_gate_decision(mode_snapshot, is_main_speaker, has_wake_word) {
+                    ModeGateDecision::Respond {
+                        switch_to_active: true,
+                    } => {
                         // Main user + wake word → respond AND switch to Active
-                        *self.conv_mode.lock().unwrap() = ConversationMode::Active;
+                        self.conv_mode.set(ConversationMode::Active);
                         info!(target: "pipeline", "Main user wake word — switching to Active");
                         // Fall through → respond normally
-                    } else if has_wake_word {
-                        // Secondary voice + wake word → respond BUT stay Ambient
-                        info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
+                    }
+                    ModeGateDecision::Respond {
+                        switch_to_active: false,
+                    } => {
+                        if is_ambient && !is_main_speaker {
+                            // Secondary voice + wake word → respond BUT stay Ambient
+                            info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
+                        }
                         // Fall through → respond normally (mode unchanged)
-                    } else {
-                        // No wake word → buffer (already buffered for
-                        // non-main above) and skip LLM pipeline.
-                        if is_main_speaker {
+                    }
+                    ModeGateDecision::GatedOut => {
+                        if is_ambient && is_main_speaker {
+                            // No wake word → buffer and skip LLM pipeline.
                             self.ambient_buffer
                                 .lock()
                                 .unwrap()
@@ -323,18 +372,6 @@ impl<'a> AudioEvents<'a> {
                         self.tui_state(seneschal_tui::events::PipelineState::Idle);
                         return;
                     }
-                } else {
-                    // Active mode
-                    if !is_main_speaker {
-                        // Non-main user in Active → discard (already buffered
-                        // above in the mode-change side effects section).
-                        // issue #220: same as the Ambient no-wake-word branch
-                        // — the turn dies here, so return the TUI to Idle.
-                        #[cfg(feature = "tui")]
-                        self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                        return;
-                    }
-                    // Main user in Active → respond normally (fall through)
                 }
 
                 // ── Ambient context injection ──────────────────────────
@@ -415,7 +452,7 @@ pub(crate) mod test_support {
         t_vad_end: Arc<Mutex<Option<Instant>>>,
         last_speech_at: Arc<Mutex<Instant>>,
         non_user_streak: Arc<Mutex<u8>>,
-        conv_mode: Arc<Mutex<ConversationMode>>,
+        conv_mode: SharedConversationMode,
         ambient_buffer: Arc<Mutex<AmbientBuffer>>,
         announcement_window: Arc<Mutex<AnnouncementWindow>>,
         no_speech_gate: NoSpeechGate,
@@ -451,7 +488,9 @@ pub(crate) mod test_support {
                 t_vad_end: Arc::new(Mutex::new(None)),
                 last_speech_at: Arc::new(Mutex::new(Instant::now())),
                 non_user_streak: Arc::new(Mutex::new(0)),
-                conv_mode: Arc::new(Mutex::new(ConversationMode::Active)),
+                conv_mode: Arc::new(seneschal_common::ConversationModeHandle::new(
+                    ConversationMode::Active,
+                )),
                 ambient_buffer: Arc::new(Mutex::new(AmbientBuffer::new(30, 3))),
                 announcement_window: Arc::new(Mutex::new(AnnouncementWindow::new())),
                 no_speech_gate: NoSpeechGate::default(),
@@ -513,7 +552,7 @@ pub(crate) mod test_support {
             self.t_speech_start.is_some()
         }
 
-        pub(crate) fn conv_mode(&self) -> Arc<Mutex<ConversationMode>> {
+        pub(crate) fn conv_mode(&self) -> SharedConversationMode {
             Arc::clone(&self.conv_mode)
         }
 
@@ -729,7 +768,7 @@ mod tests {
     #[tokio::test]
     async fn ambient_mode_without_wake_word_skips_llm() {
         let mut f = fixture();
-        *f.ctx.conv_mode().lock().unwrap() = ConversationMode::Ambient;
+        f.ctx.conv_mode().set(ConversationMode::Ambient);
         f.ctx
             .handle(SpeechEvent::SpeechStart { segment_seq: 9 }, &[0.1; 1600])
             .await;
@@ -743,5 +782,66 @@ mod tests {
             )
             .await;
         assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn active_main_speaker_responds_without_switching() {
+        assert_eq!(
+            mode_gate_decision(ConversationMode::Active, true, false),
+            ModeGateDecision::Respond {
+                switch_to_active: false
+            }
+        );
+    }
+
+    #[test]
+    fn active_secondary_speaker_is_discarded() {
+        assert_eq!(
+            mode_gate_decision(ConversationMode::Active, false, true),
+            ModeGateDecision::GatedOut
+        );
+    }
+
+    #[test]
+    fn main_wake_word_in_both_ambient_modes_returns_to_active() {
+        for mode in [ConversationMode::Ambient, ConversationMode::AmbientLocked] {
+            assert_eq!(
+                mode_gate_decision(mode, true, true),
+                ModeGateDecision::Respond {
+                    switch_to_active: true
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_wake_word_in_ambient_responds_but_keeps_mode() {
+        for mode in [ConversationMode::Ambient, ConversationMode::AmbientLocked] {
+            assert_eq!(
+                mode_gate_decision(mode, false, true),
+                ModeGateDecision::Respond {
+                    switch_to_active: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ambient_without_wake_word_remains_gated() {
+        for mode in [ConversationMode::Ambient, ConversationMode::AmbientLocked] {
+            assert_eq!(
+                mode_gate_decision(mode, true, false),
+                ModeGateDecision::GatedOut
+            );
+            assert_eq!(
+                mode_gate_decision(mode, false, false),
+                ModeGateDecision::GatedOut
+            );
+        }
     }
 }

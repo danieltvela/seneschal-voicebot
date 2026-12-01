@@ -11,6 +11,7 @@
     loadOnboardingState,
     shouldAutoOpenOnboarding,
   } from "./lib/onboarding";
+  import { loadSettings } from "./lib/settings";
   import {
     connectionLabel,
     daemonLabel,
@@ -45,6 +46,10 @@
 
   onMount(async () => {
     void initStatus();
+    // Load effective Settings independently so the footer can explain the
+    // configured wake word before the user opens Settings. Never awaited for
+    // onboarding first paint; failure leaves generic footer copy.
+    void loadSettings().catch(() => undefined);
     void checkUpdates();
     try {
       const state = await loadOnboardingState();

@@ -99,6 +99,13 @@ interrupted run (`in_progress`) reopens on the next launch and resumes the
 stored step; explicit Cancel clears `in_progress` and the only way back in is
 Settings → "Run setup again".
 
+The Finish step also carries a static listening-modes guide (Active, automatic
+Ambient, user-selected Ambient locked, configured re-entry phrase, and the
+secondary-voice exception), rendered from the effective Settings language and
+full `WAKE_WORD` value. Issue #40 still owns the overlay, steps, completion
+marker and greeting suppression; this is explanatory content only and adds no
+step or persisted state.
+
 If bootstrap fails (defaults, settings or the model catalog), the flow shows
 the error with **Retry** and **Cancel** instead of only the message. Retry
 re-runs the same bootstrap; Cancel persists `in_progress=false` before

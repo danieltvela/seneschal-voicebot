@@ -20,6 +20,8 @@
   } from "../models";
   import { runTtsPreview } from "../audio";
   import { status } from "../status";
+  import { languageFromSettings, wakeWordFromSettings } from "../listeningModes";
+  import ListeningModeGuide from "./ListeningModeGuide.svelte";
 
   type FormValue = string | number | boolean | null;
 
@@ -258,6 +260,11 @@
   {:else if loadError}
     <p class="error" role="alert">{loadError}</p>
   {:else if $settings}
+    <ListeningModeGuide
+      language={languageFromSettings($settings)}
+      wakeWord={wakeWordFromSettings($settings)}
+      mode={$status?.pipeline?.conversationMode ?? null}
+    />
     {#each CATEGORY_ORDER as category}
       {#if fieldsIn(category).length > 0}
         <h2>{CATEGORY_LABELS[category] ?? category}</h2>

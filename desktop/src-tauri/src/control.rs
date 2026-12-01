@@ -46,6 +46,9 @@ pub enum ControlEvent {
     MuteChanged {
         muted: bool,
     },
+    ConversationModeChanged {
+        mode: String,
+    },
     SystemNotification {
         text: String,
     },
@@ -78,6 +81,8 @@ struct StateWire {
     tts_muted: bool,
     #[serde(default)]
     pause_reason: Option<String>,
+    #[serde(default)]
+    conversation_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,6 +270,7 @@ impl ControlBridge {
             utterance_id: state.utterance_id,
             pause_reason: state.pause_reason,
             tts_muted: Some(state.tts_muted),
+            conversation_mode: state.conversation_mode,
         })
     }
 
@@ -313,7 +319,7 @@ impl ControlBridge {
             ControlEvent::SystemNotification { text } => {
                 chat.apply_system_notification(text);
             }
-            ControlEvent::MuteChanged { .. } => {
+            ControlEvent::MuteChanged { .. } | ControlEvent::ConversationModeChanged { .. } => {
                 status.apply_control_event(event);
             }
             ControlEvent::AudioLevel { rms, peak } => {
@@ -451,6 +457,10 @@ pub fn parse_control_event(frame: &str) -> Option<ControlEvent> {
             let event = serde_json::from_value::<MuteChangedWire>(value).ok()?;
             Some(ControlEvent::MuteChanged { muted: event.muted })
         }
+        "conversation_mode_changed" => {
+            let event = serde_json::from_value::<ConversationModeChangedWire>(value).ok()?;
+            Some(ControlEvent::ConversationModeChanged { mode: event.mode })
+        }
         "system_notification" => {
             let event = serde_json::from_value::<SystemNotificationWire>(value).ok()?;
             Some(ControlEvent::SystemNotification { text: event.text })
@@ -521,6 +531,11 @@ struct ToolCallWire {
 #[derive(Debug, Deserialize)]
 struct MuteChangedWire {
     muted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConversationModeChangedWire {
+    mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -650,6 +665,34 @@ mod tests {
     }
 
     #[test]
+    fn sse_parser_accepts_conversation_mode_changed() {
+        let event = parse_control_event(
+            "data: {\"type\":\"conversation_mode_changed\",\"mode\":\"ambient_locked\"}",
+        );
+        assert_eq!(
+            event,
+            Some(ControlEvent::ConversationModeChanged {
+                mode: "ambient_locked".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn state_wire_accepts_legacy_payload_without_conversation_mode() {
+        let wire: StateWire = serde_json::from_str(
+            r#"{"state":"idle","utterance_id":null,"tts_muted":false}"#,
+        )
+        .expect("legacy state");
+        assert_eq!(wire.conversation_mode, None);
+
+        let wire: StateWire = serde_json::from_str(
+            r#"{"state":"idle","utterance_id":null,"tts_muted":false,"conversation_mode":"ambient"}"#,
+        )
+        .expect("current state");
+        assert_eq!(wire.conversation_mode.as_deref(), Some("ambient"));
+    }
+
+    #[test]
     fn sse_parser_accepts_chat_mute_and_system_events() {
         let transcript = parse_control_event(
             "data: {\"type\":\"transcript\",\"utterance_id\":4,\"text\":\"hola\",\"source\":\"voice\"}",
@@ -729,7 +772,8 @@ mod tests {
             Json(serde_json::json!({
                 "state": "thinking",
                 "utterance_id": 2,
-                "tts_muted": false
+                "tts_muted": false,
+                "conversation_mode": "ambient"
             }))
         };
         let sessions = || async {
@@ -812,6 +856,13 @@ mod tests {
         let status = wait_for_connected(&mut rx).await;
         assert_eq!(status.daemon, DaemonStatus::Running);
         assert!(status.last_reconnect_ms.is_some());
+        assert_eq!(
+            status
+                .pipeline
+                .as_ref()
+                .and_then(|pipeline| pipeline.conversation_mode.as_deref()),
+            Some("ambient")
+        );
 
         // History is hydrated before the bridge reports connected.
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), chat_rx.recv())

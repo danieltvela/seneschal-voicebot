@@ -91,6 +91,7 @@ sleeps, so they are **not** the contract proof. In particular:
 | `ambient_mode_responds_when_wake_word_present` | Ambient mode lets through utterances containing the wake word |
 | `ambient_mode_responds_to_any_of_multiple_wake_words` | Multiple wake words (issue #228): any configured word lets the utterance through |
 | `ambient_mode_discards_utterance_matching_no_wake_word` | Multiple wake words (issue #228): transcript matching none is discarded |
+| `e2e_conversation_mode_tools_are_authoritative_and_silent` | Issue #5: `get_conversation_mode` reads the shared handle and full wake-word list, `set_conversation_mode` switches it, and neither tool synthesizes speech or appends chat turns |
 | `multi_sentence_response_splits_into_sentences` | SentenceSplitter emits ≥ 2 TTS chunks for a multi-sentence reply |
 | `db_persists_multiple_turns` | DB accumulates 2 assistant messages across 2 pipeline calls |
 

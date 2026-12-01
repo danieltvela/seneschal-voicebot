@@ -106,6 +106,13 @@ describe("desktop first-run onboarding presentation (issue #40)", () => {
     expect(open).not.toMatch(/\bview\s*=/);
   });
 
+  it("adds the mode guide only as Finish content (issue #5)", () => {
+    const finish = sliceBetween(onboarding, 'step === "finish"', "{#if actionError}");
+    expect(finish).toContain("<ListeningModeGuide");
+    expect(finish).toContain("wakeWordFromSettings($settings)");
+    expect(onboarding).toContain('import ListeningModeGuide from "./ListeningModeGuide.svelte"');
+  });
+
   it("lets the user exit or retry when setup initialization fails", () => {
     // A failed bootstrap used to render only the error text, trapping the user
     // in the full-screen flow because the normal navigation was unmounted.

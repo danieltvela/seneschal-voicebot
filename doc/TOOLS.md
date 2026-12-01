@@ -341,10 +341,26 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 |---|---|
 | **File** | `conversation_mode.rs` |
 | **Type** | Synchronous |
-| **Description** | Switches between **Active** and **Ambient** listening modes. `AmbientLocked` stays locked until the user explicitly requests Active. |
+| **Description** | Switches between **Active** and **Ambient** listening modes. `AmbientLocked` stays locked until the user explicitly requests Active. Malformed input leaves the current mode unchanged. |
 | **Parameters** | `{ "mode": "active" | "ambient" }` |
-| **Dependencies** | `Arc<Mutex<ConversationMode>>` |
+| **Dependencies** | `SharedConversationMode` |
 | **Registered** | Always |
+
+#### `get_conversation_mode` — `src/tools/conversation_mode.rs`
+
+| Property | Value |
+|---|---|
+| **File** | `conversation_mode.rs` |
+| **Type** | Synchronous |
+| **Description** | Returns the authoritative current mode (`Active`, `Ambient`, or `AmbientLocked`) in the configured language. Ambient answers include the full effective `WAKE_WORD` list as the re-entry phrase; Active answers say the main user needs no wake word. Never mutates state and never appends a tutorial. |
+| **Parameters** | None |
+| **Dependencies** | `SharedConversationMode` + `Arc<Mutex<HotSettings>>` |
+| **Registered** | Always, beside `set_conversation_mode` |
+
+Both tools are reachable through normal voice turns and desktop/TUI text input
+via the standard LLM tool loop. The wake-word gate is unchanged: in Ambient the
+user must still say the configured wake word before a mode question/command can
+run.
 
 #### `set_prompt_build` — `src/tools/prompt_build.rs`
 

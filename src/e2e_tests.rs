@@ -34,8 +34,9 @@ use crate::config::Config;
 use crate::db::Database;
 use seneschal_common::config::parse_wake_words;
 use seneschal_common::events::ProactiveEvent;
-use seneschal_common::tools::ConversationMode;
+use seneschal_common::settings::HotSettings;
 use seneschal_common::tools::ToolRegistry;
+use seneschal_common::tools::{ConversationMode, SharedConversationMode};
 use seneschal_common::{ControlBroadcast, ControlEvent};
 use seneschal_core::audio::output::AudioOutput;
 use seneschal_core::llm::{LlmProvider, LlmSession, OpenAiLlmProvider, StreamToken};
@@ -44,6 +45,7 @@ use seneschal_core::pipeline::{
 };
 use seneschal_core::stt::{SpeechEvent, TranscriptionQuality};
 use seneschal_core::tts::{TtsEngine, mock_tts::MockTts};
+use seneschal_extras::{GetConversationModeTool, SetConversationModeTool};
 
 // ── SSE helpers ───────────────────────────────────────────────────────────────
 
@@ -97,7 +99,7 @@ struct E2eHarness {
     pub session_id: Uuid,
     pub tools: Arc<std::sync::Mutex<ToolRegistry>>,
     /// Shared conversation mode (mimics the audio loop's conv_mode).
-    pub conv_mode: Arc<Mutex<ConversationMode>>,
+    pub conv_mode: SharedConversationMode,
     // Kept alive so the temp directory isn't deleted before the test ends.
     _db_dir: tempfile::TempDir,
     state_tx: Arc<tokio::sync::watch::Sender<PipelineState>>,
@@ -174,7 +176,9 @@ impl E2eHarness {
         let play_cancel = Arc::new(AtomicBool::new(false));
         let (state_tx, state_rx) = tokio::sync::watch::channel(PipelineState::Idle);
         let state_tx = Arc::new(state_tx);
-        let conv_mode = Arc::new(Mutex::new(ConversationMode::Active));
+        let conv_mode = Arc::new(seneschal_common::ConversationModeHandle::new(
+            ConversationMode::Active,
+        ));
 
         Self {
             server,
@@ -231,7 +235,7 @@ impl E2eHarness {
     /// Run the pipeline in ambient mode. `wake_words` may hold a
     /// comma-separated list (issue #228).
     async fn run_ambient(&self, transcript: &str, wake_words: &str) {
-        *self.conv_mode.lock().unwrap() = ConversationMode::Ambient;
+        self.conv_mode.set(ConversationMode::Ambient);
         self.run_with_opts(transcript, wake_words).await
     }
 
@@ -389,7 +393,7 @@ impl E2eHarness {
     }
 
     async fn run_with_opts(&self, transcript: &str, wake_words: &str) {
-        let mode = self.conv_mode.lock().unwrap().clone();
+        let mode = self.conv_mode.get();
         let is_ambient = matches!(
             mode,
             ConversationMode::Ambient | ConversationMode::AmbientLocked
@@ -411,7 +415,7 @@ impl E2eHarness {
         // In AmbientLocked mode, wake word responds but mode stays locked
         // (mimicking secondary-voice behavior at the harness level).
         if mode == ConversationMode::Ambient && has_wake {
-            *self.conv_mode.lock().unwrap() = ConversationMode::Active;
+            self.conv_mode.set(ConversationMode::Active);
         }
 
         if transcript.trim().is_empty() {
@@ -1998,7 +2002,7 @@ async fn ambient_mode_wake_word_by_main_user_switches_to_active() {
         after_first
     );
     assert_eq!(
-        *h.conv_mode.lock().unwrap(),
+        h.conv_mode.get(),
         ConversationMode::Active,
         "mode should be Active after main-user wake word"
     );
@@ -2022,7 +2026,7 @@ async fn ambient_mode_wake_word_by_secondary_voice_responds_but_stays_ambient() 
     h.mock_llm_response("Claro, son las once.").await;
 
     // Start in AmbientLocked mode.
-    *h.conv_mode.lock().unwrap() = ConversationMode::AmbientLocked;
+    h.conv_mode.set(ConversationMode::AmbientLocked);
 
     // Wake word in AmbientLocked → respond, but mode stays AmbientLocked.
     h.run_with_opts("seneschal, ¿qué hora es?", "seneschal")
@@ -2034,7 +2038,7 @@ async fn ambient_mode_wake_word_by_secondary_voice_responds_but_stays_ambient() 
         sentences
     );
     assert_eq!(
-        *h.conv_mode.lock().unwrap(),
+        h.conv_mode.get(),
         ConversationMode::AmbientLocked,
         "mode should remain AmbientLocked after secondary-voice wake word"
     );
@@ -2059,9 +2063,57 @@ async fn active_mode_discards_non_main_user_speech() {
     let sentences = h.tts_sentences();
     // In the current harness, Active mode always passes through.
     // The actual discard-by-speaker-identity happens one level up in the audio loop.
-    assert_eq!(*h.conv_mode.lock().unwrap(), ConversationMode::Active);
+    assert_eq!(h.conv_mode.get(), ConversationMode::Active);
     // Note: full speaker-based gating requires the audio loop (main.rs) which
     // is not exercised by the E2eHarness mock pipeline.
+}
+
+/// Issue #5: the authoritative mode tools work through the same shared handle
+/// the audio loop uses, preserve the full wake-word list, and produce no
+/// automatic speech or chat output.
+#[tokio::test]
+#[ignore]
+async fn e2e_conversation_mode_tools_are_authoritative_and_silent() {
+    let h = E2eHarness::new().await;
+    let hot = Arc::new(Mutex::new(HotSettings {
+        language: "es".to_string(),
+        wake_word: "seneschal,jardis".to_string(),
+    }));
+    {
+        let mut tools = h.tools.lock().unwrap();
+        tools.register(GetConversationModeTool::new(
+            Arc::clone(&h.conv_mode),
+            Arc::clone(&hot),
+        ));
+        tools.register(SetConversationModeTool::new(Arc::clone(&h.conv_mode)));
+    }
+
+    let get = |name: &str| h.tools.lock().unwrap().get_tool_arc(name).unwrap();
+
+    let reply = get("get_conversation_mode").run("{}").await;
+    assert!(reply.contains("modo activo"), "{reply}");
+    assert!(h.tts_sentences().is_empty());
+    assert!(h.db_messages().await.is_empty());
+
+    let reply = get("set_conversation_mode")
+        .run(r#"{"mode":"ambient"}"#)
+        .await;
+    assert_eq!(reply, "Ambient mode activated.");
+    assert_eq!(h.conv_mode.get(), ConversationMode::AmbientLocked);
+
+    let reply = get("get_conversation_mode").run("{}").await;
+    assert!(reply.contains("ambiente bloqueado"), "{reply}");
+    assert!(reply.contains("«seneschal» o «jardis»"), "{reply}");
+
+    let reply = get("set_conversation_mode")
+        .run(r#"{"mode":"active"}"#)
+        .await;
+    assert_eq!(reply, "Active mode restored.");
+    assert_eq!(h.conv_mode.get(), ConversationMode::Active);
+
+    // Mutating the shared mode never synthesizes speech or appends chat turns.
+    assert!(h.captured.lock().unwrap().is_empty());
+    assert!(h.db_messages().await.is_empty());
 }
 
 // ── Deep Worker (issue #236) ───────────────────────────────────────────────────

@@ -218,7 +218,9 @@ impl SettingsService {
     async fn publish_hot_settings(&self, config: &seneschal_common::config::Config) {
         let hot = HotSettings {
             language: config.language.clone(),
-            wake_word: config.primary_wake_word().to_string(),
+            // Full effective WAKE_WORD value (may be a comma-separated list),
+            // so mode-status answers and guides preserve every alias.
+            wake_word: config.wake_word.clone(),
         };
         *self.hot_settings.lock().unwrap() = hot.clone();
         if self.hot_tx.send(hot).await.is_err() {
@@ -933,6 +935,36 @@ pub(crate) mod tests {
         )
         .unwrap();
         (Arc::new(service), tts, output, hot, hot_rx)
+    }
+
+    /// Issue #5: hot Settings must preserve the full comma-separated wake-word
+    /// list so mode answers and re-entry instructions keep every alias.
+    #[test]
+    fn hot_apply_preserves_the_full_wake_word_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+        temp_env::with_vars([("SENECHAL_CONFIG_FILE", Some(path_str.as_str()))], || {
+            let runtime = runtime();
+            runtime.block_on(async {
+                let (service, _tts, _output, hot, mut hot_rx) = service_with_file(&path);
+                let patch: SettingsPatch = serde_json::from_value(json!({
+                    "wake_word": "seneschal,jardis"
+                }))
+                .unwrap();
+
+                service.apply(&patch).await.unwrap();
+
+                assert_eq!(hot.lock().unwrap().wake_word, "seneschal,jardis");
+                assert_eq!(hot_rx.recv().await.unwrap().wake_word, "seneschal,jardis");
+                let config = service.config.read().await;
+                assert!(config.has_wake_word("seneschal, ¿qué hora es?"));
+                assert!(config.has_wake_word("jardis, despierta"));
+                assert_eq!(config.primary_wake_word(), "seneschal");
+            });
+        });
     }
 
     #[test]

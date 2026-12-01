@@ -25,7 +25,7 @@ pub use seneschal_common::tools::Tool;
 
 // Commonly used types
 pub use agent_bridge::{register_plugin_agent_tools, resolve_plugin_agents};
-pub use conversation_mode::SetConversationModeTool;
+pub use conversation_mode::{GetConversationModeTool, SetConversationModeTool};
 pub use daemon::{AcpKeepAliveDaemon, InferenceDaemon};
 pub use deep_research::DeepResearchTool;
 pub use deep_worker_bridge::RunAgentToolDelegate;

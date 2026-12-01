@@ -2,6 +2,8 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import Audio from "./Audio.svelte";
+  import ListeningModeGuide from "./ListeningModeGuide.svelte";
+  import { wakeWordFromSettings } from "../listeningModes";
   import {
     activateModel,
     downloadModel,
@@ -522,6 +524,10 @@
         <button type="button" onclick={() => goTo("finish")} disabled={busy}>Continue</button>
       </div>
     {:else if step === "finish"}
+      <ListeningModeGuide
+        language={draft.language}
+        wakeWord={wakeWordFromSettings($settings)}
+      />
       <div class="summary">
         <p><strong>Language:</strong> {draft.language}</p>
         <p><strong>Assistant:</strong> {draft.llmUrl} · {draft.llmModel}</p>

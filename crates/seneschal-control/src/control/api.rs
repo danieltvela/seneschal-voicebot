@@ -160,6 +160,7 @@ async fn get_state(State(state): State<Arc<ControlState>>) -> impl IntoResponse 
         "state": ps.control_wire_state(),
         "utterance_id": ps.utterance_id(),
         "tts_muted": muted,
+        "conversation_mode": state.conv_mode.get().wire_token(),
     });
     if let Some(reason) = ps.control_pause_reason() {
         body["pause_reason"] = serde_json::json!(reason);
@@ -728,6 +729,9 @@ mod tests {
         let control = Arc::new(ControlState {
             broadcast: ControlBroadcast::new(16),
             pipeline_state_rx,
+            conv_mode: Arc::new(seneschal_common::tools::ConversationModeHandle::new(
+                seneschal_common::tools::ConversationMode::Active,
+            )),
             tts_muted: Arc::new(AtomicBool::new(false)),
             play_cancel: Arc::new(AtomicBool::new(false)),
             barge_in_tx,
@@ -824,6 +828,9 @@ mod tests {
         let control = Arc::new(ControlState {
             broadcast: ControlBroadcast::new(16),
             pipeline_state_rx,
+            conv_mode: Arc::new(seneschal_common::tools::ConversationModeHandle::new(
+                seneschal_common::tools::ConversationMode::Active,
+            )),
             tts_muted: Arc::new(AtomicBool::new(false)),
             play_cancel: Arc::new(AtomicBool::new(false)),
             barge_in_tx,
@@ -1354,7 +1361,28 @@ mod tests {
         assert_eq!(json["state"], "thinking");
         assert_eq!(json["utterance_id"], 42);
         assert_eq!(json["tts_muted"], false);
+        assert_eq!(json["conversation_mode"], "active");
         assert!(json.get("pause_reason").is_none());
+    }
+
+    /// `/control/state` reports the conversation mode as an independent axis for
+    /// every stable token, alongside the unchanged pipeline fields.
+    #[tokio::test]
+    async fn get_state_reports_every_conversation_mode() {
+        use seneschal_common::tools::ConversationMode;
+        let (state, _db_dir) = build_state(PipelineState::Listening { utterance_id: 3 }).await;
+        for (mode, wire) in [
+            (ConversationMode::Active, "active"),
+            (ConversationMode::Ambient, "ambient"),
+            (ConversationMode::AmbientLocked, "ambient_locked"),
+        ] {
+            state.conv_mode.set(mode);
+            let (status, json) = get_state_json(Arc::clone(&state)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json["conversation_mode"], wire);
+            assert_eq!(json["state"], "listening");
+            assert_eq!(json["utterance_id"], 3);
+        }
     }
 
     /// A paused pipeline reports `paused` + the reason and no utterance id.

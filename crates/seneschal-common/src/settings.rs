@@ -15,7 +15,24 @@ use crate::config::{Config, SeneschalEnv};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotSettings {
     pub language: String,
+    /// Raw effective `WAKE_WORD` value, not just the first alias: it may be a
+    /// comma-separated list such as `seneschal,jardis`.
     pub wake_word: String,
+}
+
+impl HotSettings {
+    /// First configured alias — the assistant identity used by the LLM system
+    /// prompt. [`Self::wake_word`] intentionally keeps the full list for
+    /// wake-word gating and mode answers, but `Your name is {word}` must stay a
+    /// single name after a runtime consolidation. Mirrors
+    /// [`Config::primary_wake_word`].
+    pub fn primary_wake_word(&self) -> &str {
+        self.wake_word
+            .split(',')
+            .map(str::trim)
+            .find(|alias| !alias.is_empty())
+            .unwrap_or("seneschal")
+    }
 }
 
 /// A sparse settings update. `None` means "leave unchanged"; the nested
