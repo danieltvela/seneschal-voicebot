@@ -45,6 +45,32 @@ speechstart_requests_playback_cancel_immediately` /
 `later_utterance_does_not_inherit_cancelled_playback` (the speech path only
 *requests* cancellation; `tts_task` remains the only writer that clears it).
 
+### Barge-in regression layers (P2)
+
+Barge-in is guarded at four complementary levels:
+
+1. **Unit — TTS actor** (`tts_task::state_tests`): barge-in mid-synthesis drops
+   the queued sentences and returns the FSM to `Idle`; the output-ring test
+   above covers physical playback cancellation.
+2. **Unit — speech path** (`audio_events::tests`): `SpeechStart` requests
+   cancellation synchronously and broadcasts BARGE_IN, a current `SpeechEnd`
+   launches the transcript, and a stale one is dropped after a newer onset.
+3. **E2E — strict harness** (`src/e2e_tests.rs`, `make test-barge-in`):
+   `e2e_barge_in_before_first_byte_cancels_llm` and
+   `e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean` drive the
+   real `AudioEvents::handle` entry point and synchronize on observable
+   barriers only (wiremock `received_requests`, Control `LlmToken`, TTS capture,
+   sentences-channel occupancy, producer drop, DB condition). They need no
+   models, services or audio device; see `doc/e2e.md`.
+4. **Audit — deep worker**: `e2e_deep_worker_survives_barge_in` locks the
+   carve-out (a dispatched background task is never cancelled).
+
+`make qa` runs (3) automatically. The `test-e2e` stage fails when its filter
+matches zero tests, and it verifies by `--list` discovery that both contractual
+barge-in tests still exist. `make test-barge-in` is the fast feedback target.
+Legacy `barge_in_*` e2e scenarios inject the broadcast directly and are not a
+contract proof (see `doc/e2e.md`).
+
 1. **L1 — deterministic unit tests** (no models, run in `make qa`): state
    machine + streaming orchestrator behavior in
    `crates/seneschal-core/src/stt/segmenter.rs` and `streaming.rs` (onset-fired

@@ -157,10 +157,19 @@ the previous phrase is cancelled — by design, uniform across providers.
 **Deep-worker carve-out:** once a `run_deep_task` delegation has been dispatched
 it is detached by design and keeps running across the interruption (the worker
 engine never subscribes to `barge_in_tx`); only a launch still pending at
-barge-in is skipped. *Locked by `speechstart_fires_barge_in_and_opens_epoch`,
+barge-in is skipped.
+
+*Locked by `speechstart_fires_barge_in_and_opens_epoch` and
 `stale_speech_end_is_dropped_after_new_speechstart` (unit, mock provider),
-`barge_in_cancels_during_synthesis_and_drops_queue` (tts unit), the e2e
-`barge_in_*` scenarios and `e2e_deep_worker_survives_barge_in`.*
+`barge_in_cancels_during_synthesis_and_drops_queue` (tts unit), and two strict
+end-to-end contracts that enter through `AudioEvents::handle(SpeechStart)` with
+no models or audio device: `e2e_barge_in_before_first_byte_cancels_llm` (pending
+HTTP request cancelled, one clean new turn) and
+`e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean` (active stream
+producer dropped, queued TTS sentence discarded, splitter reset, stale
+`SpeechEnd` rejected, clean recovery). The legacy `barge_in_*` e2e scenarios
+inject the broadcast directly and are not contract proof.
+`e2e_deep_worker_survives_barge_in` locks the carve-out.*
 
 ### P3 — Live transcription during speech
 While the segment is open, transcription runs **during** the user's speech:

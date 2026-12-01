@@ -387,30 +387,28 @@ impl<'a> AudioEvents<'a> {
     }
 }
 
+/// Test-only support: a reusable `AudioEvents` context.
+///
+/// The production audio loop owns the handler locals as stack values for the
+/// whole session. Tests need the same persistence — most notably
+/// `active_segment_seq` and `utterance_epoch`, which decide whether a
+/// `SpeechEnd` is stale after a barge-in — so the bundle is extracted here and
+/// shared by the unit tests and the strict e2e barge-in harness.
+///
+/// This module is compiled only for tests and is not part of the productive
+/// API. It does not change `AudioEvents::handle`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use seneschal_core::stt::TranscriptionQuality;
 
-    async fn recv_transcript(rx: &mut mpsc::Receiver<PipelineFrame>) -> Option<String> {
-        match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
-            Ok(Some(PipelineFrame::TranscriptReady { text, .. })) => Some(text),
-            _ => None,
-        }
-    }
-
-    struct Fixture {
-        ctx_parts: CtxParts,
-        transcript_rx: mpsc::Receiver<PipelineFrame>,
-        barge_in_rx: tokio::sync::broadcast::Receiver<u64>,
-    }
-
-    struct CtxParts {
+    /// Persistent locals borrowed by [`AudioEvents`] for one event at a time.
+    pub(crate) struct AudioEventsTestContext {
         t_speech_start: Option<Instant>,
         active_segment_seq: u64,
         last_cleared_commit: u64,
         speech_buffer: AudioBuffer,
         speech_buffer_start_offset: usize,
+        source_sample_rate: u32,
         events: Arc<PipelineEvents>,
         utterance_epoch: Arc<AtomicU64>,
         turn_commit_counter: Arc<AtomicU64>,
@@ -427,74 +425,144 @@ mod tests {
         tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
     }
 
-    fn fixture() -> Fixture {
-        let (transcript_tx, transcript_rx) = mpsc::channel(16);
-        let events = Arc::new(PipelineEvents::new());
-        let barge_in_rx = events.barge_in_tx.subscribe();
-        #[cfg(feature = "tui")]
-        let (tui_tx, _tui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<seneschal_tui::events::TuiEvent>();
-        let parts = CtxParts {
-            t_speech_start: None,
-            active_segment_seq: 0,
-            last_cleared_commit: 0,
-            speech_buffer: AudioBuffer::new(16_000, 60),
-            speech_buffer_start_offset: 0,
-            events,
-            utterance_epoch: Arc::new(AtomicU64::new(0)),
-            turn_commit_counter: Arc::new(AtomicU64::new(0)),
-            t_vad_end: Arc::new(Mutex::new(None)),
-            last_speech_at: Arc::new(Mutex::new(Instant::now())),
-            non_user_streak: Arc::new(Mutex::new(0)),
-            conv_mode: Arc::new(Mutex::new(ConversationMode::Active)),
-            ambient_buffer: Arc::new(Mutex::new(AmbientBuffer::new(30, 3))),
-            announcement_window: Arc::new(Mutex::new(AnnouncementWindow::new())),
-            no_speech_gate: NoSpeechGate::default(),
-            transcript_tx,
-            play_cancel: Arc::new(AtomicBool::new(false)),
+    impl AudioEventsTestContext {
+        /// Build a context wired to the shared pipeline signals. Reusing the
+        /// same value across events preserves the segment sequence, epoch and
+        /// audio-buffer offsets exactly like the real audio loop.
+        pub(crate) fn new(
+            transcript_tx: mpsc::Sender<PipelineFrame>,
+            events: Arc<PipelineEvents>,
+            turn_commit_counter: Arc<AtomicU64>,
+            play_cancel: Arc<AtomicBool>,
+        ) -> Self {
             #[cfg(feature = "tui")]
-            tui_tx,
-        };
-        Fixture {
-            ctx_parts: parts,
-            transcript_rx,
-            barge_in_rx,
+            let (tui_tx, _tui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<seneschal_tui::events::TuiEvent>();
+            Self {
+                t_speech_start: None,
+                active_segment_seq: 0,
+                last_cleared_commit: 0,
+                speech_buffer: AudioBuffer::new(16_000, 60),
+                speech_buffer_start_offset: 0,
+                source_sample_rate: 16_000,
+                events,
+                utterance_epoch: Arc::new(AtomicU64::new(0)),
+                turn_commit_counter,
+                t_vad_end: Arc::new(Mutex::new(None)),
+                last_speech_at: Arc::new(Mutex::new(Instant::now())),
+                non_user_streak: Arc::new(Mutex::new(0)),
+                conv_mode: Arc::new(Mutex::new(ConversationMode::Active)),
+                ambient_buffer: Arc::new(Mutex::new(AmbientBuffer::new(30, 3))),
+                announcement_window: Arc::new(Mutex::new(AnnouncementWindow::new())),
+                no_speech_gate: NoSpeechGate::default(),
+                transcript_tx,
+                play_cancel,
+                #[cfg(feature = "tui")]
+                tui_tx,
+            }
         }
-    }
 
-    fn ctx(f: &mut Fixture) -> AudioEvents<'_> {
-        let p = &mut f.ctx_parts;
-        AudioEvents {
-            t_speech_start: &mut p.t_speech_start,
-            active_segment_seq: &mut p.active_segment_seq,
-            last_cleared_commit: &mut p.last_cleared_commit,
-            speech_buffer: &mut p.speech_buffer,
-            speech_buffer_start_offset: &mut p.speech_buffer_start_offset,
-            source_sample_rate: 16_000,
-            config: config(),
-            events: Arc::clone(&p.events),
-            utterance_epoch: Arc::clone(&p.utterance_epoch),
-            turn_commit_counter: Arc::clone(&p.turn_commit_counter),
-            t_vad_end: Arc::clone(&p.t_vad_end),
-            last_speech_at: Arc::clone(&p.last_speech_at),
-            non_user_streak: Arc::clone(&p.non_user_streak),
-            conv_mode: Arc::clone(&p.conv_mode),
-            ambient_buffer: Arc::clone(&p.ambient_buffer),
-            announcement_window: Arc::clone(&p.announcement_window),
-            no_speech_gate: p.no_speech_gate.clone(),
-            transcript_tx: p.transcript_tx.clone(),
-            identity_analyzer: None,
-            filler_controller: None,
-            play_cancel: Arc::clone(&p.play_cancel),
-            #[cfg(feature = "tui")]
-            tui_tx: p.tui_tx.clone(),
+        /// Drive one `SpeechEvent` through the productive handler.
+        pub(crate) async fn handle(&mut self, event: SpeechEvent, mono: &[f32]) {
+            let mut audio_events = AudioEvents {
+                t_speech_start: &mut self.t_speech_start,
+                active_segment_seq: &mut self.active_segment_seq,
+                last_cleared_commit: &mut self.last_cleared_commit,
+                speech_buffer: &mut self.speech_buffer,
+                speech_buffer_start_offset: &mut self.speech_buffer_start_offset,
+                source_sample_rate: self.source_sample_rate,
+                config: config(),
+                events: Arc::clone(&self.events),
+                utterance_epoch: Arc::clone(&self.utterance_epoch),
+                turn_commit_counter: Arc::clone(&self.turn_commit_counter),
+                t_vad_end: Arc::clone(&self.t_vad_end),
+                last_speech_at: Arc::clone(&self.last_speech_at),
+                non_user_streak: Arc::clone(&self.non_user_streak),
+                conv_mode: Arc::clone(&self.conv_mode),
+                ambient_buffer: Arc::clone(&self.ambient_buffer),
+                announcement_window: Arc::clone(&self.announcement_window),
+                no_speech_gate: self.no_speech_gate.clone(),
+                transcript_tx: self.transcript_tx.clone(),
+                identity_analyzer: None,
+                filler_controller: None,
+                play_cancel: Arc::clone(&self.play_cancel),
+                #[cfg(feature = "tui")]
+                tui_tx: self.tui_tx.clone(),
+            };
+            audio_events.handle(event, mono).await;
+        }
+
+        /// Close the transcript input so a consumer blocked on `recv` sees EOF.
+        /// The replaced sender belongs to a fresh channel whose receiver is
+        /// already gone, so later `send` attempts fail instead of hanging.
+        pub(crate) fn close_transcript(&mut self) {
+            let (tx, rx) = mpsc::channel(1);
+            drop(rx);
+            self.transcript_tx = tx;
+        }
+
+        pub(crate) fn active_segment_seq(&self) -> u64 {
+            self.active_segment_seq
+        }
+
+        pub(crate) fn utterance_epoch(&self) -> u64 {
+            self.utterance_epoch.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn speech_open(&self) -> bool {
+            self.t_speech_start.is_some()
+        }
+
+        pub(crate) fn conv_mode(&self) -> Arc<Mutex<ConversationMode>> {
+            Arc::clone(&self.conv_mode)
+        }
+
+        pub(crate) fn play_cancel(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.play_cancel)
         }
     }
 
     static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
 
-    fn config() -> &'static Config {
+    pub(crate) fn config() -> &'static Config {
         CONFIG.get_or_init(|| Config::from_env().expect("Config::from_env() should succeed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::AudioEventsTestContext;
+    use super::*;
+    use seneschal_core::stt::TranscriptionQuality;
+
+    async fn recv_transcript(rx: &mut mpsc::Receiver<PipelineFrame>) -> Option<String> {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(PipelineFrame::TranscriptReady { text, .. })) => Some(text),
+            _ => None,
+        }
+    }
+
+    struct Fixture {
+        ctx: AudioEventsTestContext,
+        transcript_rx: mpsc::Receiver<PipelineFrame>,
+        barge_in_rx: tokio::sync::broadcast::Receiver<u64>,
+    }
+
+    fn fixture() -> Fixture {
+        let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let events = Arc::new(PipelineEvents::new());
+        let barge_in_rx = events.barge_in_tx.subscribe();
+        let ctx = AudioEventsTestContext::new(
+            transcript_tx,
+            events,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        Fixture {
+            ctx,
+            transcript_rx,
+            barge_in_rx,
+        }
     }
 
     fn quality(text: &str) -> TranscriptionQuality {
@@ -511,13 +579,11 @@ mod tests {
     #[tokio::test]
     async fn speechstart_requests_playback_cancel_immediately() {
         let mut f = fixture();
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
-                .await;
-        }
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
         assert!(
-            f.ctx_parts.play_cancel.load(Ordering::SeqCst),
+            f.ctx.play_cancel().load(Ordering::SeqCst),
             "SpeechStart must request cancellation before the TTS actor observes it"
         );
     }
@@ -527,16 +593,17 @@ mod tests {
     #[tokio::test]
     async fn later_utterance_does_not_inherit_cancelled_playback() {
         let mut f = fixture();
-        let cancel = Arc::clone(&f.ctx_parts.play_cancel);
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
-                .await;
-            // tts_task cleanup: the only writer allowed to clear the flag.
-            cancel.store(false, Ordering::SeqCst);
-            c.handle(SpeechEvent::Speech("hola".into()), &[0.1; 1600])
-                .await;
-            c.handle(
+        let cancel = f.ctx.play_cancel();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        // tts_task cleanup: the only writer allowed to clear the flag.
+        cancel.store(false, Ordering::SeqCst);
+        f.ctx
+            .handle(SpeechEvent::Speech("hola".into()), &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
                 SpeechEvent::SpeechEnd {
                     segment_seq: 1,
                     quality: quality("hola"),
@@ -544,18 +611,18 @@ mod tests {
                 &[0.1; 1600],
             )
             .await;
-            assert!(
-                !cancel.load(Ordering::SeqCst),
-                "a normal turn must not request playback cancellation"
-            );
+        assert!(
+            !cancel.load(Ordering::SeqCst),
+            "a normal turn must not request playback cancellation"
+        );
 
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
-                .await;
-            assert!(
-                cancel.load(Ordering::SeqCst),
-                "a later barge-in must request cancellation again"
-            );
-        }
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "a later barge-in must request cancellation again"
+        );
     }
 
     /// P2: SpeechStart fires BARGE_IN, opens a new utterance epoch, and does
@@ -563,19 +630,17 @@ mod tests {
     #[tokio::test]
     async fn speechstart_fires_barge_in_and_opens_epoch() {
         let mut f = fixture();
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 7 }, &[0.1; 1600])
-                .await;
-        }
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 7 }, &[0.1; 1600])
+            .await;
         assert_eq!(
             f.barge_in_rx.try_recv().ok(),
             Some(0),
             "barge-in must fire with the interrupted epoch"
         );
-        assert_eq!(f.ctx_parts.utterance_epoch.load(Ordering::SeqCst), 1);
-        assert_eq!(f.ctx_parts.active_segment_seq, 7);
-        assert!(f.ctx_parts.t_speech_start.is_some());
+        assert_eq!(f.ctx.utterance_epoch(), 1);
+        assert_eq!(f.ctx.active_segment_seq(), 7);
+        assert!(f.ctx.speech_open());
         assert!(f.transcript_rx.try_recv().is_err());
     }
 
@@ -583,11 +648,11 @@ mod tests {
     #[tokio::test]
     async fn speechend_launches_transcript_for_active_segment() {
         let mut f = fixture();
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 3 }, &[0.1; 1600])
-                .await;
-            c.handle(
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 3 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
                 SpeechEvent::SpeechEnd {
                     segment_seq: 3,
                     quality: quality("hola"),
@@ -595,7 +660,6 @@ mod tests {
                 &[0.1; 1600],
             )
             .await;
-        }
         let text = recv_transcript(&mut f.transcript_rx)
             .await
             .expect("transcript must reach the LLM channel");
@@ -607,15 +671,16 @@ mod tests {
     #[tokio::test]
     async fn stale_speech_end_is_dropped_after_new_speechstart() {
         let mut f = fixture();
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
-                .await;
-            // Barge-in: the user starts a new utterance.
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
-                .await;
-            // The old segment's decode finally completes.
-            c.handle(
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        // Barge-in: the user starts a new utterance.
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        // The old segment's decode finally completes.
+        f.ctx
+            .handle(
                 SpeechEvent::SpeechEnd {
                     segment_seq: 1,
                     quality: quality("vieja"),
@@ -623,12 +688,11 @@ mod tests {
                 &[0.1; 1600],
             )
             .await;
-            // The new utterance is still open: its start time must survive.
-            assert!(
-                f.ctx_parts.t_speech_start.is_some(),
-                "stale end must not clear the new utterance timing"
-            );
-        }
+        // The new utterance is still open: its start time must survive.
+        assert!(
+            f.ctx.speech_open(),
+            "stale end must not clear the new utterance timing"
+        );
         assert!(
             recv_transcript(&mut f.transcript_rx).await.is_none(),
             "stale transcript must never reach the LLM"
@@ -640,11 +704,11 @@ mod tests {
     #[tokio::test]
     async fn no_speech_transcription_is_rejected() {
         let mut f = fixture();
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 4 }, &[0.1; 1600])
-                .await;
-            c.handle(
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 4 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
                 SpeechEvent::SpeechEnd {
                     segment_seq: 4,
                     quality: TranscriptionQuality {
@@ -657,7 +721,6 @@ mod tests {
                 &[0.1; 1600],
             )
             .await;
-        }
         assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
     }
 
@@ -666,12 +729,12 @@ mod tests {
     #[tokio::test]
     async fn ambient_mode_without_wake_word_skips_llm() {
         let mut f = fixture();
-        *f.ctx_parts.conv_mode.lock().unwrap() = ConversationMode::Ambient;
-        {
-            let mut c = ctx(&mut f);
-            c.handle(SpeechEvent::SpeechStart { segment_seq: 9 }, &[0.1; 1600])
-                .await;
-            c.handle(
+        *f.ctx.conv_mode().lock().unwrap() = ConversationMode::Ambient;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 9 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
                 SpeechEvent::SpeechEnd {
                     segment_seq: 9,
                     quality: quality("qué hora es"),
@@ -679,7 +742,6 @@ mod tests {
                 &[0.1; 1600],
             )
             .await;
-        }
         assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
     }
 }

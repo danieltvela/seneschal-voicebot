@@ -12,8 +12,8 @@ The tests are split into two categories:
 
 | Category | STT | LLM | Requires |
 |----------|-----|-----|---------|
-| **Mocked** (fast) | Direct transcript injection via `E2eHarness::run()` | wiremock | Audio output device (CPAL `null` sink) |
-| **Real STT** | Real Whisper on a WAV file | wiremock | Audio output device + Whisper model + WAV fixture |
+| **Mocked** (fast) | Direct transcript injection via `E2eHarness::run()` or real `AudioEvents` events | wiremock / test doubles | Nothing beyond the Rust toolchain (null audio sink) |
+| **Real STT** | Real Whisper on a WAV file | wiremock | Whisper model + WAV fixture |
 
 ## Running the tests
 
@@ -24,11 +24,60 @@ cargo test e2e -- --ignored --nocapture
 # Run a single scenario
 cargo test e2e::basic_conversation_mocked_transcript -- --ignored --nocapture
 
+# Run only the contractual barge-in regressions (fast feedback)
+make test-barge-in
+# equivalent:
+cargo test --features full --quiet e2e_barge_in_ -- --ignored
+
 # Run only real-STT tests (require Whisper model + WAV fixtures)
 cargo test e2e::stt_ -- --ignored --nocapture
 ```
 
-> **Note:** All E2E tests require a working audio output device (CPAL). They use `TtsEngine::Mock` which returns 1 sample of silence, so audio playback completes in microseconds — but the CPAL device handle must open successfully.
+> **Note:** the mocked tests do **not** need a CPAL output device: the harness
+> uses `AudioOutput::null()` and `TtsEngine::Mock`. They need no LLM server,
+> model, container or hardware. `make qa` runs them through the `test-e2e`
+> stage, which also refuses to pass when its filter matches zero tests.
+
+## Barge-in regression (strict harness)
+
+The contract is `doc/stt-contract.md` P2: speech onset broadcasts BARGE_IN and
+the LLM request, SentenceSplitter, TTS queue and playback are cancelled; a
+`SpeechEnd` with a superseded segment sequence is stale and dropped.
+
+Two `#[ignore]` tests in `src/e2e_tests.rs` lock that end-to-end. They drive
+the **real** `AudioEvents::handle(SpeechStart|SpeechEnd)` path (never
+`barge_in_tx` directly) and keep the same long-lived actors for both turns:
+
+| Test | What it proves |
+|------|----------------|
+| `e2e_barge_in_before_first_byte_cancels_llm` | The request is pending at the server (wiremock `received_requests` barrier, not just `Thinking`); a new `SpeechStart` cancels it before the first byte, nothing is synthesized, the FSM returns to `Idle`, `play_cancel` is cleared, and the next `SpeechEnd` completes with exactly the new response (one wire request per turn, no retry). |
+| `e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean` | With a scripted LLM streaming `Primera.`/`Segunda.` and a gated mock TTS holding synthesis, the second sentence is proven queued (sentences-channel occupancy). The barge-in drops the stream producer, clears `play_cancel`, drops the queued sentence, resets the splitter (a buffered `Tercera` must not prefix the next answer), rejects the stale `SpeechEnd`, and the next turn synthesizes exactly `Nueva respuesta.` with no stale DB row. |
+
+Requirements: `AudioOutput::null()`, a temporary SQLite database, wiremock and
+test doubles. No model, external service, audio device or `--test-threads=1`
+is needed; the mid-stream test uses `#[tokio::test(flavor = "multi_thread",
+worker_threads = 2)]` because the gated mock spins on the OS thread.
+
+Timeout policy: the strict harness (`RunningPipeline`) never returns `Ok` on a
+timeout and never ignores task errors. The teardown aborts the long-lived
+actors; it does not emit another barge-in or treat actor termination as
+evidence about the interruption.
+
+### Legacy barge-in scenarios (not contractual)
+
+The older `barge_in_*` scenarios still guard regressions such as partial-save
+behavior and stress handling, but they inject `barge_in_tx` directly and use
+sleeps, so they are **not** the contract proof. In particular:
+
+- `barge_in_during_tool` does not register or run a tool; it does not cover
+  tool execution.
+- `barge_in_during_speaking_playing` does not guarantee that playback is
+  active; physical ring-buffer cancellation remains covered by the unit test
+  `seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`.
+- `e2e_deep_worker_survives_barge_in` remains the deliberate carve-out: a
+  dispatched deep-worker task is detached and keeps running; only a pending
+  launch is cancelled.
+
 
 ## Test scenarios
 
@@ -104,10 +153,10 @@ tests/fixtures/           ← pre-recorded WAV files (gitkeep, record manually)
 ### What the harness does
 
 1. Starts a wiremock HTTP server to stand in for the LLM server (mlx-lm / oMLX).
-2. Creates a `TtsEngine::Mock` that captures synthesized sentence text instead of playing audio.
+2. Creates a `TtsEngine::Mock` that captures synthesized sentence text instead of playing audio (optionally gated, to hold synthesis open during a barge-in).
 3. Opens a real SQLite database in a `tempfile::TempDir`.
-4. Injects transcript directly into pipeline tasks (bypasses STT/VAD for deterministic tests).
-5. After the pipeline returns, asserts on captured TTS sentences and DB rows.
+4. For legacy scenarios, injects the transcript directly into the pipeline tasks; for the contractual barge-in tests, drives `AudioEvents::handle(SpeechStart|SpeechEnd)` with persistent audio-loop state (`AudioEventsTestContext`).
+5. Asserts on captured TTS sentences, FSM state, Control events, wire requests and DB rows. The strict `RunningPipeline` harness treats every timeout as an error and aborts its actors in teardown without sending extra barge-ins.
 
 ### Why not temperature=0 against a live LLM server?
 

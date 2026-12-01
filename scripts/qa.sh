@@ -5,8 +5,8 @@
 #   bash scripts/qa.sh [MODE|STAGE]
 #
 # Modes:  fast (default) | full | all
-# Stages: fmt | lint | test | test-ci | test-e2e | test-stt | test-llm | test-openai
-#         | test-stt-openai | build | audit | coverage
+# Stages: fmt | lint | test | test-ci | test-e2e | test-barge-in | test-stt
+#         | test-llm | test-openai | test-stt-openai | build | audit | coverage
 #
 # Env overrides:
 #   QA_NO_COLOR=1     disable ANSI colors
@@ -122,10 +122,60 @@ stage_test_e2e() {
         _e2e_features="$_e2e_features,avspeech"
     fi
     banner "Stage: test-e2e  (cargo test e2e --features $_e2e_features -- --ignored, wiremock-based)"
-    if (cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e -- --ignored 2>&1 | tail -n 80); then
+
+    # Discovery guard: cargo exits 0 when a filter matches zero tests. The two
+    # contractual barge-in tests must never silently drop out of QA because of
+    # a rename or a broken test path.
+    local list
+    if ! list="$(cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e_barge_in_ -- --ignored --list 2>&1)"; then
+        printf '%s\n' "$list" | tail -n 40
+        stage_fail "test-e2e" "test discovery for e2e_barge_in_ failed"
+        return 1
+    fi
+    local -a missing=()
+    local required
+    for required in \
+        e2e_tests::e2e_barge_in_before_first_byte_cancels_llm \
+        e2e_tests::e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean; do
+        if ! grep -q "${required}: test" <<<"$list"; then
+            missing+=("$required")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        printf '%s\n' "$list" | tail -n 40
+        stage_fail "test-e2e" "required barge-in tests not discovered: ${missing[*]}"
+        return 1
+    fi
+
+    local log cargo_ok=0 matched=0
+    log="$(mktemp "${TMPDIR:-/tmp}/seneschal-test-e2e.XXXXXX")"
+    if (cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e -- --ignored) >"$log" 2>&1; then
+        cargo_ok=1
+        matched=$(grep -cE 'test result: ok\. [1-9][0-9]* passed' "$log")
+    fi
+    tail -n 80 "$log"
+    rm -f "$log"
+    if [[ "$cargo_ok" -eq 1 && "$matched" -gt 0 ]]; then
         stage_ok "test-e2e"
+    elif [[ "$cargo_ok" -eq 1 ]]; then
+        stage_fail "test-e2e" "cargo reported ok but zero tests matched '-- --ignored e2e' (stale build fingerprints? rerun)"
+        return 1
     else
         stage_fail "test-e2e" "e2e tests failed"
+        return 1
+    fi
+}
+
+stage_test_barge_in() {
+    _e2e_features="full"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        _e2e_features="$_e2e_features,avspeech"
+    fi
+    banner "Stage: test-barge-in  (cargo test e2e_barge_in_ --features $_e2e_features -- --ignored)"
+    if (cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e_barge_in_ -- --ignored 2>&1 | tail -n 40); then
+        stage_ok "test-barge-in"
+    else
+        stage_fail "test-barge-in" "barge-in regression tests failed"
         return 1
     fi
 }
@@ -318,6 +368,7 @@ main() {
         test|\
         test-ci|\
         test-e2e|\
+        test-barge-in|\
         test-stt|\
         test-llm|\
         test-openai|\
@@ -329,7 +380,7 @@ main() {
         *)
             printf '%sUnknown mode/stage: %s%s\n' "$C_RED" "$MODE" "$C_RESET" >&2
             printf 'Valid modes: fast, full, all\n' >&2
-            printf 'Valid stages: fmt, lint, test, test-ci, test-e2e, test-stt, test-llm, test-openai, test-stt-openai, build, audit, coverage\n' >&2
+            printf 'Valid stages: fmt, lint, test, test-ci, test-e2e, test-barge-in, test-stt, test-llm, test-openai, test-stt-openai, build, audit, coverage\n' >&2
             exit 2
             ;;
     esac

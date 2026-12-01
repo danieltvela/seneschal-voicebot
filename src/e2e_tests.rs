@@ -1,7 +1,8 @@
 //! End-to-end integration tests for the seneschal pipeline.
 //!
 //! These tests exercise the full STT → LLM → TTS → DB pipeline using:
-//! - Direct transcript injection (no Whisper needed for most tests)
+//! - Direct transcript injection (no Whisper needed for most tests), or the
+//!   real `AudioEvents` speech-event handler for the contractual barge-in tests
 //! - `TtsEngine::Mock` — captures synthesized sentences instead of playing audio
 //! - wiremock — deterministic LLM responses, no LLM server needed
 //! - Real SQLite in a temp directory — DB assertions without side effects
@@ -19,24 +20,29 @@
 //! cargo test e2e::stt_ -- --ignored --nocapture
 //! ```
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::audio_events::test_support::AudioEventsTestContext;
 use crate::config::Config;
 use crate::db::Database;
 use seneschal_common::config::parse_wake_words;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::tools::ConversationMode;
 use seneschal_common::tools::ToolRegistry;
+use seneschal_common::{ControlBroadcast, ControlEvent};
 use seneschal_core::audio::output::AudioOutput;
-use seneschal_core::llm::{LlmProvider, LlmSession, OpenAiLlmProvider};
-use seneschal_core::pipeline::{PipelineEvents, PipelineState, llm_task, sen_task, tts_task};
+use seneschal_core::llm::{LlmProvider, LlmSession, OpenAiLlmProvider, StreamToken};
+use seneschal_core::pipeline::{
+    PipelineEvents, PipelineFrame, PipelineState, llm_task, sen_task, tts_task,
+};
+use seneschal_core::stt::{SpeechEvent, TranscriptionQuality};
 use seneschal_core::tts::{TtsEngine, mock_tts::MockTts};
 
 // ── SSE helpers ───────────────────────────────────────────────────────────────
@@ -98,24 +104,61 @@ struct E2eHarness {
     pub state_rx: tokio::sync::watch::Receiver<PipelineState>,
     pub events: Arc<PipelineEvents>,
     pub play_cancel: Arc<AtomicBool>,
+    /// Gate of the gated mock TTS (`MockTts::gated`), if this harness uses it.
+    tts_gate: Option<Arc<AtomicBool>>,
+}
+
+/// TTS backend selection for the test harness.
+enum MockTtsMode {
+    /// Synthesize instantly (default for legacy scenarios).
+    Instant,
+    /// Hold the first synthesis until the gate is opened. Requires a
+    /// multi-thread Tokio runtime (`MockTts::gated` spins on the OS thread).
+    Gated,
 }
 
 impl E2eHarness {
     async fn new() -> Self {
-        Self::with_system_prompt("You are a test assistant.").await
+        Self::build("You are a test assistant.", None, MockTtsMode::Instant).await
     }
 
-    async fn with_system_prompt(system_prompt: &str) -> Self {
+    /// Harness with a test-double LLM and a gated mock TTS, so a barge-in can
+    /// land while synthesis is in flight.
+    async fn with_gated_tts(llm_client: Arc<dyn LlmProvider>) -> Self {
+        Self::build(
+            "You are a test assistant.",
+            Some(llm_client),
+            MockTtsMode::Gated,
+        )
+        .await
+    }
+
+    async fn build(
+        system_prompt: &str,
+        llm_client: Option<Arc<dyn LlmProvider>>,
+        tts_mode: MockTtsMode,
+    ) -> Self {
         let server = MockServer::start().await;
-        let llm_client: Arc<dyn LlmProvider> = Arc::new(OpenAiLlmProvider::new(
-            &server.uri(),
-            "test-model",
-            400, // max_tokens
-            0.0, // temperature — deterministic
-        ));
+        let llm_client = llm_client.unwrap_or_else(|| {
+            Arc::new(OpenAiLlmProvider::new(
+                &server.uri(),
+                "test-model",
+                400, // max_tokens
+                0.0, // temperature — deterministic
+            ))
+        });
         let llm_session = Arc::new(Mutex::new(LlmSession::new(system_prompt)));
 
-        let (mock_tts, captured) = MockTts::new();
+        let (mock_tts, captured, tts_gate) = match tts_mode {
+            MockTtsMode::Instant => {
+                let (mock, captured) = MockTts::new();
+                (mock, captured, None)
+            }
+            MockTtsMode::Gated => {
+                let (mock, captured, gate) = MockTts::gated();
+                (mock, captured, Some(gate))
+            }
+        };
         let tts = Arc::new(tokio::sync::RwLock::new(TtsEngine::Mock(mock_tts)));
 
         let audio_output = Arc::new(AudioOutput::null());
@@ -149,6 +192,7 @@ impl E2eHarness {
             state_rx,
             events,
             play_cancel,
+            tts_gate,
         }
     }
 
@@ -564,6 +608,462 @@ impl E2eHarness {
     }
 }
 
+// ── Scripted LLM + strict barge-in pipeline harness ──────────────────────────
+
+/// Test LLM double: streams exactly the tokens the test sends, keeps the
+/// stream open until the test closes it, and signals when the producer task is
+/// dropped/aborted (the observable proof that barge-in cancelled the stream).
+struct ScriptedLlmProvider {
+    /// One token receiver per expected `stream()` call, popped in order.
+    scripts: tokio::sync::Mutex<std::collections::VecDeque<mpsc::Receiver<StreamToken>>>,
+    /// Message snapshot per `stream()` call (request bodies for post-barrier
+    /// absence assertions).
+    requests_tx: mpsc::UnboundedSender<Vec<serde_json::Value>>,
+    producer_dropped: Arc<AtomicBool>,
+    producer_dropped_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ScriptedLlmProvider {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<serde_json::Value>>) {
+        let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                scripts: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
+                requests_tx,
+                producer_dropped: Arc::new(AtomicBool::new(false)),
+                producer_dropped_notify: Arc::new(tokio::sync::Notify::new()),
+            }),
+            requests_rx,
+        )
+    }
+
+    /// Register the token script for the next `stream()` call.
+    async fn enqueue_script(&self) -> mpsc::Sender<StreamToken> {
+        let (tx, rx) = mpsc::channel(8);
+        self.scripts.lock().await.push_back(rx);
+        tx
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for ScriptedLlmProvider {
+    fn provider_name(&self) -> &'static str {
+        "scripted-test"
+    }
+
+    async fn stream(
+        &self,
+        messages: &[serde_json::Value],
+        _tools: &[serde_json::Value],
+        _options: seneschal_core::llm::RequestOptions,
+    ) -> anyhow::Result<(mpsc::Receiver<StreamToken>, tokio::task::JoinHandle<()>)> {
+        self.requests_tx.send(messages.to_vec()).ok();
+        let mut script = self
+            .scripts
+            .lock()
+            .await
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("ScriptedLlmProvider: no script for this stream"))?;
+        let (token_tx, token_rx) = mpsc::channel(8);
+        let dropped = Arc::clone(&self.producer_dropped);
+        let notify = Arc::clone(&self.producer_dropped_notify);
+        let handle = tokio::spawn(async move {
+            struct DropSignal(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+            impl Drop for DropSignal {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                    self.1.notify_waiters();
+                }
+            }
+            let _signal = DropSignal(dropped, notify);
+            while let Some(token) = script.recv().await {
+                if token_tx.send(token).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((token_rx, handle))
+    }
+
+    async fn complete(&self, _messages: &[seneschal_core::llm::Message]) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn complete_short(
+        &self,
+        _messages: &[seneschal_core::llm::Message],
+    ) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    async fn complete_multimodal(
+        &self,
+        _image_data_url: &str,
+        _text_prompt: &str,
+    ) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+}
+
+/// Long-lived pipeline actors driven through the real [`AudioEvents`] handler.
+///
+/// Every step waits on an observable barrier — FSM watch, Control bus, mock
+/// TTS capture, sentences-channel occupancy, DB row or the scripted
+/// producer-drop signal — and every timeout is an error. `shutdown` closes the
+/// inputs, aborts the actors and joins them; it never emits a barge-in.
+struct RunningPipeline {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    audio: AudioEventsTestContext,
+    sentences_tx: Option<mpsc::Sender<PipelineFrame>>,
+    sentence_capacity: usize,
+    state_rx: watch::Receiver<PipelineState>,
+    play_cancel: Arc<AtomicBool>,
+    captured: Arc<Mutex<Vec<String>>>,
+    control_rx: broadcast::Receiver<ControlEvent>,
+    db: Database,
+    session_id: Uuid,
+}
+
+impl RunningPipeline {
+    /// Spawn the three long-lived actors and wait until each has subscribed to
+    /// the barge-in bus. The subscription count is the only startup barrier
+    /// that cannot race a lost broadcast (which would leave `play_cancel`
+    /// stuck): all three tasks subscribe as their first statement.
+    async fn start(h: &E2eHarness) -> anyhow::Result<Self> {
+        let sample_rate = h.tts.read().await.sample_rate();
+
+        let turn_commit = Arc::new(AtomicU64::new(0));
+        let t_vad_end: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let t_llm_post_send: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let (proactive_tx, _proactive_rx) = mpsc::channel::<ProactiveEvent>(8);
+        let (sentences_tx, sentences_rx) = mpsc::channel::<PipelineFrame>(64);
+        let sentence_capacity = sentences_tx.max_capacity();
+        let (llm_tx, llm_rx) = mpsc::channel::<PipelineFrame>(256);
+        let (transcript_tx, transcript_rx) = mpsc::channel::<PipelineFrame>(16);
+        let control = ControlBroadcast::new(256);
+        let control_rx = control.subscribe();
+        let control_for_llm = control.clone();
+        let control_for_llm = Some(control_for_llm);
+
+        let events = Arc::clone(&h.events);
+        let cancel = Arc::clone(&h.play_cancel);
+
+        let h_llm = {
+            let events_c = Arc::clone(&events);
+            let state_tx_c = Arc::clone(&h.state_tx);
+            let state_rx_c = h.state_rx.clone();
+            let sent_tx_c = sentences_tx.clone();
+            let llm_tx_c = llm_tx.clone();
+            let t_llm_post_send_c = Arc::clone(&t_llm_post_send);
+            let session_c = Arc::clone(&h.llm_session);
+            let client_c = h.llm_client.clone();
+            let db_c = h.db.clone();
+            let tools_c = Arc::clone(&h.tools);
+            let turn_c = Arc::clone(&turn_commit);
+            let sid = h.session_id;
+            let filler_c = Arc::new(seneschal_core::audio::filler::FillerController::new(
+                Arc::clone(&h.audio_output),
+                sample_rate,
+            ));
+            tokio::spawn(async move {
+                llm_task(
+                    events_c,
+                    state_tx_c,
+                    state_rx_c,
+                    sent_tx_c,
+                    llm_tx_c,
+                    transcript_rx,
+                    t_llm_post_send_c,
+                    session_c,
+                    client_c,
+                    db_c,
+                    sid,
+                    tools_c,
+                    turn_c,
+                    proactive_tx,
+                    filler_c,
+                    0.8,
+                    false,
+                    None,
+                    control_for_llm,
+                )
+                .await;
+            })
+        };
+
+        let h_sen = {
+            let events_c = Arc::clone(&events);
+            let sent_tx_c = sentences_tx.clone();
+            let t_vad_end_c = Arc::clone(&t_vad_end);
+            let t_llm_post_send_c = Arc::clone(&t_llm_post_send);
+            tokio::spawn(async move {
+                sen_task(events_c, llm_rx, sent_tx_c, t_vad_end_c, t_llm_post_send_c).await
+            })
+        };
+
+        let h_tts = {
+            let events_c = Arc::clone(&events);
+            let state_tx_c = Arc::clone(&h.state_tx);
+            let t_vad_end_c = Arc::clone(&t_vad_end);
+            let tts_c = Arc::clone(&h.tts);
+            let out_c = Arc::clone(&h.audio_output);
+            let cancel_c = Arc::clone(&cancel);
+            let muted_c = Arc::new(AtomicBool::new(false));
+            tokio::spawn(async move {
+                tts_task(
+                    events_c,
+                    state_tx_c,
+                    t_vad_end_c,
+                    sentences_rx,
+                    tts_c,
+                    out_c,
+                    sample_rate,
+                    cancel_c,
+                    muted_c,
+                    true,
+                    None,
+                    Arc::new(Mutex::new(
+                        seneschal_core::pipeline::AnnouncementWindow::new(),
+                    )),
+                    Arc::new(tokio::sync::Mutex::new(None)),
+                )
+                .await
+            })
+        };
+
+        let audio = AudioEventsTestContext::new(
+            transcript_tx,
+            Arc::clone(&h.events),
+            Arc::clone(&turn_commit),
+            Arc::clone(&h.play_cancel),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while events.barge_in_tx.receiver_count() < 3 {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "pipeline actors did not subscribe to barge_in_tx (receivers={})",
+                events.barge_in_tx.receiver_count()
+            );
+            tokio::task::yield_now().await;
+        }
+
+        Ok(Self {
+            handles: vec![h_llm, h_sen, h_tts],
+            audio,
+            sentences_tx: Some(sentences_tx),
+            sentence_capacity,
+            state_rx: h.state_rx.clone(),
+            play_cancel: Arc::clone(&h.play_cancel),
+            captured: Arc::clone(&h.captured),
+            control_rx,
+            db: h.db.clone(),
+            session_id: h.session_id,
+        })
+    }
+
+    fn play_cancel(&self) -> bool {
+        self.play_cancel.load(Ordering::SeqCst)
+    }
+
+    fn captured(&self) -> Vec<String> {
+        self.captured.lock().unwrap().clone()
+    }
+
+    /// Frames currently waiting in the sentences channel, i.e. sentences the
+    /// splitter delivered but `tts_task` has not consumed yet.
+    fn queued_sentences(&self) -> usize {
+        self.sentences_tx
+            .as_ref()
+            .map(|tx| self.sentence_capacity.saturating_sub(tx.capacity()))
+            .unwrap_or(0)
+    }
+
+    /// Poll `pred` until true; a timeout is a descriptive error.
+    async fn wait_until<F>(&self, what: &str, mut pred: F) -> anyhow::Result<()>
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if pred() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait for the FSM to reach `target`. The current value is checked first,
+    /// then every transition until the deadline; expiry is an error.
+    async fn wait_for_state(&self, target: &str) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut rx = self.state_rx.clone();
+        loop {
+            let current = rx.borrow().control_wire_state();
+            if current == target {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "FSM did not reach `{target}` within 5s (now `{current}`)"
+            );
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    anyhow::bail!("FSM watch channel closed while waiting for `{target}`")
+                }
+                Err(_) => anyhow::bail!(
+                    "FSM did not reach `{target}` within 5s (now `{}`)",
+                    rx.borrow().control_wire_state()
+                ),
+            }
+        }
+    }
+
+    async fn wait_for_idle(&self) -> anyhow::Result<()> {
+        self.wait_for_state("idle").await
+    }
+
+    /// Barrier for an actively streaming turn: the next Control token.
+    async fn wait_for_control_token(&mut self) -> anyhow::Result<(u64, String)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "no Control LlmToken within 5s (stream never became active)"
+            );
+            match tokio::time::timeout(remaining, self.control_rx.recv()).await {
+                Ok(Ok(ControlEvent::LlmToken {
+                    utterance_id,
+                    token,
+                })) => return Ok((utterance_id, token)),
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                    anyhow::bail!("Control bus lagged {n} events while waiting for LlmToken")
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    anyhow::bail!("Control bus closed while waiting for LlmToken")
+                }
+                Err(_) => anyhow::bail!("no Control LlmToken within 5s"),
+            }
+        }
+    }
+
+    /// Barrier for the mock TTS: the first sentence entered synthesis.
+    async fn wait_for_first_synthesis(&self) -> anyhow::Result<()> {
+        self.wait_until("TTS synthesis to start", || {
+            !self.captured.lock().unwrap().is_empty()
+        })
+        .await
+    }
+
+    async fn wait_for_captured_contains(&self, needle: &str) -> anyhow::Result<()> {
+        self.wait_until(&format!("TTS capture containing {needle:?}"), || {
+            self.captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sentence| sentence.contains(needle))
+        })
+        .await
+    }
+
+    /// Barrier for a sentence still waiting in the TTS channel (a sleep cannot
+    /// fake this: the capacity only drops when a frame is really queued).
+    async fn wait_for_queued_sentences(&self, n: usize) -> anyhow::Result<()> {
+        self.wait_until(&format!("{n} queued sentence(s)"), || {
+            self.queued_sentences() >= n
+        })
+        .await
+    }
+
+    async fn wait_for_play_cancel(&self, expected: bool) -> anyhow::Result<()> {
+        self.wait_until(&format!("play_cancel == {expected}"), || {
+            self.play_cancel() == expected
+        })
+        .await
+    }
+
+    async fn db_messages(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(self.db.get_session_context(self.session_id, 0).await?.1)
+    }
+
+    /// Wait for a DB condition with a deadline (SQLite writes are spawned, so
+    /// an immediate read after the turn would race).
+    async fn wait_for_db<F>(
+        &self,
+        what: &str,
+        predicate: F,
+    ) -> anyhow::Result<Vec<(String, String)>>
+    where
+        F: Fn(&[(String, String)]) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let messages = self.db_messages().await?;
+            if predicate(&messages) {
+                return Ok(messages);
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for DB: {what}; rows={messages:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn speech_start(&mut self, segment_seq: u64) {
+        self.audio
+            .handle(SpeechEvent::SpeechStart { segment_seq }, &[0.05; 1600])
+            .await;
+    }
+
+    /// Open a turn with the real `AudioEvents`: the `SpeechStart` always
+    /// requests playback cancellation, so wait until `tts_task` — the only
+    /// writer that clears the flag — finished that cleanup before the new
+    /// turn's sentences can be drained by it.
+    async fn open_turn(&mut self, segment_seq: u64) -> anyhow::Result<()> {
+        self.speech_start(segment_seq).await;
+        self.wait_for_play_cancel(false).await
+    }
+
+    async fn speech_end(&mut self, segment_seq: u64, text: &str) {
+        self.audio
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq,
+                    quality: TranscriptionQuality {
+                        text: text.to_string(),
+                        no_speech_prob: 0.0,
+                        avg_logprob: -0.5,
+                        compression_ratio: 1.2,
+                    },
+                },
+                &[0.05; 1600],
+            )
+            .await;
+    }
+
+    /// Close inputs and join the actors. Never emits a barge-in: finishing the
+    /// actors is teardown, not evidence about the interruption.
+    async fn shutdown(mut self) {
+        self.audio.close_transcript();
+        self.sentences_tx = None;
+        for handle in &self.handles {
+            handle.abort();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.await;
+        }
+    }
+}
+
 // ── Scenarios ─────────────────────────────────────────────────────────────────
 
 /// Basic conversation: mock transcript → mock LLM → TTS captures text → DB stores turn.
@@ -965,6 +1465,311 @@ async fn pipeline_returns_to_idle_after_turn() {
 
     h.barge_in();
     E2eHarness::_wait_for_tasks(h_llm, h_sen, h_tts).await;
+}
+
+// ── Contractual barge-in tests (strict harness) ──────────────────────────────
+
+fn request_mentions(messages: &[serde_json::Value], needle: &str) -> bool {
+    serde_json::to_string(messages)
+        .map(|body| body.contains(needle))
+        .unwrap_or(false)
+}
+
+/// Opens the `MockTts::gated` gate on drop, including while unwinding from a
+/// failed assertion. Without it a failed test would leave the mock spinning on
+/// a worker thread and wedge the Tokio runtime at shutdown.
+struct GateRelease(Arc<AtomicBool>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Contract P2, pre-first-byte: the user interrupts while the LLM request is
+/// still awaiting time-to-first-byte. The pending HTTP request must be
+/// abandoned before any token exists, no TTS may run, and the next turn must
+/// complete with the new response only.
+///
+/// Driven end-to-end through `AudioEvents::handle(SpeechStart)`, never by
+/// sending on `barge_in_tx` directly.
+#[tokio::test]
+#[ignore]
+async fn e2e_barge_in_before_first_byte_cancels_llm() {
+    let h = E2eHarness::new().await;
+
+    // Turn 2 mock first: wiremock ties on priority go to the first mounted
+    // mock, and turn 2's body also contains turn 1's history.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Segunda consulta."))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(make_sse("Respuesta nueva."))
+                .append_header("content-type", "text/event-stream"),
+        )
+        .mount(&h.server)
+        .await;
+    // Turn 1: the request is recorded but the response is withheld long enough
+    // for the barge-in to land. The body matcher never matches turn 2.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Primera consulta."))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1500))
+                .set_body_string(make_sse("Respuesta vieja que no debe llegar."))
+                .append_header("content-type", "text/event-stream"),
+        )
+        .mount(&h.server)
+        .await;
+
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
+
+    pipe.open_turn(1).await.expect("open turn 1");
+    pipe.speech_end(1, "Primera consulta.").await;
+
+    // Barrier: the HTTP request actually reached the server (Thinking alone
+    // would not prove the request left the client).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let hits = h.server.received_requests().await.unwrap_or_default().len();
+        if hits >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "LLM request never reached wiremock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Barge-in while the server still withholds the first response.
+    pipe.open_turn(2)
+        .await
+        .expect("open turn 2 (barge-in + cleanup)");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the barge-in");
+    assert!(
+        pipe.captured().is_empty(),
+        "a cancelled pre-first-byte turn must not synthesize anything: {:?}",
+        pipe.captured()
+    );
+    assert!(
+        !pipe.play_cancel(),
+        "play_cancel must be cleared by the TTS cleanup"
+    );
+    assert_eq!(pipe.audio.active_segment_seq(), 2);
+
+    // New utterance completes normally.
+    pipe.speech_end(2, "Segunda consulta.").await;
+    let messages = pipe
+        .wait_for_db("assistant response of the new turn", |rows| {
+            rows.iter()
+                .any(|(role, text)| role == "Assistant" && text.contains("Respuesta nueva."))
+        })
+        .await
+        .expect("new turn must be persisted");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the new turn");
+
+    assert_eq!(
+        pipe.captured(),
+        vec!["Respuesta nueva.".to_string()],
+        "only the new response may reach TTS"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(role, text)| role == "Assistant" && text.contains("vieja")),
+        "the cancelled response must not be persisted: {messages:?}"
+    );
+
+    // Ordered absence check: turn 2 already finished, so the wire reflects
+    // every request the scenario will ever make.
+    let requests = h.server.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly one request per turn (the cancelled request must not be retried)"
+    );
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("Primera consulta.")),
+        "the first turn must have reached the wire: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("Segunda consulta.")),
+        "the new turn must have reached the wire: {bodies:?}"
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|b| !b.contains("Respuesta vieja que no debe llegar")),
+        "the withheld response leaked into a request body"
+    );
+
+    pipe.shutdown().await;
+}
+
+/// Contract P2, active stream: the barge-in lands mid-stream and mid-synthesis.
+/// It must abort the stream producer, drop the queued sentence, reset the
+/// splitter (no stale partial in the new answer), reject the stale
+/// `SpeechEnd`, and produce exactly one clean new turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean() {
+    let (scripted, mut requests_rx) = ScriptedLlmProvider::new();
+    let h = E2eHarness::with_gated_tts(scripted.clone()).await;
+    let gate = h
+        .tts_gate
+        .clone()
+        .expect("gated harness must expose the synthesis gate");
+    let _gate_release = GateRelease(Arc::clone(&gate));
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
+
+    let mut turn1 = scripted.enqueue_script().await;
+
+    pipe.open_turn(1).await.expect("open turn 1");
+    pipe.speech_end(1, "Primera consulta.").await;
+
+    let first_body = tokio::time::timeout(Duration::from_secs(5), requests_rx.recv())
+        .await
+        .expect("LLM request never arrived")
+        .expect("scripted request channel closed");
+    assert!(
+        request_mentions(&first_body, "Primera consulta."),
+        "first request must carry the first transcript"
+    );
+
+    // "Tercera" stays buffered in the splitter: the barge-in must reset it,
+    // otherwise it would prefix the new response.
+    turn1
+        .send(StreamToken::Content("Primera. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    turn1
+        .send(StreamToken::Content("Segunda. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    turn1
+        .send(StreamToken::Content("Tercera".into()))
+        .await
+        .expect("scripted token channel closed");
+
+    pipe.wait_for_control_token()
+        .await
+        .expect("stream never became active");
+    pipe.wait_for_first_synthesis()
+        .await
+        .expect("the first sentence never entered synthesis");
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string()],
+        "synthesis must be held on the first sentence"
+    );
+    pipe.wait_for_queued_sentences(1)
+        .await
+        .expect("the second sentence must really be queued in the TTS channel");
+    assert!(
+        !scripted.producer_dropped.load(Ordering::SeqCst),
+        "producer must still be alive before the barge-in"
+    );
+
+    // Barge-in: the user starts segment 2 while synthesis is still held.
+    pipe.speech_start(2).await;
+    assert!(
+        pipe.play_cancel(),
+        "the speech path must request playback cancellation synchronously"
+    );
+
+    // The LLM actor aborts the stream producer on the cancel broadcast.
+    pipe.wait_until("the old stream producer to be dropped", || {
+        scripted.producer_dropped.load(Ordering::SeqCst)
+    })
+    .await
+    .expect("barge-in must abort the active stream producer");
+
+    // Release the held synthesis: the queued cancel must win over the queue.
+    gate.store(true, Ordering::SeqCst);
+    pipe.wait_for_play_cancel(false)
+        .await
+        .expect("TTS cleanup must clear play_cancel after interruption");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the interruption");
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string()],
+        "the queued sentence must be dropped, not synthesized"
+    );
+
+    // The superseded segment's decode finally completes: it is stale.
+    pipe.speech_end(1, "vieja").await;
+
+    // Current utterance: exactly one new turn.
+    let mut turn2 = scripted.enqueue_script().await;
+    pipe.speech_end(2, "Segunda consulta.").await;
+    let second_body = tokio::time::timeout(Duration::from_secs(5), requests_rx.recv())
+        .await
+        .expect("new turn request never arrived")
+        .expect("scripted request channel closed");
+    assert!(
+        request_mentions(&second_body, "Segunda consulta."),
+        "new request must carry the current transcript"
+    );
+    assert!(
+        !request_mentions(&second_body, "vieja"),
+        "the stale SpeechEnd must never reach the LLM"
+    );
+
+    turn2
+        .send(StreamToken::Content("Nueva respuesta. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    drop(turn2); // close the stream → LLMResponseDone
+
+    pipe.wait_for_captured_contains("Nueva respuesta.")
+        .await
+        .expect("the new response must be synthesized");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the new turn");
+    let messages = pipe
+        .wait_for_db("assistant response of the new turn", |rows| {
+            rows.iter()
+                .any(|(role, text)| role == "Assistant" && text.contains("Nueva respuesta."))
+        })
+        .await
+        .expect("new turn must be persisted");
+
+    // Exact list: no dropped sentence, no stale splitter text, no old token.
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string(), "Nueva respuesta.".to_string()],
+        "stale text must not contaminate the new turn"
+    );
+    assert!(
+        !pipe.play_cancel(),
+        "the clean turn must finish with play_cancel cleared"
+    );
+    assert!(
+        requests_rx.try_recv().is_err(),
+        "the stale SpeechEnd must not generate an additional LLM request"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(role, text)| role == "Assistant" && text.contains("vieja")),
+        "no response may be attributed to the stale transcript: {messages:?}"
+    );
+
+    pipe.shutdown().await;
 }
 
 // ── STT tests (require Whisper model) ─────────────────────────────────────────
