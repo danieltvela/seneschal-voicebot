@@ -319,6 +319,18 @@ properties. *Locked by the shared unit tests plus the audits running through
 | `VAD_START_THRESHOLD` | 0.65 | Nemotron onset: speech probability that emits `SpeechStart`. |
 | `VAD_END_THRESHOLD` | 0.45 | Nemotron onset: probability floor that keeps the turn open. |
 
+## Diagnostics-only EOT observations (issue #42)
+
+The gate also exposes a bounded, read-only `GateObservation` stream
+(end-exclusive sample, probe level, below-end flag, hold state, active-turn
+flag, acoustic turn start/id). Observations with no open turn are marked
+inactive and never start EOT scoring. `EOT_SHADOW_ENABLED=0` is the default: no
+detector is loaded, no worker is started and no file is written. When enabled, a
+separate bounded worker consumes `try_send` observations and writes JSONL
+`p_turn_complete` telemetry, slicing from the acoustic turn start. It never
+emits `SpeechEvent`/`ControlEvent`, never calls `on_final`/`reset`, and cannot
+alter the P1–P6 or N1 behavior above. See [eot-evaluation.md](eot-evaluation.md).
+
 ## Running the test layers
 
 ```bash

@@ -1,0 +1,25 @@
+[package]
+name = "seneschal-eot"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic end-of-turn evidence pipeline: corpus, replay, baselines, metrics and shadow observations"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+hound = "3"
+sha2 = "0.10"
+realfft = "3.5"
+tracing = "0.1"
+
+# Opt-in ONNX Runtime for the pinned Smart Turn v3 artifact. Never a default or
+# `full` dependency: `make qa` must not need a model, download or native runtime.
+ort = { version = "2.0.0-rc.13", optional = true }
+
+[features]
+default = []
+smart-turn = ["dep:ort"]
+
+[dev-dependencies]
+tempfile = "3.27.0"

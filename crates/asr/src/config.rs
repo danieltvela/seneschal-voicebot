@@ -71,6 +71,22 @@ pub struct AsrConfig {
     /// `STT_GATE_ENABLED=0` disables the gate (audio streams continuously,
     /// which is the historical behaviour and loses onsets after ~20 s).
     pub gate_enabled: bool,
+
+    // ── EOT shadow observations (issue #42) ───────────────────────────────
+    /// `EOT_SHADOW_ENABLED=1` starts the bounded, default-off telemetry worker.
+    pub eot_shadow_enabled: bool,
+    /// JSONL sink (`EOT_SHADOW_PATH`); required when shadow is enabled.
+    pub eot_shadow_path: String,
+    /// Pinned Smart Turn artifact (`EOT_MODEL_PATH`).
+    pub eot_model_path: String,
+    /// Pinned artifact SHA-256 (`EOT_MODEL_SHA256`).
+    pub eot_model_sha256: String,
+    pub eot_shadow_cadence_ms: u32,
+    pub eot_shadow_context_ms: u32,
+    pub eot_shadow_queue: usize,
+    /// JSONL sink for the passive capture trace (`EOT_CORPUS_DIR` +
+    /// `EOT_SESSION_ID` when recording is enabled). Empty = tracing off.
+    pub eot_trace_path: String,
 }
 
 impl AsrConfig {
@@ -84,6 +100,14 @@ impl AsrConfig {
         if model.is_empty() {
             anyhow::bail!("STT_MODEL must not be empty for the Nemotron ASR provider");
         }
+
+        let gate_enabled = env_flag("STT_GATE_ENABLED", true);
+        let eot_shadow_enabled = env_flag("EOT_SHADOW_ENABLED", false);
+        let eot_shadow_path = env_string("EOT_SHADOW_PATH").unwrap_or_default();
+        if eot_shadow_enabled && eot_shadow_path.is_empty() {
+            anyhow::bail!("EOT_SHADOW_PATH must be set when EOT_SHADOW_ENABLED=1");
+        }
+        let eot_trace_path = capture_trace_path();
 
         Ok(Self {
             base_url,
@@ -108,7 +132,15 @@ impl AsrConfig {
             vad_end_threshold: config.vad_end_threshold.clamp(0.0, 1.0),
             final_timeout_ms: env_usize("STT_FINAL_TIMEOUT_MS", DEFAULT_FINAL_TIMEOUT_MS).max(200),
             keepalive_secs: env_usize("STT_KEEPALIVE_SECS", 15).max(5) as u64,
-            gate_enabled: env_flag("STT_GATE_ENABLED", true),
+            gate_enabled,
+            eot_shadow_enabled,
+            eot_shadow_path,
+            eot_model_path: env_string("EOT_MODEL_PATH").unwrap_or_default(),
+            eot_model_sha256: env_string("EOT_MODEL_SHA256").unwrap_or_default(),
+            eot_shadow_cadence_ms: env_usize("EOT_SHADOW_CADENCE_MS", 100).max(1) as u32,
+            eot_shadow_context_ms: env_usize("EOT_SHADOW_CONTEXT_MS", 8_000).max(1) as u32,
+            eot_shadow_queue: env_usize("EOT_SHADOW_QUEUE", 16).max(1),
+            eot_trace_path,
         })
     }
 
@@ -147,6 +179,36 @@ pub fn websocket_url(base_url: &str) -> String {
 // session is driven, not pipeline segmentation), so they are read directly from
 // the environment instead of widening `seneschal_common::Config`. They are
 // documented in `doc/env-vars.md`.
+
+/// The capture tap and the ASR trace must share one session id and sample
+/// clock. When recording is enabled, derive the trace path from the same
+/// environment the recorder reads. `EOT_TRACE_PATH` is an explicit override for
+/// tests and manual runs.
+fn capture_trace_path() -> String {
+    if let Some(path) = env_string("EOT_TRACE_PATH") {
+        return path;
+    }
+    if !env_flag("EOT_RECORDING_ENABLED", false) {
+        return String::new();
+    }
+    let (Some(dir), Some(session_id)) =
+        (env_string("EOT_CORPUS_DIR"), env_string("EOT_SESSION_ID"))
+    else {
+        return String::new();
+    };
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return String::new();
+    }
+    std::path::Path::new(&dir)
+        .join("traces")
+        .join(format!("{session_id}.jsonl"))
+        .display()
+        .to_string()
+}
 
 fn env_string(name: &str) -> Option<String> {
     std::env::var(name)
@@ -224,5 +286,57 @@ mod tests {
         let mut config = Config::from_env().unwrap();
         config.stt_model = "".into();
         assert!(AsrConfig::from_config(&config).is_err());
+    }
+
+    #[test]
+    fn eot_shadow_is_default_off() {
+        temp_env::with_vars(
+            [
+                ("EOT_SHADOW_ENABLED", None::<&str>),
+                ("EOT_SHADOW_PATH", None::<&str>),
+                ("EOT_MODEL_PATH", None::<&str>),
+                ("EOT_MODEL_SHA256", None::<&str>),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert!(!asr.eot_shadow_enabled);
+                assert!(asr.eot_shadow_path.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn capture_trace_path_shares_the_recording_session_id() {
+        temp_env::with_vars(
+            [
+                ("EOT_RECORDING_ENABLED", Some("1")),
+                ("EOT_CORPUS_DIR", Some("/tmp/eot-corpus")),
+                ("EOT_SESSION_ID", Some("es-command_01")),
+                ("EOT_TRACE_PATH", None::<&str>),
+            ],
+            || {
+                assert_eq!(
+                    capture_trace_path(),
+                    std::path::Path::new("/tmp/eot-corpus")
+                        .join("traces")
+                        .join("es-command_01.jsonl")
+                        .display()
+                        .to_string()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn invalid_capture_session_ids_never_build_a_trace_path() {
+        temp_env::with_vars(
+            [
+                ("EOT_RECORDING_ENABLED", Some("1")),
+                ("EOT_CORPUS_DIR", Some("/tmp/eot-corpus")),
+                ("EOT_SESSION_ID", Some("../escape")),
+                ("EOT_TRACE_PATH", None::<&str>),
+            ],
+            || assert!(capture_trace_path().is_empty()),
+        );
     }
 }

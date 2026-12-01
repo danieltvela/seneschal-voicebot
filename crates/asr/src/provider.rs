@@ -61,6 +61,10 @@ use seneschal_core::stt::{
     PartialShadowTracker, PartialTranscript, SpeechDetector, SpeechEvent, SttProvider,
     TranscriptionQuality,
 };
+use seneschal_eot::replay::EotDetector;
+use seneschal_eot::shadow::{ProbeObservation, ShadowConfig, ShadowRuntime, ShadowRuntimeConfig};
+use seneschal_eot::trace::TraceWriter;
+use seneschal_eot::types::TraceEvent;
 
 use crate::config::{AsrConfig, SAMPLE_RATE};
 use crate::gate::{GateAction, UtteranceGate};
@@ -73,7 +77,11 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 enum Command {
     /// 16 kHz mono f32 samples. The worker gates and encodes them so the
     /// pre-roll ring can be replayed (f32 is the pipeline's native format).
-    Audio(Vec<f32>),
+    ///
+    /// `offset` is the absolute captured-sample clock of this chunk, owned by
+    /// the provider (not the transport). It stays correct across reconnects, so
+    /// shadow observations and capture traces share the WAV's timeline.
+    Audio { offset: u64, samples: Vec<f32> },
 }
 
 /// A new acoustic onset detected while the previous transport final is still
@@ -104,7 +112,6 @@ struct PendingUtterance {
 /// - `transport`: the PCM stream the service is currently decoding. It only
 ///   changes when the transport is actually reset (`clear`), so a final that is
 ///   still in flight is always reported with the sequence of its own audio.
-#[derive(Debug)]
 struct TurnState {
     /// Next `segment_seq` handed to the pipeline. Starts at 1; 0 is the
     /// legacy "no committed segment" reset value.
@@ -133,6 +140,13 @@ struct TurnState {
     awaiting_final_since: Option<Instant>,
     /// Bound on the pending replay buffer (samples).
     pending_limit_samples: usize,
+    /// Absolute samples fed to this transport (shadow clock).
+    fed_samples: u64,
+    /// Read-only EOT shadow telemetry; default-off and never in `AudioEvents`.
+    eot_shadow: Option<ShadowRuntime>,
+    /// Passive capture trace sink (issue #42); `None` unless recording derives
+    /// one. It only writes diagnostics and never affects the event stream.
+    eot_trace: Option<TraceWriter>,
 }
 
 impl TurnState {
@@ -150,6 +164,9 @@ impl TurnState {
             awaiting_clear_ack: false,
             awaiting_final_since: None,
             pending_limit_samples,
+            fed_samples: 0,
+            eot_shadow: None,
+            eot_trace: None,
         }
     }
 
@@ -225,6 +242,19 @@ async fn emit(event_tx: &mpsc::Sender<SpeechEvent>, event: SpeechEvent) {
     let _ = event_tx.send(event).await;
 }
 
+/// Append a `SpeechStart` to the passive capture trace, if enabled.
+fn trace_speech_start(state: &mut TurnState, sample: u64, segment_seq: u64) {
+    if let Some(trace) = state.eot_trace.as_mut() {
+        let event = TraceEvent::SpeechStart {
+            sample,
+            segment_seq,
+        };
+        if let Err(error) = trace.append(&event) {
+            warn!(target: "eot_capture", "EOT trace write failed: {error}");
+        }
+    }
+}
+
 /// Promote a pending acoustic onset to the transport right before its replay.
 ///
 /// Called only after the old transport's final was consumed (or the recovery
@@ -267,6 +297,11 @@ pub struct NemotronAsrProvider {
     /// provider stays `Sync` for `&self` async trait methods; it is taken once
     /// when the session worker starts.
     detector: std::sync::Mutex<Option<Box<dyn SpeechDetector>>>,
+    /// Optional EOT shadow detector. Production builds the pinned Smart Turn
+    /// adapter only when `EOT_SHADOW_ENABLED=1`; tests inject a scripted one.
+    eot_detector: std::sync::Mutex<Option<Box<dyn EotDetector>>>,
+    /// Absolute captured-sample clock handed to every `Command::Audio`.
+    capture_samples: u64,
 }
 
 impl NemotronAsrProvider {
@@ -308,6 +343,8 @@ impl NemotronAsrProvider {
             session: None,
             connected: Arc::new(AtomicUsize::new(0)),
             detector: std::sync::Mutex::new(None),
+            eot_detector: std::sync::Mutex::new(None),
+            capture_samples: 0,
         })
     }
 
@@ -319,6 +356,13 @@ impl NemotronAsrProvider {
         Ok(provider)
     }
 
+    /// Deterministic test seam for shadow telemetry.
+    pub fn with_shadow_detector(cfg: AsrConfig, detector: Box<dyn EotDetector>) -> Result<Self> {
+        let provider = Self::new(cfg)?;
+        *provider.eot_detector.lock().unwrap() = Some(detector);
+        Ok(provider)
+    }
+
     /// Start the persistent WebSocket worker on the first real audio chunk.
     fn ensure_session(&mut self, event_tx: mpsc::Sender<SpeechEvent>) {
         if self.session.is_none() {
@@ -326,8 +370,14 @@ impl NemotronAsrProvider {
             let cfg = self.cfg.clone();
             let connected = Arc::clone(&self.connected);
             let detector = self.detector.lock().unwrap().take();
+            let eot_detector = self.eot_detector.lock().unwrap().take();
             tokio::spawn(run_session_loop(
-                cfg, command_rx, event_tx, connected, detector,
+                cfg,
+                command_rx,
+                event_tx,
+                connected,
+                detector,
+                eot_detector,
             ));
             self.session = Some(command_tx);
         }
@@ -455,8 +505,13 @@ impl SttProvider for NemotronAsrProvider {
             .session
             .as_ref()
             .expect("ensure_session just populated the command channel");
+        let offset = self.capture_samples;
+        self.capture_samples = self.capture_samples.saturating_add(audio.len() as u64);
         session
-            .send(Command::Audio(audio.to_vec()))
+            .send(Command::Audio {
+                offset,
+                samples: audio.to_vec(),
+            })
             .await
             .context("Nemotron ASR WebSocket worker stopped")?;
         Ok(())
@@ -486,6 +541,7 @@ async fn run_session_loop(
     event_tx: mpsc::Sender<SpeechEvent>,
     connected: Arc<AtomicUsize>,
     detector: Option<Box<dyn SpeechDetector>>,
+    eot_detector: Option<Box<dyn EotDetector>>,
 ) {
     // The detector is loaded once for the lifetime of the worker, not per
     // chunk or utterance; a reconnect keeps the same model instance. Loading
@@ -504,6 +560,8 @@ async fn run_session_loop(
     };
     let pending_limit_samples = SAMPLE_RATE * (cfg.final_timeout_ms.saturating_add(1_000)) / 1000;
     let mut state = TurnState::new(cfg.gate_enabled, pending_limit_samples);
+    state.eot_shadow = create_shadow(&cfg, eot_detector);
+    state.eot_trace = create_trace(&cfg);
     let mut attempt = 0u32;
     loop {
         connected.store(0, Ordering::SeqCst);
@@ -538,9 +596,15 @@ async fn run_session_loop(
 
         state.close(&event_tx).await;
         gate.reset();
-        // Drop audio queued while there was no usable transport.
+        // Drop audio queued while there was no usable transport, but advance
+        // the gate clock so later trace samples still match the capture WAV.
+        let mut skipped_samples = 0usize;
         while let Ok(command) = commands.try_recv() {
-            let _ = command;
+            let Command::Audio { samples, .. } = command;
+            skipped_samples = skipped_samples.saturating_add(samples.len());
+        }
+        if skipped_samples > 0 {
+            gate.skip(skipped_samples);
         }
         let backoff = reconnect_backoff(attempt);
         attempt = attempt.saturating_add(1);
@@ -632,6 +696,94 @@ fn amplitude_gate(cfg: &AsrConfig) -> UtteranceGate {
         cfg.onset_end_peak,
         SAMPLE_RATE,
     )
+}
+
+/// Build the default-off EOT shadow worker.
+///
+/// A missing model/feature is an explicit diagnostic gap, never a reason to
+/// fail ASR or load a model implicitly. The test seam injects a detector.
+fn create_shadow(cfg: &AsrConfig, detector: Option<Box<dyn EotDetector>>) -> Option<ShadowRuntime> {
+    if !cfg.eot_shadow_enabled {
+        return None;
+    }
+    let detector = match detector {
+        Some(detector) => Some(detector),
+        None if !cfg.eot_model_path.is_empty() && !cfg.eot_model_sha256.is_empty() => {
+            match seneschal_eot::smart_turn::create_detector(
+                &seneschal_eot::smart_turn::SmartTurnConfig {
+                    model_path: cfg.eot_model_path.clone(),
+                    model_sha256: cfg.eot_model_sha256.clone(),
+                },
+            ) {
+                Ok(detector) => Some(detector),
+                Err(error) => {
+                    warn!(
+                        target: "eot_shadow",
+                        "Smart Turn unavailable ({error}); EOT shadow stays off"
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            warn!(
+                target: "eot_shadow",
+                "EOT_SHADOW_ENABLED=1 but EOT_MODEL_PATH/EOT_MODEL_SHA256 are unset; shadow stays off"
+            );
+            None
+        }
+    }?;
+    let session_id = format!(
+        "asr-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0)
+    );
+    let config = ShadowRuntimeConfig {
+        session_id,
+        output_path: std::path::PathBuf::from(&cfg.eot_shadow_path),
+        shadow: ShadowConfig {
+            cadence_ms: cfg.eot_shadow_cadence_ms,
+            context_ms: cfg.eot_shadow_context_ms,
+            queue_capacity: cfg.eot_shadow_queue,
+        },
+    };
+    match ShadowRuntime::start(config, detector) {
+        Ok(runtime) => {
+            info!(
+                target: "eot_shadow",
+                path = %cfg.eot_shadow_path,
+                "EOT shadow observations enabled (telemetry only)"
+            );
+            Some(runtime)
+        }
+        Err(error) => {
+            warn!(target: "eot_shadow", "could not start EOT shadow worker: {error}");
+            None
+        }
+    }
+}
+
+/// Open the passive capture trace sink when recording derives one.
+fn create_trace(cfg: &AsrConfig) -> Option<TraceWriter> {
+    if cfg.eot_trace_path.trim().is_empty() {
+        return None;
+    }
+    match TraceWriter::create(&cfg.eot_trace_path) {
+        Ok(writer) => {
+            info!(
+                target: "eot_capture",
+                path = %cfg.eot_trace_path,
+                "EOT capture trace enabled"
+            );
+            Some(writer)
+        }
+        Err(error) => {
+            warn!(target: "eot_capture", "could not create EOT capture trace: {error}");
+            None
+        }
+    }
 }
 
 /// Exponential reconnect backoff, capped at 5 s.
@@ -727,8 +879,8 @@ async fn run_connected_session(
             command = commands.recv() => {
                 match command {
                     None => return Ok(()),
-                    Some(Command::Audio(samples)) => {
-                        send_gated(ws, event_tx, state, gate, &samples, cfg).await?;
+                    Some(Command::Audio { offset, samples }) => {
+                        send_gated(ws, event_tx, state, gate, &samples, offset, cfg).await?;
                     }
                 }
             }
@@ -796,9 +948,46 @@ async fn send_gated(
     state: &mut TurnState,
     gate: &mut UtteranceGate,
     samples: &[f32],
+    offset: u64,
     cfg: &AsrConfig,
 ) -> Result<()> {
-    match gate.step(samples) {
+    if let Some(shadow) = state.eot_shadow.as_ref() {
+        let _ = shadow.feed_audio(offset, samples);
+    }
+    let action = gate.step(samples);
+    state.fed_samples = offset.saturating_add(samples.len() as u64);
+    if state.eot_shadow.is_some() || state.eot_trace.is_some() {
+        let observations = gate.drain_observations();
+        if let Some(shadow) = state.eot_shadow.as_ref() {
+            for observation in &observations {
+                let _ = shadow.observe_probe(ProbeObservation {
+                    sample: observation.sample,
+                    level: observation.level,
+                    below_end: observation.below_end,
+                    holding: observation.holding,
+                    active: observation.active,
+                    turn_start_sample: observation.turn_start_sample,
+                    segment_seq: observation.segment_seq,
+                    turn_index: observation.turn_index,
+                });
+            }
+        }
+        if let Some(trace) = state.eot_trace.as_mut() {
+            for observation in &observations {
+                let event = TraceEvent::Probe {
+                    sample: observation.sample,
+                    segment_seq: observation.segment_seq,
+                    level: observation.level,
+                    below_end: observation.below_end,
+                    holding: observation.holding,
+                };
+                if let Err(error) = trace.append(&event) {
+                    warn!(target: "eot_capture", "EOT trace write failed: {error}");
+                }
+            }
+        }
+    }
+    match action {
         GateAction::Silent => Ok(()),
         GateAction::Feed(audio) => {
             if state.pending.is_some() {
@@ -827,6 +1016,8 @@ async fn send_gated(
                 state.close(event_tx).await;
             }
             let seq = state.open_event(event_tx).await;
+            let onset_sample = state.fed_samples;
+            trace_speech_start(state, onset_sample, seq);
             state.begin_transport(seq, onset);
             state.awaiting_final_since = None;
             // If a transcript from the superseded stream can still be in
@@ -862,6 +1053,8 @@ async fn send_gated(
             // could discard the final that is about to arrive.
             let onset = Instant::now();
             let seq = state.open_event(event_tx).await;
+            let onset_sample = state.fed_samples;
+            trace_speech_start(state, onset_sample, seq);
             if let Some(stale) = state.pending.take() {
                 // A second resumed onset before the old final: the previous
                 // pending identity never reached the service. Close it with an
@@ -1011,6 +1204,8 @@ async fn handle_event(
                 Some(seq) => seq,
                 None if state.open_on_delta => {
                     let seq = state.open_event(event_tx).await;
+                    let onset_sample = state.fed_samples;
+                    trace_speech_start(state, onset_sample, seq);
                     state.begin_transport(seq, Instant::now());
                     seq
                 }
@@ -1093,6 +1288,8 @@ async fn handle_event(
                 Some(seq) => seq,
                 None if state.open_on_delta && !transcript.trim().is_empty() && !had_pending => {
                     let seq = state.open_event(event_tx).await;
+                    let onset_sample = state.fed_samples;
+                    trace_speech_start(state, onset_sample, seq);
                     state.begin_transport(seq, Instant::now());
                     seq
                 }
@@ -1104,6 +1301,30 @@ async fn handle_event(
             };
             let audio_processed = protocol::number_field(&event, "audio_processed").unwrap_or(0.0);
             let event_id = protocol::string_field(&event, "event_id").unwrap_or_default();
+            if let Some(shadow) = state.eot_shadow.as_ref() {
+                let sample = (audio_processed.max(0.0) * SAMPLE_RATE as f64) as u64;
+                let _ = shadow.observe_final(sample);
+            }
+            let active_final = state.event == Some(seq);
+            let receipt_sample = state.fed_samples;
+            let receipt_ms = state
+                .event_started_at
+                .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
+            if let Some(trace) = state.eot_trace.as_mut() {
+                let event = TraceEvent::Final {
+                    sample: (audio_processed.max(0.0) * SAMPLE_RATE as f64) as u64,
+                    segment_seq: seq,
+                    receipt_sample,
+                    receipt_ms,
+                    audio_processed: Some(audio_processed),
+                    non_empty: !transcript.trim().is_empty(),
+                    stale: !active_final,
+                    active: active_final,
+                };
+                if let Err(error) = trace.append(&event) {
+                    warn!(target: "eot_capture", "EOT trace write failed: {error}");
+                }
+            }
             info!(
                 target: "asr",
                 seq,
@@ -1118,7 +1339,6 @@ async fn handle_event(
             // A final for the superseded transport is stale: the pipeline drops
             // its SpeechEnd, and its shadow report must not be attributed to
             // the active segment either.
-            let active_final = state.event == Some(seq);
             state.end_transport();
             state.awaiting_final_since = None;
             if active_final {
@@ -2163,7 +2383,10 @@ mod tests {
         let session = provider.session.as_ref().unwrap().clone();
 
         session
-            .send(Command::Audio(vec![0.1, 0.2, 0.3, 0.4]))
+            .send(Command::Audio {
+                offset: 0,
+                samples: vec![0.1, 0.2, 0.3, 0.4],
+            })
             .await
             .unwrap();
         assert!(!session.is_closed());

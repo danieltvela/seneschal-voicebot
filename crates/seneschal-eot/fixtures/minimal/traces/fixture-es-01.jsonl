@@ -1,0 +1,4 @@
+{"type": "speech_start", "sample": 0, "segment_seq": 1}
+{"type": "probe", "sample": 1856, "segment_seq": 1, "level": 0.1, "below_end": true, "holding": false}
+{"type": "probe", "sample": 4800, "segment_seq": 1, "level": 0.1, "below_end": true, "holding": false}
+{"type": "final", "sample": 5000, "segment_seq": 1, "receipt_sample": 5100, "receipt_ms": 900.0, "audio_processed": 0.3125, "non_empty": true, "stale": false, "active": true}

@@ -91,6 +91,14 @@ async fn real_service_completes_a_fixture_turn() {
         final_timeout_ms: asr::config::DEFAULT_FINAL_TIMEOUT_MS,
         keepalive_secs: 60,
         gate_enabled: true,
+        eot_shadow_enabled: false,
+        eot_shadow_path: String::new(),
+        eot_model_path: String::new(),
+        eot_model_sha256: String::new(),
+        eot_shadow_cadence_ms: 100,
+        eot_shadow_context_ms: 8_000,
+        eot_shadow_queue: 16,
+        eot_trace_path: String::new(),
     };
 
     let (event_tx, mut event_rx) = mpsc::channel(256);
@@ -191,6 +199,14 @@ async fn onset_survives_repeated_turns_after_long_silences() {
         final_timeout_ms: asr::config::DEFAULT_FINAL_TIMEOUT_MS,
         keepalive_secs: 60,
         gate_enabled: true,
+        eot_shadow_enabled: false,
+        eot_shadow_path: String::new(),
+        eot_model_path: String::new(),
+        eot_model_sha256: String::new(),
+        eot_shadow_cadence_ms: 100,
+        eot_shadow_context_ms: 8_000,
+        eot_shadow_queue: 16,
+        eot_trace_path: String::new(),
     };
 
     let (event_tx, mut event_rx) = mpsc::channel(256);

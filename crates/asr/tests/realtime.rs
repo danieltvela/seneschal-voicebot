@@ -47,6 +47,14 @@ fn cfg(port: u16) -> AsrConfig {
         final_timeout_ms: 2_500,
         keepalive_secs: 60,
         gate_enabled: true,
+        eot_shadow_enabled: false,
+        eot_shadow_path: String::new(),
+        eot_model_path: String::new(),
+        eot_model_sha256: String::new(),
+        eot_shadow_cadence_ms: 100,
+        eot_shadow_context_ms: 8_000,
+        eot_shadow_queue: 16,
+        eot_trace_path: String::new(),
     }
 }
 
@@ -886,4 +894,158 @@ async fn final_timeout_recovers_without_late_final_contamination() {
         .await
         .expect("the fake server must finish")
         .unwrap();
+}
+
+/// Shadow telemetry must be behaviorally invisible: the same fake-server
+/// scenario and the same scripted detector produce the exact same ordered
+/// SpeechEvent stream with shadow off and on.
+#[tokio::test]
+async fn shadow_observations_never_change_the_speech_event_stream() {
+    async fn run(shadow: bool) -> Vec<String> {
+        let (listener, port) = listener().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            expect_session_update(&mut ws).await;
+            expect_clear(&mut ws).await;
+            let _ = expect_binary(&mut ws).await;
+            send_event(
+                &mut ws,
+                serde_json::json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "hola",
+                    "audio_processed": 0.5,
+                }),
+            )
+            .await;
+            drain(&mut ws).await;
+        });
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut cfg = cfg(port);
+        cfg.eot_shadow_enabled = shadow;
+        if shadow {
+            cfg.eot_shadow_path = temp.path().join("shadow.jsonl").display().to_string();
+        }
+        let (event_tx, mut event_rx) = mpsc::channel(32);
+        let mut provider = if shadow {
+            NemotronAsrProvider::with_shadow_detector(
+                cfg,
+                Box::new(seneschal_eot::replay::ScriptedDetector::constant(1.0, 0)),
+            )
+            .unwrap()
+        } else {
+            NemotronAsrProvider::new(cfg).unwrap()
+        };
+        provider
+            .process_audio(&[0.5; CHUNK], &event_tx)
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await
+        {
+            let end = matches!(event, SpeechEvent::SpeechEnd { .. });
+            events.push(format!("{event:?}"));
+            if end {
+                break;
+            }
+        }
+        drop(provider);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("fake server finishes")
+            .unwrap();
+        events
+    }
+
+    let without = run(false).await;
+    let with = run(true).await;
+    assert_eq!(without, with);
+    assert!(
+        without.iter().any(|event| event.contains("SpeechEnd")),
+        "the scenario must reach a final"
+    );
+}
+
+/// Passive capture tracing must persist the gate probes, the acoustic start and
+/// the `.completed` receipt on the provider's sample clock. This is the source
+/// the recorded-production baseline and ASR-final latency are derived from.
+#[tokio::test]
+async fn capture_trace_writes_probes_start_and_final_on_the_same_clock() {
+    let (listener, port) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        expect_session_update(&mut ws).await;
+        expect_clear(&mut ws).await;
+        let _ = expect_binary(&mut ws).await;
+        send_event(
+            &mut ws,
+            serde_json::json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "hola",
+                "audio_processed": 0.5,
+            }),
+        )
+        .await;
+        drain(&mut ws).await;
+    });
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("capture.jsonl");
+    let mut cfg = cfg(port);
+    cfg.eot_trace_path = path.display().to_string();
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let mut provider = NemotronAsrProvider::new(cfg).unwrap();
+    provider
+        .process_audio(&[0.5; CHUNK], &event_tx)
+        .await
+        .unwrap();
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await
+    {
+        if matches!(event, SpeechEvent::SpeechEnd { .. }) {
+            break;
+        }
+    }
+    drop(provider);
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("fake server finishes")
+        .unwrap();
+
+    let text = std::fs::read_to_string(&path).expect("trace file is written");
+    let events: Vec<seneschal_eot::types::TraceEvent> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, seneschal_eot::types::TraceEvent::Probe { .. })),
+        "gate probes must be traced: {text}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, seneschal_eot::types::TraceEvent::SpeechStart { .. })),
+        "the acoustic start must be traced: {text}"
+    );
+    let final_event = events
+        .iter()
+        .find_map(|event| match event {
+            seneschal_eot::types::TraceEvent::Final {
+                receipt_sample,
+                non_empty,
+                active,
+                ..
+            } => Some((*receipt_sample, *non_empty, *active)),
+            _ => None,
+        })
+        .expect("the .completed receipt must be traced");
+    assert!(final_event.0 > 0, "receipt uses the fed-samples clock");
+    assert!(final_event.1, "non-empty transcript");
+    assert!(final_event.2, "the final belongs to the active segment");
 }

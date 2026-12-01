@@ -68,3 +68,6 @@ npm-debug.log
 # Cache
 .cache/
 .rustfmt.toml
+
+# EOT evidence: real recordings stay outside git (private immutable store).
+/eot-corpus/

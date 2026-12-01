@@ -69,6 +69,28 @@ pub const DEFAULT_ONSET_END_PEAK: f32 = 0.01;
 /// Probe window of the amplitude fallback (one legacy chunk).
 const PEAK_PROBE_MS: usize = 100;
 
+/// Bound on queued read-only probe observations. Overflow is a diagnostic
+/// gap; it never blocks the ASR worker.
+pub const MAX_GATE_OBSERVATIONS: usize = 64;
+
+/// Read-only probe observation for the EOT shadow worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateObservation {
+    /// End-exclusive sample of the probe.
+    pub sample: u64,
+    pub level: f32,
+    pub below_end: bool,
+    pub holding: bool,
+    /// True only while an acoustic turn is open (or the probe is its onset).
+    /// Idle silence must never open a shadow scoring pause.
+    pub active: bool,
+    /// Start of the current acoustic turn on the same sample clock.
+    pub turn_start_sample: u64,
+    pub segment_seq: u64,
+    /// Monotonic acoustic-turn counter.
+    pub turn_index: u64,
+}
+
 /// Gate phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatePhase {
@@ -155,6 +177,14 @@ pub struct UtteranceGate {
     ring: VecDeque<f32>,
     /// Captured samples not yet covered by a completed probe window.
     probe_carry: Vec<f32>,
+    /// Total samples consumed from `step`, including `probe_carry`.
+    fed_samples: u64,
+    /// Monotonic acoustic-turn counter (used only by observations).
+    turn_counter: u64,
+    /// Start sample of the current acoustic turn (observations only).
+    turn_start_sample: u64,
+    observations: VecDeque<GateObservation>,
+    observation_drops: u64,
 }
 
 impl UtteranceGate {
@@ -248,6 +278,11 @@ impl UtteranceGate {
             holding: false,
             ring: VecDeque::new(),
             probe_carry: Vec::new(),
+            fed_samples: 0,
+            turn_counter: 0,
+            turn_start_sample: 0,
+            observations: VecDeque::new(),
+            observation_drops: 0,
         }
     }
 
@@ -279,6 +314,34 @@ impl UtteranceGate {
         self.probe_carry.len()
     }
 
+    /// Drain read-only probe observations. This never changes gate state.
+    pub fn drain_observations(&mut self) -> Vec<GateObservation> {
+        self.observations.drain(..).collect()
+    }
+
+    /// Advance the observation clock over captured audio that was discarded
+    /// while the transport was disconnected. Nothing is buffered or probed, but
+    /// subsequent observation samples keep the absolute capture timeline (and
+    /// therefore stay aligned with the passive WAV recorder).
+    pub fn skip(&mut self, samples: usize) {
+        self.fed_samples = self.fed_samples.saturating_add(samples as u64);
+        self.probe_carry.clear();
+        self.ring.clear();
+    }
+
+    /// Observations dropped because the bounded queue was full.
+    pub fn observation_drops(&self) -> u64 {
+        self.observation_drops
+    }
+
+    fn push_observation(&mut self, observation: GateObservation) {
+        if self.observations.len() >= MAX_GATE_OBSERVATIONS {
+            self.observation_drops = self.observation_drops.saturating_add(1);
+            return;
+        }
+        self.observations.push_back(observation);
+    }
+
     /// Consume one chunk of 16 kHz mono f32 audio and decide what to send.
     pub fn step(&mut self, chunk: &[f32]) -> GateAction {
         if chunk.is_empty() {
@@ -287,6 +350,7 @@ impl UtteranceGate {
         if !self.enabled {
             return GateAction::Feed(chunk.to_vec());
         }
+        self.fed_samples = self.fed_samples.saturating_add(chunk.len() as u64);
 
         match self.phase {
             GatePhase::Idle => self.step_idle(chunk),
@@ -304,7 +368,26 @@ impl UtteranceGate {
         while self.probe_carry.len() >= self.probe_samples {
             let probe: Vec<f32> = self.probe_carry.drain(..self.probe_samples).collect();
             let level = self.level.level(&probe);
-            if level >= self.start_threshold {
+            let sample = self
+                .fed_samples
+                .saturating_sub(self.probe_carry.len() as u64);
+            let onset = level >= self.start_threshold;
+            let turn_start = if onset {
+                sample.saturating_sub(probe.len() as u64)
+            } else {
+                sample
+            };
+            self.push_observation(GateObservation {
+                sample,
+                level,
+                below_end: level < self.end_threshold,
+                holding: false,
+                active: onset,
+                turn_start_sample: turn_start,
+                segment_seq: self.turn_counter.saturating_add(1),
+                turn_index: self.turn_counter.saturating_add(1),
+            });
+            if onset {
                 // Snapshot the pre-onset ring, then the probe that crossed the
                 // threshold, then any already-captured audio after it.
                 let mut audio = self.ring_snapshot();
@@ -315,6 +398,8 @@ impl UtteranceGate {
                 self.phase = GatePhase::Open;
                 self.silence_samples = 0;
                 self.holding = false;
+                self.turn_counter = self.turn_counter.saturating_add(1);
+                self.turn_start_sample = turn_start;
                 tracing::debug!(
                     target: "asr",
                     level,
@@ -337,6 +422,19 @@ impl UtteranceGate {
         while self.probe_carry.len() >= self.probe_samples {
             let probe: Vec<f32> = self.probe_carry.drain(..self.probe_samples).collect();
             let level = self.level.level(&probe);
+            let sample = self
+                .fed_samples
+                .saturating_sub(self.probe_carry.len() as u64);
+            self.push_observation(GateObservation {
+                sample,
+                level,
+                below_end: level < self.end_threshold,
+                holding: self.holding,
+                active: true,
+                turn_start_sample: self.turn_start_sample,
+                segment_seq: self.turn_counter,
+                turn_index: self.turn_counter,
+            });
 
             if self.holding {
                 if level >= self.start_threshold {
@@ -423,6 +521,7 @@ impl UtteranceGate {
         self.holding = false;
         self.ring.clear();
         self.probe_carry.clear();
+        self.turn_start_sample = 0;
     }
 
     fn push_ring(&mut self, chunk: &[f32]) {
@@ -711,5 +810,84 @@ mod tests {
             }
             other => panic!("expected Open, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn skip_advances_the_observation_clock_without_buffering_audio() {
+        let mut g = gate();
+        g.skip(1_000);
+        assert!(matches!(g.step(&chunk(0.5)), GateAction::Open { .. }));
+        let observations = g.drain_observations();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].sample, 2_600);
+        assert!(observations[0].active);
+    }
+
+    #[test]
+    fn observations_never_change_the_gate_action_sequence() {
+        let probs = [0.9f32, 0.9, 0.1, 0.1, 0.1, 0.9, 0.9, 0.1];
+        let mut observed = detector_gate(probs, 300);
+        let mut ignored = detector_gate(probs, 300);
+        let chunks = [0.5f32, 0.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0];
+        let mut observations = Vec::new();
+        for (index, peak) in chunks.iter().enumerate() {
+            let a = observed.step(&chunk(*peak));
+            let b = ignored.step(&chunk(*peak));
+            assert_eq!(a, b, "chunk {index}");
+            observations.extend(observed.drain_observations());
+        }
+        assert!(!observations.is_empty());
+        assert_eq!(observations.len(), chunks.len());
+        assert_eq!(ignored.observation_drops(), 0);
+    }
+
+    #[test]
+    fn observation_sample_offsets_are_chunking_invariant() {
+        let probs = [0.1f32; 32];
+        let mut uniform = detector_gate(probs, 300);
+        let mut irregular = detector_gate(probs, 300);
+        let mut uniform_obs = Vec::new();
+        let mut irregular_obs = Vec::new();
+        for _ in 0..10 {
+            uniform.step(&chunk(0.001));
+            uniform_obs.extend(uniform.drain_observations());
+        }
+        let mut remaining = 10 * CHUNK;
+        for size in [37usize, 153, 411, 1_399, 2_000] {
+            let size = size.min(remaining);
+            irregular.step(&vec![0.001f32; size]);
+            irregular_obs.extend(irregular.drain_observations());
+            remaining -= size;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if remaining > 0 {
+            irregular.step(&vec![0.001f32; remaining]);
+            irregular_obs.extend(irregular.drain_observations());
+        }
+        let uniform_samples: Vec<u64> = uniform_obs.iter().map(|obs| obs.sample).collect();
+        let irregular_samples: Vec<u64> = irregular_obs.iter().map(|obs| obs.sample).collect();
+        assert_eq!(uniform_samples, irregular_samples);
+        assert_eq!(uniform_samples.len(), 10);
+        assert_eq!(uniform_samples.first(), Some(&(CHUNK as u64)));
+        assert_eq!(uniform_samples.last(), Some(&(10 * CHUNK as u64)));
+    }
+
+    #[test]
+    fn observations_are_bounded_and_overflow_is_counted() {
+        let mut g = gate();
+        for _ in 0..500 {
+            g.step(&chunk(0.001));
+        }
+        assert_eq!(g.drain_observations().len(), MAX_GATE_OBSERVATIONS);
+        assert!(g.observation_drops() >= 1);
+    }
+
+    #[test]
+    fn disabled_gate_records_no_observations() {
+        let mut g = UtteranceGate::new(false, 300, 800, 0.02, 0.01, SR);
+        assert!(matches!(g.step(&chunk(0.0)), GateAction::Feed(_)));
+        assert!(g.drain_observations().is_empty());
     }
 }

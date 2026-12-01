@@ -38,6 +38,11 @@ retained in `seneschal-core`.
 | `speaker` | Speaker verification | sherpa-rs | `models/speaker_embedding.onnx` |
 | `cuda` | CUDA for whisper.cpp + ONNX Runtime (Parakeet/Kokoro) | — | Linux/NVIDIA host, CUDA toolkit (`nvcc`); ONNX Runtime GPU binaries are downloaded at build time |
 
+`eot-smart-turn` is a separate opt-in feature for the issue #42 Smart Turn v3
+adapter (`crates/seneschal-eot`). It is deliberately **not** in `default` or
+`full`: it links ONNX Runtime and still requires an explicit `EOT_MODEL_PATH`
+plus SHA-256 at runtime. `make qa` never loads a model.
+
 **On macOS**: whisper-cpp-plus uses Metal by default for the legacy Whisper provider.
 Model files: `models/ggml-large-v3-turbo.bin` + `models/*-encoder.mlmodelc` for CoreML encoder fallback.
 
