@@ -724,6 +724,7 @@ struct RunningPipeline {
     play_cancel: Arc<AtomicBool>,
     captured: Arc<Mutex<Vec<String>>>,
     control_rx: broadcast::Receiver<ControlEvent>,
+    turn_commit: Arc<AtomicU64>,
     db: Database,
     session_id: Uuid,
 }
@@ -835,11 +836,12 @@ impl RunningPipeline {
             })
         };
 
-        let audio = AudioEventsTestContext::new(
+        let audio = AudioEventsTestContext::new_with_control(
             transcript_tx,
             Arc::clone(&h.events),
             Arc::clone(&turn_commit),
             Arc::clone(&h.play_cancel),
+            Some(control.clone()),
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -861,6 +863,7 @@ impl RunningPipeline {
             play_cancel: Arc::clone(&h.play_cancel),
             captured: Arc::clone(&h.captured),
             control_rx,
+            turn_commit,
             db: h.db.clone(),
             session_id: h.session_id,
         })
@@ -1052,6 +1055,73 @@ impl RunningPipeline {
                 &[0.05; 1600],
             )
             .await;
+    }
+
+    async fn partial(&mut self, segment_seq: u64, revision: u64, text: &str) {
+        self.audio
+            .handle(
+                SpeechEvent::Speech(seneschal_core::stt::PartialTranscript {
+                    segment_seq,
+                    revision,
+                    text: text.to_string(),
+                    legacy_delta: false,
+                }),
+                &[0.05; 1600],
+            )
+            .await;
+    }
+
+    async fn shadow(&mut self, segment_seq: u64, last_revision: u64, partial_count: u64) {
+        self.audio
+            .handle(
+                SpeechEvent::Shadow(seneschal_core::stt::PartialShadowReport {
+                    segment_seq,
+                    last_revision,
+                    partial_count,
+                    ..Default::default()
+                }),
+                &[0.05; 1600],
+            )
+            .await;
+    }
+
+    fn turn_commits(&self) -> u64 {
+        self.turn_commit.load(Ordering::SeqCst)
+    }
+
+    /// Wait until Control publishes `SttPartial(seq, revision)`. A stale
+    /// partial arriving first is a hard failure (it must never be published).
+    async fn wait_for_stt_partial(
+        &mut self,
+        segment_seq: u64,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(!remaining.is_zero(), "no stt_partial on Control within 5s");
+            match tokio::time::timeout(remaining, self.control_rx.recv()).await {
+                Ok(Ok(ControlEvent::SttPartial {
+                    segment_seq: seq,
+                    revision: rev,
+                    ..
+                })) => {
+                    anyhow::ensure!(
+                        seq == segment_seq && rev == revision,
+                        "unexpected stt_partial seq={seq} rev={rev}"
+                    );
+                    return Ok(());
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                    anyhow::bail!("Control bus lagged {n} events waiting for stt_partial")
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    anyhow::bail!("Control bus closed waiting for stt_partial")
+                }
+                Err(_) => anyhow::bail!("no stt_partial on Control within 5s"),
+            }
+        }
     }
 
     /// Close inputs and join the actors. Never emits a barge-in: finishing the
@@ -2538,4 +2608,89 @@ async fn e2e_delegated_result_recovery_delivers_once() {
     assert!(!fourth.iter().any(|n| n.deliverable));
     assert!(!db.claim_delivery("delegation-e2e-1").await.unwrap());
     assert!(db.pending_deliveries().await.unwrap().is_empty());
+}
+
+/// Issue #28: partial transcripts are diagnostics only. Rewrites and stale
+/// partials must never reach the LLM, tools, TTS, DB or turn commit, while the
+/// authoritative final keeps driving the normal turn.
+#[tokio::test]
+#[ignore]
+async fn e2e_partial_transcript_is_diagnostic_only() {
+    let h = E2eHarness::new().await;
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
+
+    pipe.open_turn(1).await.expect("open turn 1");
+    pipe.partial(1, 1, "hola").await;
+    pipe.partial(1, 2, "Hola, señor.").await;
+    pipe.wait_for_stt_partial(1, 1)
+        .await
+        .expect("first partial on Control");
+    pipe.wait_for_stt_partial(1, 2)
+        .await
+        .expect("second partial on Control");
+
+    assert_eq!(
+        h.server.received_requests().await.unwrap_or_default().len(),
+        0,
+        "a partial must never trigger an LLM request"
+    );
+    assert!(
+        pipe.captured().is_empty(),
+        "a partial must never reach TTS: {:?}",
+        pipe.captured()
+    );
+    assert_eq!(pipe.queued_sentences(), 0, "no sentence may be queued");
+    assert_eq!(pipe.turn_commits(), 0, "a partial must not commit a turn");
+    assert!(
+        pipe.db
+            .get_session_context(pipe.session_id, 0)
+            .await
+            .unwrap()
+            .1
+            .is_empty(),
+        "a partial must not write to the DB"
+    );
+
+    // A newer segment supersedes segment 1. Its late partial is dropped at the
+    // pipeline boundary and never published.
+    pipe.open_turn(2).await.expect("open turn 2");
+    pipe.partial(1, 3, "hola viejo").await;
+    pipe.partial(2, 1, "Consulta final.").await;
+    pipe.wait_for_stt_partial(2, 1)
+        .await
+        .expect("active segment partial; a stale one would fail the helper");
+
+    h.mock_llm_response("Respuesta final.").await;
+    pipe.shadow(2, 1, 1).await;
+    pipe.speech_end(2, "Consulta final.").await;
+    pipe.wait_for_first_synthesis()
+        .await
+        .expect("the authoritative final reaches TTS");
+    pipe.wait_for_idle()
+        .await
+        .expect("the final turn completes normally");
+
+    let captured = pipe.captured().join(" ");
+    assert!(
+        captured.contains("Respuesta final."),
+        "only the authoritative final drives TTS: {captured:?}"
+    );
+    assert_eq!(pipe.turn_commits(), 1, "exactly the final commits a turn");
+
+    // Late/stale diagnostics stay off Control.
+    while let Ok(event) = pipe.control_rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                ControlEvent::SttPartial {
+                    segment_seq: 1,
+                    revision: 3,
+                    ..
+                }
+            ),
+            "a stale partial must never be published"
+        );
+    }
+
+    pipe.shutdown().await;
 }

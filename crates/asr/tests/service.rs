@@ -100,22 +100,34 @@ async fn real_service_completes_a_fixture_turn() {
     }
 
     let mut saw_partial = false;
+    let mut legacy_partials = 0_u64;
     let mut final_text = String::new();
     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(20), event_rx.recv()).await
     {
         match event {
-            SpeechEvent::Speech(_) => saw_partial = true,
+            SpeechEvent::Speech(partial) => {
+                saw_partial = true;
+                if partial.legacy_delta {
+                    legacy_partials += 1;
+                }
+            }
             SpeechEvent::SpeechEnd { quality, .. } => {
                 final_text = quality.text;
                 break;
             }
             SpeechEvent::SpeechStart { .. } => {}
+            SpeechEvent::Shadow(_) => {}
         }
     }
 
     assert!(
         saw_partial,
         "the live service should emit at least one partial"
+    );
+    assert_eq!(
+        legacy_partials, 0,
+        "the running image lacks the non-final `transcript` snapshot; rebuild \
+         it with docker/magpie-tts/build-image.sh so rewrite telemetry is faithful"
     );
     assert!(
         !final_text.trim().is_empty(),

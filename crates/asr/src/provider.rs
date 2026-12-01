@@ -57,7 +57,10 @@ use seneschal_common::config::Config;
 use seneschal_core::stt::segmenter::SileroDetector;
 use seneschal_core::stt::wav::encode_pcm16_mono_16k;
 use seneschal_core::stt::whisper::load_vad;
-use seneschal_core::stt::{SpeechDetector, SpeechEvent, SttProvider, TranscriptionQuality};
+use seneschal_core::stt::{
+    PartialShadowTracker, PartialTranscript, SpeechDetector, SpeechEvent, SttProvider,
+    TranscriptionQuality,
+};
 
 use crate::config::{AsrConfig, SAMPLE_RATE};
 use crate::gate::{GateAction, UtteranceGate};
@@ -85,6 +88,9 @@ enum Command {
 struct PendingUtterance {
     /// Identity emitted to the pipeline at the acoustic onset.
     event_seq: u64,
+    /// Original acoustic onset; retained across promotion so the shadow
+    /// first-partial latency includes the wait for the old final.
+    onset: Instant,
     /// Real audio captured since that onset (bounded).
     audio: Vec<f32>,
 }
@@ -111,6 +117,11 @@ struct TurnState {
     transport: Option<u64>,
     /// Accumulated partial transcript of the transport stream.
     partial: String,
+    /// 1-based partial revision for the current transport (issue #28). Owned
+    /// by the transport, not by the event: it is not reset by `open_event`.
+    partial_revision: u64,
+    /// Shadow metrics for the transport currently being decoded.
+    shadow: PartialShadowTracker,
     /// New onset waiting for the previous transport's final.
     pending: Option<PendingUtterance>,
     /// `STT_GATE_ENABLED=0` keeps the historical text-gated opening.
@@ -132,6 +143,8 @@ impl TurnState {
             event_started_at: None,
             transport: None,
             partial: String::new(),
+            partial_revision: 0,
+            shadow: PartialShadowTracker::new(),
             pending: None,
             open_on_delta: !gate_enabled,
             awaiting_clear_ack: false,
@@ -141,6 +154,10 @@ impl TurnState {
     }
 
     /// Open a new acoustic segment and emit its `SpeechStart`.
+    ///
+    /// Deliberately does not touch partial text/revision/shadow: revision
+    /// belongs to the *transport*. A resumed onset opens its event here while
+    /// the old transport (and its revisions) is still decoding.
     async fn open_event(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -148,6 +165,25 @@ impl TurnState {
         self.event_started_at = Some(Instant::now());
         emit(event_tx, SpeechEvent::SpeechStart { segment_seq: seq }).await;
         seq
+    }
+
+    /// Attach a fresh transport stream to `seq` and reset its partial state.
+    ///
+    /// Called on acoustic open, on pending promotion, and on the legacy
+    /// text-gated open. The next emitted partial is again revision 1.
+    fn begin_transport(&mut self, seq: u64, onset: Instant) {
+        self.transport = Some(seq);
+        self.partial.clear();
+        self.partial_revision = 0;
+        self.shadow.start(seq, onset);
+    }
+
+    /// Clear all per-transport partial state after a final/close/recovery.
+    fn end_transport(&mut self) {
+        self.transport = None;
+        self.partial.clear();
+        self.partial_revision = 0;
+        self.shadow.reset();
     }
 
     /// Append audio to the pending onset, refusing to grow past the bound.
@@ -177,8 +213,7 @@ impl TurnState {
             empty_end(event_tx, seq).await;
         }
         self.event_started_at = None;
-        self.transport = None;
-        self.partial.clear();
+        self.end_transport();
         self.pending = None;
         self.awaiting_clear_ack = false;
         self.awaiting_final_since = None;
@@ -200,8 +235,8 @@ async fn emit(event_tx: &mpsc::Sender<SpeechEvent>, event: SpeechEvent) {
 /// If the new utterance already reached its own hold window while the previous
 /// final was in flight, its endpointing final is now due: arm the recovery
 /// deadline again so a silent promoted transport cannot stall forever.
-fn promote_pending(state: &mut TurnState, gate: &UtteranceGate, event_seq: u64) {
-    state.transport = Some(event_seq);
+fn promote_pending(state: &mut TurnState, gate: &UtteranceGate, event_seq: u64, onset: Instant) {
+    state.begin_transport(event_seq, onset);
     if !gate.is_streaming() && !gate.is_idle() {
         state.awaiting_final_since = Some(Instant::now());
     }
@@ -792,8 +827,7 @@ async fn send_gated(
                 state.close(event_tx).await;
             }
             let seq = state.open_event(event_tx).await;
-            state.transport = Some(seq);
-            state.partial.clear();
+            state.begin_transport(seq, onset);
             state.awaiting_final_since = None;
             // If a transcript from the superseded stream can still be in
             // flight, ignore it until the server acknowledges the clear.
@@ -826,6 +860,7 @@ async fn send_gated(
             // the new segment identity immediately (UI/cancellation stay
             // responsive) but keep the old transport untouched: clearing it now
             // could discard the final that is about to arrive.
+            let onset = Instant::now();
             let seq = state.open_event(event_tx).await;
             if let Some(stale) = state.pending.take() {
                 // A second resumed onset before the old final: the previous
@@ -847,6 +882,7 @@ async fn send_gated(
             );
             state.pending = Some(PendingUtterance {
                 event_seq: seq,
+                onset,
                 audio,
             });
             Ok(())
@@ -901,7 +937,7 @@ async fn recover_awaiting_final(
         // its own segment, this empty end is stale and the pipeline drops it.
         empty_end(event_tx, seq).await;
     }
-    state.partial.clear();
+    state.end_transport();
     state.awaiting_clear_ack = true;
 
     ws.send(Message::text(protocol::clear()))
@@ -914,7 +950,7 @@ async fn recover_awaiting_final(
             seq = pending.event_seq,
             "Replaying the pending acoustic onset after the recovery reset"
         );
-        promote_pending(state, gate, pending.event_seq);
+        promote_pending(state, gate, pending.event_seq, pending.onset);
         if !pending.audio.is_empty() {
             ws.send(Message::binary(encode_pcm16_le(&pending.audio)))
                 .await
@@ -947,7 +983,21 @@ async fn handle_event(
     match kind.as_str() {
         "conversation.item.input_audio_transcription.delta" => {
             let delta = protocol::string_field(&event, "delta").unwrap_or_default();
-            if delta.trim().is_empty() {
+            // The updated local NeMo image adds a complete `transcript`
+            // snapshot. Prefer it: appending a `delta` cannot reconstruct
+            // earlier-text rewrites (punctuation/capitalization corrections).
+            let snapshot = protocol::string_field(&event, "transcript");
+            let legacy_delta = snapshot.is_none();
+            let next_text = match snapshot {
+                Some(text) => text.to_string(),
+                None => {
+                    if delta.trim().is_empty() {
+                        return Ok(None);
+                    }
+                    format!("{}{}", state.partial, delta)
+                }
+            };
+            if next_text.trim().is_empty() {
                 return Ok(None);
             }
             if state.awaiting_clear_ack {
@@ -961,7 +1011,7 @@ async fn handle_event(
                 Some(seq) => seq,
                 None if state.open_on_delta => {
                     let seq = state.open_event(event_tx).await;
-                    state.transport = Some(seq);
+                    state.begin_transport(seq, Instant::now());
                     seq
                 }
                 None => {
@@ -972,12 +1022,13 @@ async fn handle_event(
                     return Ok(None);
                 }
             };
-            let first_delta = state.partial.is_empty();
-            state.partial.push_str(delta);
+            let first_delta = state.partial_revision == 0;
+            state.partial = next_text;
             if state.pending.is_some() {
                 // This text belongs to the transport that the pending onset
                 // superseded; keep it for that final, never surface it as the
-                // new utterance's live transcript.
+                // new utterance's live transcript and never advance the new
+                // transport's revision.
                 debug!(
                     target: "asr",
                     seq,
@@ -985,7 +1036,12 @@ async fn handle_event(
                 );
                 return Ok(None);
             }
-            let partial = state.partial.clone();
+            let revision = state.partial_revision.saturating_add(1);
+            state.partial_revision = revision;
+            let now = Instant::now();
+            state
+                .shadow
+                .observe_partial(revision, &state.partial, legacy_delta, now);
             let audio_processed = protocol::number_field(&event, "audio_processed").unwrap_or(0.0);
             if first_delta && let Some(started) = state.event_started_at {
                 info!(
@@ -998,10 +1054,30 @@ async fn handle_event(
             debug!(
                 target: "asr",
                 seq,
+                revision,
+                legacy_delta,
                 audio_processed,
-                "Partial: {partial}"
+                "Partial: {}",
+                state.partial
             );
-            emit(event_tx, SpeechEvent::Speech(partial)).await;
+            if legacy_delta {
+                debug!(
+                    target: "asr",
+                    seq,
+                    "Partial reconstructed by suffix append (legacy Nemotron image): \
+                     earlier-text rewrites cannot be measured for this segment"
+                );
+            }
+            emit(
+                event_tx,
+                SpeechEvent::Speech(PartialTranscript {
+                    segment_seq: seq,
+                    revision,
+                    text: state.partial.clone(),
+                    legacy_delta,
+                }),
+            )
+            .await;
         }
         "conversation.item.input_audio_transcription.completed" => {
             if state.awaiting_clear_ack {
@@ -1017,7 +1093,7 @@ async fn handle_event(
                 Some(seq) => seq,
                 None if state.open_on_delta && !transcript.trim().is_empty() && !had_pending => {
                     let seq = state.open_event(event_tx).await;
-                    state.transport = Some(seq);
+                    state.begin_transport(seq, Instant::now());
                     seq
                 }
                 None => {
@@ -1035,9 +1111,19 @@ async fn handle_event(
                 event_id,
                 "Endpointing: {transcript}"
             );
-            state.transport = None;
-            state.partial.clear();
+            // Finalize metrics at actual `.completed` receipt, before any
+            // downstream gate. The provider-owned tracker is the measurement
+            // source; Control publication never affects it.
+            let report = state.shadow.finalize(transcript.trim(), Instant::now());
+            // A final for the superseded transport is stale: the pipeline drops
+            // its SpeechEnd, and its shadow report must not be attributed to
+            // the active segment either.
+            let active_final = state.event == Some(seq);
+            state.end_transport();
             state.awaiting_final_since = None;
+            if active_final {
+                emit(event_tx, SpeechEvent::Shadow(report)).await;
+            }
             emit(
                 event_tx,
                 SpeechEvent::SpeechEnd {
@@ -1056,9 +1142,12 @@ async fn handle_event(
                 // The final belongs to the superseded transport. The gate is
                 // already tracking the new acoustic segment: do not idle it.
                 // Promote the pending identity to the transport and let the
-                // caller reset + replay its audio.
+                // caller reset + replay its audio. Arm the clear acknowledgement
+                // so a late old delta cannot be attributed to the promoted
+                // transport before the server confirms the reset.
                 let pending = state.pending.take().expect("had_pending was just checked");
-                promote_pending(state, gate, pending.event_seq);
+                promote_pending(state, gate, pending.event_seq, pending.onset);
+                state.awaiting_clear_ack = true;
                 return Ok(Some(pending.audio));
             }
             state.event = None;
@@ -1181,6 +1270,7 @@ pub fn create_provider(config: &Config) -> Result<Box<dyn SttProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seneschal_core::stt::PartialShadowReport;
 
     const PENDING_LIMIT: usize = SAMPLE_RATE * 3;
 
@@ -1189,6 +1279,13 @@ mod tests {
             .await
             .expect("event must arrive within the test timeout")
             .expect("event channel must stay open")
+    }
+
+    async fn recv_shadow(rx: &mut mpsc::Receiver<SpeechEvent>) -> PartialShadowReport {
+        match recv_event(rx).await {
+            SpeechEvent::Shadow(report) => report,
+            other => panic!("expected Shadow, got {other:?}"),
+        }
     }
 
     fn gate(enabled: bool) -> UtteranceGate {
@@ -1210,7 +1307,7 @@ mod tests {
     /// event identity and marks the transport before sending the PCM.
     async fn onset(state: &mut TurnState, tx: &mpsc::Sender<SpeechEvent>) -> u64 {
         let seq = state.open_event(tx).await;
-        state.transport = Some(seq);
+        state.begin_transport(seq, Instant::now());
         seq
     }
 
@@ -1242,26 +1339,284 @@ mod tests {
             recv_event(&mut rx).await,
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
-        assert_eq!(
-            match recv_event(&mut rx).await {
-                SpeechEvent::Speech(text) => text,
-                other => panic!("expected Speech, got {other:?}"),
-            },
-            "Hola"
-        );
-        assert_eq!(
-            match recv_event(&mut rx).await {
-                SpeechEvent::Speech(text) => text,
-                other => panic!("expected Speech, got {other:?}"),
-            },
-            "Hola señor"
-        );
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.text, "Hola");
+                assert_eq!(p.segment_seq, 1);
+                assert_eq!(p.revision, 1);
+                assert!(p.legacy_delta, "old-style suffix events are marked legacy");
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.text, "Hola señor");
+                assert_eq!(p.segment_seq, 1);
+                assert_eq!(p.revision, 2);
+                assert!(p.legacy_delta);
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
         assert!(
             rx.try_recv().is_err(),
             "a delta must never emit a duplicate SpeechStart"
         );
         assert_eq!(state.event, Some(1));
         assert_eq!(state.transport, Some(1));
+    }
+
+    /// An unpatched server sends a full replacement in `delta` (no snapshot)
+    /// when the hypothesis no longer extends the previous one. The client
+    /// cannot distinguish that from a suffix, so it must flag the partial as
+    /// legacy and count it as degraded instead of presenting the append as
+    /// faithful rewrite telemetry.
+    #[tokio::test]
+    async fn legacy_full_replacement_delta_is_marked_degraded() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"hola"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hola, ¿qué tal?"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hola, ¿qué tal?"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        for revision in 1..=2 {
+            match recv_event(&mut rx).await {
+                SpeechEvent::Speech(p) => {
+                    assert_eq!(p.revision, revision);
+                    assert!(
+                        p.legacy_delta,
+                        "a delta without a snapshot is never faithful telemetry"
+                    );
+                }
+                other => panic!("expected Speech, got {other:?}"),
+            }
+        }
+        let report = recv_shadow(&mut rx).await;
+        assert_eq!(report.partial_count, 2);
+        assert_eq!(
+            report.legacy_delta_count, 2,
+            "consumers must be able to reject legacy rewrite metrics"
+        );
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechEnd { segment_seq: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_delta_rewrites_earlier_text() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+
+        for (delta, snapshot) in [
+            ("hola", "hola"),
+            (" que tal", "hola que tal"),
+            // Upstream sends the complete replacement in `delta` when the
+            // hypothesis no longer extends the previous one; `transcript` is
+            // the additive snapshot that makes it unambiguous.
+            ("Hola, ¿qué tal?", "Hola, ¿qué tal?"),
+            ("", "Hola, ¿qué tal?"),
+        ] {
+            handle_event(
+                &serde_json::json!({
+                    "type": "conversation.item.input_audio_transcription.delta",
+                    "delta": delta,
+                    "transcript": snapshot,
+                    "audio_processed": 0.3,
+                })
+                .to_string(),
+                &tx,
+                &mut state,
+                &mut gate,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            match recv_event(&mut rx).await {
+                SpeechEvent::Speech(p) => {
+                    assert_eq!(p.segment_seq, 1);
+                    assert!(!p.legacy_delta, "a complete snapshot is not legacy");
+                    seen.push((p.revision, p.text));
+                }
+                other => panic!("expected Speech, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (1, "hola".to_string()),
+                (2, "hola que tal".to_string()),
+                (3, "Hola, ¿qué tal?".to_string()),
+                (4, "Hola, ¿qué tal?".to_string()),
+            ]
+        );
+        assert_eq!(state.partial, "Hola, ¿qué tal?", "no concatenated rewrite");
+        assert_eq!(state.partial_revision, 4);
+    }
+
+    #[tokio::test]
+    async fn partial_revisions_are_monotonic_and_reset_with_transport() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"uno","transcript":"uno"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":" dos","transcript":"uno dos"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Uno dos."}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        for expected in [(1, "uno"), (2, "uno dos")] {
+            match recv_event(&mut rx).await {
+                SpeechEvent::Speech(p) => {
+                    assert_eq!((p.revision, p.text.as_str()), expected);
+                    assert_eq!(p.segment_seq, 1);
+                }
+                other => panic!("expected Speech, got {other:?}"),
+            }
+        }
+        let report = recv_shadow(&mut rx).await;
+        assert_eq!(report.partial_count, 2);
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechEnd { segment_seq: 1, .. }
+        ));
+
+        // A new acoustic transport starts again at revision 1 with no text
+        // leaking from the finalized segment.
+        onset(&mut state, &tx).await;
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"nuevo","transcript":"nuevo"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 2 }
+        ));
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.segment_seq, 2);
+                assert_eq!(p.revision, 1);
+                assert_eq!(p.text, "nuevo");
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_precedes_final_and_late_delta_is_dropped() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"uno","transcript":"uno"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Uno."}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":" tarde","transcript":"uno tarde"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::Speech(p) if p.text == "uno"
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::Shadow(report) if report.segment_seq == 1
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechEnd { segment_seq: 1, .. }
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a delta after the final cannot reopen or contaminate the segment"
+        );
+        assert_eq!(state.partial, "", "the final cleared the partial text");
     }
 
     /// `STT_GATE_ENABLED=0`: the historical text-gated opening is preserved.
@@ -1316,6 +1671,10 @@ mod tests {
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
         assert!(matches!(recv_event(&mut rx).await, SpeechEvent::Speech(_)));
+        let report = recv_shadow(&mut rx).await;
+        assert_eq!(report.segment_seq, 1);
+        assert_eq!(report.partial_count, 1);
+        assert_eq!(report.last_revision, 1);
         match recv_event(&mut rx).await {
             SpeechEvent::SpeechEnd {
                 segment_seq,
@@ -1370,6 +1729,10 @@ mod tests {
             recv_event(&mut rx).await,
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
+        let report = recv_shadow(&mut rx).await;
+        assert_eq!(report.segment_seq, 1);
+        assert_eq!(report.partial_count, 0);
+        assert_eq!(report.first_partial_latency_ms, None);
         match recv_event(&mut rx).await {
             SpeechEvent::SpeechEnd {
                 segment_seq,
@@ -1406,6 +1769,9 @@ mod tests {
             recv_event(&mut rx).await,
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
+        let report = recv_shadow(&mut rx).await;
+        assert_eq!(report.segment_seq, 1);
+        assert_eq!(report.partial_count, 0);
         match recv_event(&mut rx).await {
             SpeechEvent::SpeechEnd {
                 segment_seq,
@@ -1478,6 +1844,7 @@ mod tests {
         let second = state.open_event(&tx).await;
         state.pending = Some(PendingUtterance {
             event_seq: second,
+            onset: Instant::now(),
             audio: vec![0.25; 1_600],
         });
         assert_eq!(state.transport, Some(first));
@@ -1515,6 +1882,17 @@ mod tests {
         assert_eq!(state.transport, Some(2));
         assert!(state.pending.is_none());
 
+        // The pending final armed the clear-ack guard; the server confirms the
+        // reset before the promoted transport's deltas become valid.
+        handle_event(
+            r#"{"type":"input_audio_buffer.cleared"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
         // Deltas of the promoted transport belong to seq 2.
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"nueva","audio_processed":0.2}"#,
@@ -1524,13 +1902,97 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            match recv_event(&mut rx).await {
-                SpeechEvent::Speech(text) => text,
-                other => panic!("expected Speech, got {other:?}"),
-            },
-            "nueva"
-        );
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.text, "nueva");
+                assert_eq!(p.segment_seq, 2);
+                assert_eq!(p.revision, 1);
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
+    }
+
+    /// A pending old final arms the clear-ack guard on the normal hold/resume
+    /// path too: a late old delta is rejected until the server confirms the
+    /// reset, and the promoted transport starts at revision 1.
+    #[tokio::test]
+    async fn pending_final_clear_ack_rejects_old_partials() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+
+        let _first = onset(&mut state, &tx).await;
+        state.partial.push_str("viejo");
+        let second = state.open_event(&tx).await;
+        state.pending = Some(PendingUtterance {
+            event_seq: second,
+            onset: Instant::now(),
+            audio: Vec::new(),
+        });
+
+        let replay = handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Viejo."}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(replay.is_some());
+        assert!(state.awaiting_clear_ack);
+        assert_eq!(state.transport, Some(second));
+
+        // Before the clear acknowledgement every delta still belongs to the
+        // abandoned epoch and must not advance the promoted transport.
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"viejo tarde","transcript":"viejo tarde"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(state.partial.is_empty());
+        assert_eq!(state.partial_revision, 0);
+
+        handle_event(
+            r#"{"type":"input_audio_buffer.cleared"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"nuevo","transcript":"nuevo"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 2 }
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechEnd { segment_seq: 1, .. }
+        ));
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.segment_seq, 2);
+                assert_eq!(p.revision, 1);
+                assert_eq!(p.text, "nuevo");
+            }
+            other => panic!("expected the promoted transport's first partial, got {other:?}"),
+        }
     }
 
     /// After a forced recovery the old epoch's transcripts are rejected until
@@ -1585,13 +2047,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            match recv_event(&mut rx).await {
-                SpeechEvent::Speech(text) => text,
-                other => panic!("expected Speech, got {other:?}"),
-            },
-            "nuevo"
-        );
+        match recv_event(&mut rx).await {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.text, "nuevo");
+                assert_eq!(p.segment_seq, 1);
+                assert_eq!(p.revision, 1);
+            }
+            other => panic!("expected Speech, got {other:?}"),
+        }
     }
 
     /// The server final that follows a held turn returns the gate to idle, so
@@ -1664,7 +2127,7 @@ mod tests {
         assert!(!held.is_streaming());
 
         let mut held_state = state(true);
-        promote_pending(&mut held_state, &held, 2);
+        promote_pending(&mut held_state, &held, 2, Instant::now());
         assert_eq!(held_state.transport, Some(2));
         assert!(
             held_state.awaiting_final_since.is_some(),
@@ -1674,7 +2137,7 @@ mod tests {
         let mut streaming = gate(true);
         assert!(matches!(streaming.step(&chunk), GateAction::Open { .. }));
         let mut streaming_state = state(true);
-        promote_pending(&mut streaming_state, &streaming, 3);
+        promote_pending(&mut streaming_state, &streaming, 3, Instant::now());
         assert_eq!(streaming_state.transport, Some(3));
         assert!(
             streaming_state.awaiting_final_since.is_none(),

@@ -19,11 +19,13 @@ pub mod gpu;
 pub mod i18n;
 pub mod permission;
 pub mod settings;
+pub mod stt_telemetry;
 pub mod tools;
 pub mod tui_events;
 
 pub use audio::TtsAudioPacket;
 pub use control_broadcast::{ControlBroadcast, ControlEvent};
+pub use stt_telemetry::{PartialShadowReport, PartialTranscript};
 
 // Re-export the most commonly used types for convenience.
 pub use classifier::{

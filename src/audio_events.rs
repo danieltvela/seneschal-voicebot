@@ -18,11 +18,12 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use seneschal_common::tools::{ConversationMode, SharedConversationMode};
+use seneschal_common::{ControlBroadcast, ControlEvent};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::buffer::AudioBuffer;
 use seneschal_core::audio::filler::FillerController;
 use seneschal_core::pipeline::{AnnouncementWindow, PipelineEvents, PipelineFrame};
-use seneschal_core::stt::{NoSpeechGate, SpeechEvent};
+use seneschal_core::stt::{NoSpeechGate, PartialDiagnosticGate, SpeechEvent};
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 
 use crate::config::Config;
@@ -104,6 +105,13 @@ pub struct AudioEvents<'a> {
     /// producer blocked inside `StreamSession::push` (full output ring) stops
     /// immediately instead of waiting for the TTS actor to make progress.
     pub play_cancel: Arc<AtomicBool>,
+    /// Diagnostics-only STT partial/report publication (issue #28). `None`
+    /// outside the Control build; measurement happens in the provider, so a
+    /// missing or lagging subscriber never changes cadence or latency.
+    pub control_broadcast: Option<ControlBroadcast>,
+    /// Persists across per-batch `AudioEvents` values: rejects stale,
+    /// duplicate/decreasing-revision and post-final partial diagnostics.
+    pub partial_gate: &'a mut PartialDiagnosticGate,
     #[cfg(feature = "tui")]
     pub tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
 }
@@ -128,6 +136,7 @@ impl<'a> AudioEvents<'a> {
                 self.play_cancel.store(true, Ordering::SeqCst);
 
                 *self.active_segment_seq = segment_seq;
+                self.partial_gate.on_start(segment_seq);
                 *self.t_speech_start = Some(Instant::now());
                 info!(target: "performance", "[+0ms] SpeechStart (seq {segment_seq})");
                 #[cfg(feature = "tui")]
@@ -162,9 +171,51 @@ impl<'a> AudioEvents<'a> {
 
                 self.utterance_epoch.fetch_add(1, Ordering::SeqCst);
             }
-            SpeechEvent::Speech(partial_text) => {
+            SpeechEvent::Speech(partial) => {
+                // Audio capture is unconditional and must stay byte-identical:
+                // diagnostic filtering below never changes what is buffered.
                 self.speech_buffer.push(mono);
-                debug!(target: "stt", "Partial: {}", partial_text);
+                if !self.partial_gate.accept_partial(&partial) {
+                    debug!(
+                        target: "stt_shadow",
+                        "Dropped stale/duplicate/post-final partial (seq {}, rev {})",
+                        partial.segment_seq, partial.revision
+                    );
+                    return;
+                }
+                debug!(
+                    target: "stt_shadow",
+                    seq = partial.segment_seq,
+                    revision = partial.revision,
+                    legacy_delta = partial.legacy_delta,
+                    "Partial: {}",
+                    partial.text
+                );
+                if let Some(control) = &self.control_broadcast {
+                    control.send(ControlEvent::SttPartial {
+                        segment_seq: partial.segment_seq,
+                        revision: partial.revision,
+                        text: partial.text,
+                        legacy_delta: partial.legacy_delta,
+                    });
+                }
+            }
+            SpeechEvent::Shadow(report) => {
+                // Diagnostics only: never push audio, never touch generation,
+                // tools, TTS or conversation state. Report publication is
+                // best-effort; metrics were already measured by the provider.
+                if !self.partial_gate.accept_shadow(&report) {
+                    debug!(
+                        target: "stt_shadow",
+                        "Dropped shadow report for stale/finalized segment (seq {})",
+                        report.segment_seq
+                    );
+                    return;
+                }
+                debug!(target: "stt_shadow", "Shadow report: {report:?}");
+                if let Some(control) = &self.control_broadcast {
+                    control.send(ControlEvent::SttShadowReport { report });
+                }
             }
             SpeechEvent::SpeechEnd {
                 segment_seq,
@@ -184,6 +235,10 @@ impl<'a> AudioEvents<'a> {
                     );
                     return;
                 }
+
+                // Late partials/reports for this segment must not publish, even
+                // when an existing final gate rejects the final itself.
+                self.partial_gate.on_final(segment_seq);
 
                 // NoSpeechGate: reject non-speech transcriptions
                 if self.no_speech_gate.should_reject(&quality) {
@@ -458,6 +513,8 @@ pub(crate) mod test_support {
         no_speech_gate: NoSpeechGate,
         transcript_tx: mpsc::Sender<PipelineFrame>,
         play_cancel: Arc<AtomicBool>,
+        control_broadcast: Option<ControlBroadcast>,
+        partial_gate: PartialDiagnosticGate,
         #[cfg(feature = "tui")]
         tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
     }
@@ -471,6 +528,24 @@ pub(crate) mod test_support {
             events: Arc<PipelineEvents>,
             turn_commit_counter: Arc<AtomicU64>,
             play_cancel: Arc<AtomicBool>,
+        ) -> Self {
+            Self::new_with_control(
+                transcript_tx,
+                events,
+                turn_commit_counter,
+                play_cancel,
+                None,
+            )
+        }
+
+        /// Same context, but wired to the Control bus for the diagnostics-only
+        /// partial/shadow tests (issue #28).
+        pub(crate) fn new_with_control(
+            transcript_tx: mpsc::Sender<PipelineFrame>,
+            events: Arc<PipelineEvents>,
+            turn_commit_counter: Arc<AtomicU64>,
+            play_cancel: Arc<AtomicBool>,
+            control_broadcast: Option<ControlBroadcast>,
         ) -> Self {
             #[cfg(feature = "tui")]
             let (tui_tx, _tui_rx) =
@@ -496,6 +571,8 @@ pub(crate) mod test_support {
                 no_speech_gate: NoSpeechGate::default(),
                 transcript_tx,
                 play_cancel,
+                control_broadcast,
+                partial_gate: PartialDiagnosticGate::new(),
                 #[cfg(feature = "tui")]
                 tui_tx,
             }
@@ -525,6 +602,8 @@ pub(crate) mod test_support {
                 identity_analyzer: None,
                 filler_controller: None,
                 play_cancel: Arc::clone(&self.play_cancel),
+                control_broadcast: self.control_broadcast.clone(),
+                partial_gate: &mut self.partial_gate,
                 #[cfg(feature = "tui")]
                 tui_tx: self.tui_tx.clone(),
             };
@@ -613,6 +692,179 @@ mod tests {
         }
     }
 
+    fn partial(seq: u64, revision: u64, text: &str) -> SpeechEvent {
+        SpeechEvent::Speech(seneschal_core::stt::PartialTranscript {
+            segment_seq: seq,
+            revision,
+            text: text.into(),
+            legacy_delta: false,
+        })
+    }
+
+    fn shadow(seq: u64, revision: u64, count: u64) -> SpeechEvent {
+        SpeechEvent::Shadow(seneschal_core::stt::PartialShadowReport {
+            segment_seq: seq,
+            last_revision: revision,
+            partial_count: count,
+            ..Default::default()
+        })
+    }
+
+    struct DiagnosticFixture {
+        ctx: AudioEventsTestContext,
+        transcript_rx: mpsc::Receiver<PipelineFrame>,
+        control_rx: tokio::sync::broadcast::Receiver<ControlEvent>,
+    }
+
+    fn diagnostic_fixture() -> DiagnosticFixture {
+        let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let events = Arc::new(PipelineEvents::new());
+        let control = ControlBroadcast::new(64);
+        let control_rx = control.subscribe();
+        let ctx = AudioEventsTestContext::new_with_control(
+            transcript_tx,
+            events,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Some(control),
+        );
+        DiagnosticFixture {
+            ctx,
+            transcript_rx,
+            control_rx,
+        }
+    }
+
+    fn drain_control(rx: &mut tokio::sync::broadcast::Receiver<ControlEvent>) -> Vec<ControlEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn stale_speech_partial_is_dropped_after_new_speechstart() {
+        let mut f = diagnostic_fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx.handle(partial(1, 1, "hola"), &[0.1; 1600]).await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        // Late partial from the superseded segment.
+        f.ctx
+            .handle(partial(1, 2, "hola viejo"), &[0.1; 1600])
+            .await;
+        f.ctx.handle(partial(2, 1, "nuevo"), &[0.1; 1600]).await;
+
+        let events = drain_control(&mut f.control_rx);
+        let partials: Vec<(u64, u64, &str)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ControlEvent::SttPartial {
+                    segment_seq,
+                    revision,
+                    text,
+                    ..
+                } => Some((*segment_seq, *revision, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(partials, vec![(1, 1, "hola"), (2, 1, "nuevo")]);
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "partials never reach the LLM channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_decreasing_revision_is_not_republished() {
+        let mut f = diagnostic_fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 3 }, &[0.1; 1600])
+            .await;
+        f.ctx.handle(partial(3, 1, "uno"), &[0.1; 1600]).await;
+        f.ctx.handle(partial(3, 1, "duplicado"), &[0.1; 1600]).await;
+        f.ctx.handle(partial(3, 0, "cero"), &[0.1; 1600]).await;
+        f.ctx.handle(partial(3, 2, "uno dos"), &[0.1; 1600]).await;
+
+        let events = drain_control(&mut f.control_rx);
+        let texts: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ControlEvent::SttPartial { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["uno", "uno dos"]);
+    }
+
+    #[tokio::test]
+    async fn partial_after_final_is_not_published() {
+        let mut f = diagnostic_fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 4 }, &[0.1; 1600])
+            .await;
+        f.ctx.handle(partial(4, 1, "hola"), &[0.1; 1600]).await;
+        f.ctx.handle(shadow(4, 1, 1), &[0.1; 1600]).await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 4,
+                    quality: quality("hola"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx.handle(partial(4, 2, "tarde"), &[0.1; 1600]).await;
+
+        let events = drain_control(&mut f.control_rx);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ControlEvent::SttShadowReport { .. })),
+            "the pre-final shadow report is published"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ControlEvent::SttPartial { revision: 2, .. })),
+            "a post-final partial must not publish"
+        );
+    }
+
+    /// Final gates still run, and a rejected final keeps its shadow diagnostics.
+    #[tokio::test]
+    async fn shadow_report_is_emitted_for_no_speech_rejection() {
+        let mut f = diagnostic_fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 5 }, &[0.1; 1600])
+            .await;
+        f.ctx.handle(shadow(5, 0, 0), &[0.1; 1600]).await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 5,
+                    quality: TranscriptionQuality::empty(),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+        f.ctx.handle(shadow(5, 0, 0), &[0.1; 1600]).await;
+        let events = drain_control(&mut f.control_rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ControlEvent::SttShadowReport { .. }))
+                .count(),
+            1,
+            "the pre-final report survives NoSpeechGate; the late one is dropped"
+        );
+    }
+
     /// The speech path requests playback cancellation directly (the TTS actor
     /// may be blocked on a full output ring). Only the TTS cleanup clears it.
     #[tokio::test]
@@ -639,7 +891,15 @@ mod tests {
         // tts_task cleanup: the only writer allowed to clear the flag.
         cancel.store(false, Ordering::SeqCst);
         f.ctx
-            .handle(SpeechEvent::Speech("hola".into()), &[0.1; 1600])
+            .handle(
+                SpeechEvent::Speech(seneschal_core::stt::PartialTranscript {
+                    segment_seq: 1,
+                    revision: 1,
+                    text: "hola".into(),
+                    legacy_delta: false,
+                }),
+                &[0.1; 1600],
+            )
             .await;
         f.ctx
             .handle(

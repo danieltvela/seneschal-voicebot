@@ -13,6 +13,7 @@ use super::SpeechEvent;
 use super::no_speech_gate::TranscriptionQuality;
 use super::provider::SttProvider;
 use super::whisper::{WhisperSTTVADConfig, load_vad};
+use seneschal_common::PartialTranscript;
 
 const SAMPLE_RATE: f64 = 16_000.0;
 const CHANNELS: usize = 1;
@@ -43,6 +44,8 @@ struct SharedState {
     /// Latest non-empty Apple partial for this task. Must survive across drain_events
     /// calls: partials often arrive in earlier batches than DidFinishSuccessfully.
     last_partial: Option<String>,
+    /// 1-based partial revision for the current recognition task (issue #28).
+    partial_revision: u64,
     event_buffer: Vec<RecognitionTaskEvent>,
 }
 
@@ -244,6 +247,7 @@ impl SpeechRecognizerSttProvider {
             speech_start_sent: false,
             speech_end_sent: false,
             last_partial: None,
+            partial_revision: 0,
             event_buffer: Vec::new(),
         }));
 
@@ -552,6 +556,7 @@ impl SpeechRecognizerSttProvider {
         st.awaiting_finalize = false;
         st.speech_end_sent = false;
         st.last_partial = None;
+        st.partial_revision = 0;
         // Do not reset speech_start_sent — VAD emits SpeechStart on Start/StartShort
         // just before create_task. Clearing it here would allow a duplicate from
         // any late Apple partial path.
@@ -628,8 +633,21 @@ impl SpeechRecognizerSttProvider {
                     if !text.is_empty() {
                         // Never re-emit SpeechStart from partials (VAD commit owns that).
                         last_partial = Some(text.clone());
-                        debug!(target: "stt", "Partial: {}", text);
-                        let _ = tx.send(SpeechEvent::Speech(text)).await;
+                        let revision = {
+                            let mut st = self.state.lock().await;
+                            st.partial_revision = st.partial_revision.saturating_add(1);
+                            st.partial_revision
+                        };
+                        debug!(target: "stt", "Partial (rev {revision}): {}", text);
+                        let _ = tx
+                            .send(SpeechEvent::Speech(PartialTranscript {
+                                segment_seq: self.segment_seq,
+                                revision,
+                                text,
+                                // Apple hypotheses are complete snapshots.
+                                legacy_delta: false,
+                            }))
+                            .await;
                     }
                 }
                 RecognitionTaskEvent::DidFinishRecognition(r) => {

@@ -1325,6 +1325,9 @@ async fn async_main() -> Result<()> {
     // with a different seq is stale (a barge-in opened a newer utterance) and
     // is dropped (contract P2, doc/stt-contract.md).
     let mut active_segment_seq: u64 = 0;
+    // Persists across per-batch `AudioEvents` values: filters stale,
+    // duplicate-revision and post-final partial diagnostics (issue #28).
+    let mut partial_diagnostic_gate = seneschal_core::stt::PartialDiagnosticGate::new();
 
     let turn_commit_counter = Arc::new(AtomicU64::new(0));
     let mut last_cleared_commit: u64 = 0;
@@ -3208,6 +3211,11 @@ async fn async_main() -> Result<()> {
                             identity_analyzer: identity_analyzer.clone(),
                             filler_controller: Some(Arc::clone(&filler_controller)),
                             play_cancel: Arc::clone(&play_cancel),
+                            #[cfg(feature = "control")]
+                            control_broadcast: Some(control_broadcast.clone()),
+                            #[cfg(not(feature = "control"))]
+                            control_broadcast: None,
+                            partial_gate: &mut partial_diagnostic_gate,
     #[cfg(feature = "tui")]
                             tui_tx: tui_tx.clone(),
                         };

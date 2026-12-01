@@ -1399,6 +1399,58 @@ mod tests {
         assert_eq!(json["pause_reason"], "consolidation");
     }
 
+    /// The generic SSE stream forwards the new diagnostics-only STT events
+    /// without any model/service dependency.
+    #[tokio::test]
+    async fn sse_stream_forwards_stt_diagnostics() {
+        let broadcast = ControlBroadcast::new(16);
+        let mut stream = std::pin::pin!(control_event_sse_stream(broadcast.subscribe()));
+
+        broadcast.send(ControlEvent::SttPartial {
+            segment_seq: 4,
+            revision: 2,
+            text: "Hola, señor.".into(),
+            legacy_delta: false,
+        });
+        broadcast.send(ControlEvent::SttShadowReport {
+            report: seneschal_common::PartialShadowReport {
+                segment_seq: 4,
+                last_revision: 2,
+                partial_count: 2,
+                ..Default::default()
+            },
+        });
+
+        let mut types = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                .await
+                .expect("SSE event")
+                .expect("stream open")
+                .expect("infallible");
+            let sse = axum::response::Sse::new(futures_util::stream::once(async move {
+                Ok::<_, std::convert::Infallible>(event)
+            }));
+            let bytes = axum::body::to_bytes(
+                axum::response::IntoResponse::into_response(sse).into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .expect("SSE data line");
+            let json: serde_json::Value = serde_json::from_str(data).unwrap();
+            types.push(json["type"].as_str().unwrap().to_string());
+            if json["type"] == "stt_shadow_report" {
+                assert_eq!(json["report"]["segment_seq"], 4);
+            }
+        }
+        assert_eq!(types, vec!["stt_partial", "stt_shadow_report"]);
+    }
+
     /// Regression: former `MAX_SSE_BUFFER_SIZE = 1 MiB` closed the stream mid-session.
     #[tokio::test]
     async fn sse_stream_survives_over_1_mib() {

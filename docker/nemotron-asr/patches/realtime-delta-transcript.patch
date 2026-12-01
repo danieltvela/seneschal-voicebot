@@ -1,0 +1,25 @@
+Add a complete transcript snapshot to non-final realtime deltas.
+
+Upstream sends `delta` as either the new suffix (when the hypothesis extends
+the previous one) or the complete replacement hypothesis (when it does not),
+with no field distinguishing the two. Clients cannot reconstruct earlier-text
+rewrites from that alone. Keep `delta` byte-identical for compatibility and add
+`transcript` to every non-final delta so partial diagnostics can use the
+authoritative current hypothesis.
+
+Applied by docker/magpie-tts/build-image.sh; see docker/README.md.
+
+--- a/server/http/http_server.cpp
++++ b/server/http/http_server.cpp
+@@ -1185,6 +1185,11 @@
+                     event["delta"] = extends_previous
+                                          ? alternative.transcript.substr(partial_transcript.size())
+                                          : alternative.transcript;
++                    // Additive snapshot for deterministic rewrite telemetry:
++                    // clients always receive the complete current hypothesis
++                    // and never have to guess whether `delta` is a suffix or a
++                    // full replacement.
++                    event["transcript"] = alternative.transcript;
+                     partial_transcript = alternative.transcript;
+                 }
+                 event["audio_processed"] = result.audio_processed;

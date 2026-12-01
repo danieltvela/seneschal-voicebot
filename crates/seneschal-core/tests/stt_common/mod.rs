@@ -516,8 +516,14 @@ fn record_event(
             });
         }
         SpeechEvent::Speech(p) => {
-            println!("[partial] {p}");
-            partials.push((stream_now, p));
+            println!(
+                "[partial seq={} rev={} legacy={}] {}",
+                p.segment_seq, p.revision, p.legacy_delta, p.text
+            );
+            partials.push((stream_now, p.text));
+        }
+        SpeechEvent::Shadow(report) => {
+            println!("[shadow] {report:?}");
         }
     }
 }
