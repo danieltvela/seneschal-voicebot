@@ -87,6 +87,16 @@ export async function setOnboardingGreeting(active: boolean): Promise<void> {
   await invoke("set_onboarding_greeting", { active });
 }
 
+/**
+ * Whether the full-screen setup flow should open on launch. This is a frontend
+ * interpretation of the backend-resolved marker: the Rust side owns first-run
+ * detection (`config_exists`) and only marks a pending run `in_progress`.
+ * Completion always wins over a stale `in_progress` flag.
+ */
+export function shouldAutoOpenOnboarding(state: OnboardingStateWire): boolean {
+  return !state.completed && state.in_progress;
+}
+
 export function stepIndex(step: string | null): number {
   const index = ONBOARDING_STEPS.indexOf(step as OnboardingStepId);
   return index < 0 ? 0 : index;

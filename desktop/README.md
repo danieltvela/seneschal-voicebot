@@ -87,6 +87,12 @@ also stages generated `espeak-ng-data` as a bundle resource for Kokoro. See
   `SENECHAL_CONFIG_FILE` is already set.
 - Delete or move the generated `onboarding.json` in Tauri's app-config directory
   to exercise the first-run marker; the wizard records skipped steps there.
+- A fresh run (or one resumed after an app close, `in_progress=true`) opens as a
+  full-screen flow: no main navigation is shown and there is no **Setup** tab.
+  Completing lands on Chat. **Cancel** exits without a nav entry; re-run only
+  from Settings → **Run setup again** (`in_progress=false` does not auto-open).
+- If setup cannot load its defaults/settings, the error state still offers
+  **Retry** and **Cancel**, so a broken environment cannot trap the shell.
 - During setup the shell injects `SENESCHAL_DEFER_STARTUP_GREETING=1`; the final
   restart clears it and produces the normal greeting before the completion
   marker is written.

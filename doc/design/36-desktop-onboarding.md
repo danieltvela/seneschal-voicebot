@@ -63,6 +63,15 @@ duplicating models or settings.
    then does it mark the marker completed. A "No" leaves the marker incomplete
    and returns the user to the relevant setup step.
 
+9. **Onboarding is a first-run full-screen flow, never a nav tab.**
+   On launch the resolved marker is awaited before the normal shell paints. A
+   pending run (`!completed && in_progress`) renders only the scrollable setup
+   flow, with the header, main navigation and status bar unmounted rather than
+   hidden. Completion lands on Chat and leaves no setup entry; the only manual
+   re-entry is Settings → "Run setup again". An interrupted run
+   (`in_progress=true`) reopens automatically and resumes `current_step`, while
+   an explicit Cancel persists `in_progress=false` and does not auto-resume.
+
 ## API
 
 - `GET /control/onboarding/defaults`
@@ -83,6 +92,19 @@ detect → language → LLM → backends → models → audio → finish → don
 Each step records skip state when a sensible default exists. Back/Next resyncs
 from Settings, Models and Audio snapshots, so a restart or app close does not
 create a parallel wizard state. The final patch is sparse and idempotent.
+
+The flow is presented full-screen: while it runs, the main navigation and
+status bar are not rendered, so it cannot be mistaken for a settings tab. An
+interrupted run (`in_progress`) reopens on the next launch and resumes the
+stored step; explicit Cancel clears `in_progress` and the only way back in is
+Settings → "Run setup again".
+
+If bootstrap fails (defaults, settings or the model catalog), the flow shows
+the error with **Retry** and **Cancel** instead of only the message. Retry
+re-runs the same bootstrap; Cancel persists `in_progress=false` before
+returning to the normal shell, so a broken environment cannot trap the user on
+the setup screen across relaunches. A persistence failure while cancelling is
+shown on the error branch.
 
 ## Consequences
 

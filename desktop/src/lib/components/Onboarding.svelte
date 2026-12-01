@@ -96,7 +96,10 @@
         (selection?.ttsProvider === "kokoro" ? selectedTtsModel : true)),
   );
 
-  onMount(async () => {
+  async function initialize(): Promise<void> {
+    loading = true;
+    loadError = null;
+    actionError = null;
     try {
       const [state, loadedDefaults] = await Promise.all([
         loadOnboardingState(),
@@ -127,6 +130,10 @@
     } finally {
       loading = false;
     }
+  }
+
+  onMount(() => {
+    void initialize();
   });
 
   async function invokeDefaults(): Promise<OnboardingDefaultsWire> {
@@ -316,7 +323,22 @@
   {#if loading}
     <p class="muted">Preparing setup…</p>
   {:else if loadError}
+    <header class="wizard-header">
+      <div>
+        <h2>Set up Seneschal</h2>
+        <p class="muted small">Setup could not start.</p>
+      </div>
+      <button type="button" class="secondary" onclick={abandon} disabled={busy}>
+        Cancel
+      </button>
+    </header>
     <p class="error" role="alert">{loadError}</p>
+    {#if actionError}
+      <p class="error" role="alert">{actionError}</p>
+    {/if}
+    <div class="nav">
+      <button type="button" onclick={initialize} disabled={busy}>Retry</button>
+    </div>
   {:else if draft && onboardingState}
     <header class="wizard-header">
       <div>

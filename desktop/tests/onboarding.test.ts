@@ -11,6 +11,7 @@ import {
   relevantModels,
   remainingSteps,
   requiredModelClosure,
+  shouldAutoOpenOnboarding,
   stepIndex,
   validationMessage,
   type OnboardingDefaultsWire,
@@ -232,5 +233,41 @@ describe("onboarding helpers", () => {
         { field: "config", message: "invalid combination" },
       ]),
     ).toBe("llm_url: URL cannot be empty; invalid combination");
+  });
+
+  it("auto-opens setup only for pending first runs and resumes", () => {
+    const base: OnboardingStateWire = {
+      version: 1,
+      completed: false,
+      in_progress: true,
+      current_step: "language",
+      skipped_steps: [],
+    };
+
+    // Fresh first run.
+    expect(shouldAutoOpenOnboarding(base)).toBe(true);
+
+    // Interrupted run resumes through the same full-screen flow.
+    expect(
+      shouldAutoOpenOnboarding({
+        ...base,
+        current_step: "models",
+        skipped_steps: ["language", "audio"],
+      }),
+    ).toBe(true);
+
+    // Explicit Cancel clears in_progress, so it does not auto-open (and there
+    // is no navigation fallback).
+    expect(shouldAutoOpenOnboarding({ ...base, in_progress: false })).toBe(false);
+
+    // Completed installs never auto-open.
+    expect(
+      shouldAutoOpenOnboarding({ ...base, completed: true, in_progress: false }),
+    ).toBe(false);
+
+    // Completion wins over a stale in_progress flag.
+    expect(
+      shouldAutoOpenOnboarding({ ...base, completed: true, in_progress: true }),
+    ).toBe(false);
   });
 });

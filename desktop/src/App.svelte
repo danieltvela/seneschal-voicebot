@@ -7,10 +7,9 @@
   import Settings from "./lib/components/Settings.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import {
-    abandonOnboarding,
     beginOnboarding,
     loadOnboardingState,
-    type OnboardingStateWire,
+    shouldAutoOpenOnboarding,
   } from "./lib/onboarding";
   import {
     connectionLabel,
@@ -32,11 +31,12 @@
     type UpdateProgressState,
   } from "./lib/update";
 
-  type View = "chat" | "status" | "settings" | "models" | "audio" | "wizard";
+  type View = "chat" | "status" | "settings" | "models" | "audio";
   let view = $state<View>("chat");
   let restarting = $state(false);
   let restartError = $state<string | null>(null);
-  let onboardingState = $state<OnboardingStateWire | null>(null);
+  let wizardOpen = $state(false);
+  let onboardingReady = $state(false);
   let updateAvailable = $state<UpdateInfo | null>(null);
   let updateProgress = $state<UpdateProgressState | null>(null);
   let updateError = $state<string | null>(null);
@@ -47,34 +47,33 @@
     void initStatus();
     void checkUpdates();
     try {
-      onboardingState = await loadOnboardingState();
-      if (!onboardingState.completed && onboardingState.in_progress) {
-        view = "wizard";
-      }
+      const state = await loadOnboardingState();
+      wizardOpen = shouldAutoOpenOnboarding(state);
     } catch {
-      // The wizard is opt-in when the state store is unavailable.
+      // The wizard is opt-in when the state store is unavailable; fail open to
+      // the normal shell rather than trapping the app on a loading screen.
+    } finally {
+      onboardingReady = true;
     }
   });
 
   async function openWizard(): Promise<void> {
     try {
-      onboardingState = await beginOnboarding();
-      view = "wizard";
+      await beginOnboarding();
+      wizardOpen = true;
     } catch (error) {
       restartError = error instanceof Error ? error.message : String(error);
     }
   }
 
-  async function closeWizard(): Promise<void> {
-    try {
-      onboardingState = await abandonOnboarding();
-    } catch (error) {
-      restartError = error instanceof Error ? error.message : String(error);
-    }
-    view = "chat";
+  function closeWizard(): void {
+    // Onboarding.svelte already persisted the abandon before calling us; the
+    // parent only owns transient visibility.
+    wizardOpen = false;
   }
 
   function completeWizard(): void {
+    wizardOpen = false;
     view = "chat";
   }
 
@@ -120,147 +119,143 @@
 </script>
 
 <main>
-  <header>
-    <h1>Seneschal</h1>
-    <p class="subtitle">Desktop shell — conversation, status and settings</p>
-    <nav aria-label="App views">
-      <button
-        type="button"
-        class:active={view === "chat"}
-        onclick={() => (view = "chat")}
-      >
-        Chat
-      </button>
-      <button
-        type="button"
-        class:active={view === "status"}
-        onclick={() => (view = "status")}
-      >
-        Status
-      </button>
-      <button
-        type="button"
-        class:active={view === "settings"}
-        onclick={() => (view = "settings")}
-      >
-        Settings
-      </button>
-      <button
-        type="button"
-        class:active={view === "models"}
-        onclick={() => (view = "models")}
-      >
-        Models
-      </button>
-      <button
-        type="button"
-        class:active={view === "audio"}
-        onclick={() => (view = "audio")}
-      >
-        Audio
-      </button>
-      {#if onboardingState && !onboardingState.completed}
+  {#if !onboardingReady}
+    <section aria-label="Loading desktop status">
+      <p>Loading desktop status…</p>
+    </section>
+  {:else if wizardOpen}
+    <div class="wizard">
+      <Onboarding onComplete={completeWizard} onAbandon={closeWizard} />
+    </div>
+  {:else}
+    <header>
+      <h1>Seneschal</h1>
+      <p class="subtitle">Desktop shell — conversation, status and settings</p>
+      <nav aria-label="App views">
         <button
           type="button"
-          class:active={view === "wizard"}
-          onclick={() => (view = "wizard")}
+          class:active={view === "chat"}
+          onclick={() => (view = "chat")}
         >
-          Setup
+          Chat
         </button>
-      {/if}
-    </nav>
-  </header>
-
-  {#if updateAvailable && !updateProgress}
-    <section class="update" aria-label="Update available">
-      <div class="update-head">
-        <strong>Update {updateAvailable.version} available</strong>
         <button
           type="button"
-          class="inline"
-          onclick={onInstallUpdate}
-          disabled={installingUpdate}
+          class:active={view === "status"}
+          onclick={() => (view = "status")}
         >
-          Install and restart
+          Status
         </button>
-      </div>
-      {#if updateAvailable.notes}
-        <p class="update-notes">{updateAvailable.notes}</p>
-      {/if}
-    </section>
-  {:else if updateProgress}
-    <section class="update" aria-label="Installing update">
-      <strong>{updateProgressLabel(updateProgress)}</strong>
-    </section>
-  {:else if updateInstalled}
-    <section class="update" aria-label="Update installed">
-      <strong>Update installed. Restarting…</strong>
-    </section>
-  {/if}
+        <button
+          type="button"
+          class:active={view === "settings"}
+          onclick={() => (view = "settings")}
+        >
+          Settings
+        </button>
+        <button
+          type="button"
+          class:active={view === "models"}
+          onclick={() => (view = "models")}
+        >
+          Models
+        </button>
+        <button
+          type="button"
+          class:active={view === "audio"}
+          onclick={() => (view = "audio")}
+        >
+          Audio
+        </button>
+      </nav>
+    </header>
 
-  {#if updateError}
-    <p class="error" role="alert">{updateError}</p>
-  {/if}
-
-  <div class="view">
-    {#if view === "wizard" && onboardingState}
-      <Onboarding
-        onComplete={completeWizard}
-        onAbandon={closeWizard}
-      />
-    {:else if view === "chat"}
-      <Chat />
-    {:else if view === "settings"}
-      <Settings onRunSetup={openWizard} />
-    {:else if view === "models"}
-      <Models />
-    {:else if view === "audio"}
-      <Audio />
-    {:else if $status}
-      <section aria-label="Desktop status">
-        <div class="rows">
-          <div class="row">
-            <span>Daemon</span>
-            <strong class="daemon {$status.daemon}">
-              {daemonLabel($status.daemon)}
-            </strong>
-          </div>
-          <div class="row">
-            <span>Control</span>
-            <strong class="connection {$status.connection}">
-              {connectionLabel($status.connection)}
-            </strong>
-          </div>
-          <div class="row">
-            <span>Last reconnect</span>
-            <strong>{formatReconnect($status.lastReconnectMs)}</strong>
-          </div>
+    {#if updateAvailable && !updateProgress}
+      <section class="update" aria-label="Update available">
+        <div class="update-head">
+          <strong>Update {updateAvailable.version} available</strong>
+          <button
+            type="button"
+            class="inline"
+            onclick={onInstallUpdate}
+            disabled={installingUpdate}
+          >
+            Install and restart
+          </button>
         </div>
-
-        {#if $status.lastError || restartError}
-          <p class="error" role="alert">
-            {restartError ?? $status.lastError}
-          </p>
+        {#if updateAvailable.notes}
+          <p class="update-notes">{updateAvailable.notes}</p>
         {/if}
-
-        <button
-          type="button"
-          onclick={onRestart}
-          disabled={restarting || $status.daemon === "restarting"}
-        >
-          {restarting || $status.daemon === "restarting"
-            ? "Restarting…"
-            : "Restart daemon"}
-        </button>
       </section>
-    {:else}
-      <section aria-label="Desktop status">
-        <p>Loading desktop status…</p>
+    {:else if updateProgress}
+      <section class="update" aria-label="Installing update">
+        <strong>{updateProgressLabel(updateProgress)}</strong>
+      </section>
+    {:else if updateInstalled}
+      <section class="update" aria-label="Update installed">
+        <strong>Update installed. Restarting…</strong>
       </section>
     {/if}
-  </div>
 
-  <StatusBar />
+    {#if updateError}
+      <p class="error" role="alert">{updateError}</p>
+    {/if}
+
+    <div class="view">
+      {#if view === "chat"}
+        <Chat />
+      {:else if view === "settings"}
+        <Settings onRunSetup={openWizard} />
+      {:else if view === "models"}
+        <Models />
+      {:else if view === "audio"}
+        <Audio />
+      {:else if $status}
+        <section aria-label="Desktop status">
+          <div class="rows">
+            <div class="row">
+              <span>Daemon</span>
+              <strong class="daemon {$status.daemon}">
+                {daemonLabel($status.daemon)}
+              </strong>
+            </div>
+            <div class="row">
+              <span>Control</span>
+              <strong class="connection {$status.connection}">
+                {connectionLabel($status.connection)}
+              </strong>
+            </div>
+            <div class="row">
+              <span>Last reconnect</span>
+              <strong>{formatReconnect($status.lastReconnectMs)}</strong>
+            </div>
+          </div>
+
+          {#if $status.lastError || restartError}
+            <p class="error" role="alert">
+              {restartError ?? $status.lastError}
+            </p>
+          {/if}
+
+          <button
+            type="button"
+            onclick={onRestart}
+            disabled={restarting || $status.daemon === "restarting"}
+          >
+            {restarting || $status.daemon === "restarting"
+              ? "Restarting…"
+              : "Restart daemon"}
+          </button>
+        </section>
+      {:else}
+        <section aria-label="Desktop status">
+          <p>Loading desktop status…</p>
+        </section>
+      {/if}
+    </div>
+
+    <StatusBar />
+  {/if}
 </main>
 
 <style>
@@ -281,6 +276,13 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+  }
+
+  .wizard {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: 24px;
   }
 
   h1 {
