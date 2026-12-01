@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use seneschal_common::config::Config;
+use seneschal_common::db::delegations::{DelegationContext, DelegationKind, NewDelegation};
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::tools::ToolRegistry;
 use seneschal_core::llm::{LlmProvider, RequestOptions, StreamToken};
@@ -89,10 +90,24 @@ pub enum WorkerEvent {
     Done {
         task_id: String,
     },
+    /// The task ended because its cancellation was already persisted (for
+    /// example by `cancel_all`). Terminal runtime event with no announcement.
+    Cancelled {
+        task_id: String,
+    },
     Failed {
         task_id: String,
         message: String,
     },
+}
+
+/// Only the explicit error prefixes produced by the worker engine are failures.
+///
+/// A legitimate answer can start with "Deep worker" (for example
+/// "Deep worker completó el análisis"); a broad prefix check used to persist
+/// and announce such answers as failures (issue #8 review).
+fn is_worker_failure(result: &str) -> bool {
+    result.starts_with("Deep worker error:") || result.starts_with("Deep worker timeout:")
 }
 
 /// Bookkeeping for an in-flight worker task.
@@ -119,6 +134,10 @@ pub struct DeepWorkerEngine {
     /// set/updated by the binary after wiring, read at task start.
     extra_sections: Mutex<String>,
     tasks: Arc<DashMap<String, WorkerTask>>,
+    /// Optional durable ledger context (issue #8). When set, every task is
+    /// persisted `Running` before its Tokio task exists, and its terminal
+    /// outcome is persisted before the proactive announcement.
+    delegation: Mutex<Option<DelegationContext>>,
 }
 
 impl DeepWorkerEngine {
@@ -140,8 +159,18 @@ impl DeepWorkerEngine {
             params,
             extra_sections: Mutex::new(String::new()),
             tasks: Arc::new(DashMap::new()),
+            delegation: Mutex::new(None),
         });
         (engine, event_rx)
+    }
+
+    /// Attach the durable delegation ledger (issue #8).
+    pub fn set_delegation_context(&self, context: DelegationContext) {
+        *self.delegation.lock().unwrap() = Some(context);
+    }
+
+    pub fn delegation_context(&self) -> Option<DelegationContext> {
+        self.delegation.lock().unwrap().clone()
     }
 
     /// Append extra prompt sections (agents section, plugin sections).
@@ -154,10 +183,29 @@ impl DeepWorkerEngine {
         self.tasks.len()
     }
 
-    /// Cancel every running task. Returns how many were cancelled.
-    pub fn cancel_all(&self) -> usize {
+    /// Cancel every running task. Persists `Cancelled` *before* cancelling
+    /// each runtime token; if the durable write fails the task is left running
+    /// rather than claiming a cancellation that may not survive a restart.
+    pub async fn cancel_all(&self) -> usize {
         let mut n = 0;
+        let delegation = self.delegation_context();
         for entry in self.tasks.iter() {
+            if let Some(ctx) = &delegation {
+                match ctx
+                    .ledger
+                    .cancel_delegation(entry.key(), "cancelled by user")
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            target: "deep_worker",
+                            "failed to persist cancellation for task {}: {}", entry.key(), e
+                        );
+                        continue;
+                    }
+                }
+            }
             entry.value().cancel.cancel();
             n += 1;
         }
@@ -196,14 +244,40 @@ impl DeepWorkerEngine {
     }
 
     /// Launch a task in the background. Returns the task id immediately.
-    pub fn spawn_task(self: &Arc<Self>, task: String) -> String {
+    ///
+    /// With a delegation ledger attached, the `Running` row is persisted
+    /// before the Tokio task is spawned; a persistence failure aborts the
+    /// dispatch (fail closed).
+    pub async fn spawn_task_checked(self: &Arc<Self>, task: String) -> anyhow::Result<String> {
         let task_id = Uuid::new_v4().to_string();
+        if let Some(ctx) = self.delegation_context() {
+            let new = NewDelegation::voice(
+                task_id.clone(),
+                "deep_worker",
+                DelegationKind::DeepWorker,
+                &ctx,
+                task.clone(),
+            );
+            ctx.ledger.start_delegation(&new).await?;
+        }
         let engine = Arc::clone(self);
         let spawned_task_id = task_id.clone();
         tokio::spawn(async move {
             engine.run_task(spawned_task_id, task).await;
         });
-        task_id
+        Ok(task_id)
+    }
+
+    /// Legacy/helper wrapper: logs dispatch persistence failures instead of
+    /// returning them. Production callers use [`Self::spawn_task_checked`].
+    pub async fn spawn_task(self: &Arc<Self>, task: String) -> String {
+        match self.spawn_task_checked(task).await {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(target: "deep_worker", "delegation persistence failed: {e}");
+                format!("Deep worker error: no se pudo registrar la tarea: {e}")
+            }
+        }
     }
 
     async fn run_task(&self, task_id: String, task: String) {
@@ -247,11 +321,71 @@ impl DeepWorkerEngine {
         };
 
         self.tasks.remove(&task_id);
-        let failed = result.starts_with("Deep worker");
+        let failed = is_worker_failure(&result);
+        let cancelled = result == "[Tarea cancelada.]";
+
+        // Persist the terminal outcome *before* emitting the proactive event.
+        // A duplicate finish (the runtime may race cancellation) is a no-op
+        // and must not announce a second result.
+        if let Some(ctx) = self.delegation_context() {
+            let persisted = if cancelled {
+                ctx.ledger
+                    .cancel_delegation(&task_id, "deep worker cancelled")
+                    .await
+            } else if failed {
+                ctx.ledger
+                    .fail_delegation(&task_id, &result, Some(&result))
+                    .await
+            } else {
+                ctx.ledger.complete_delegation(&task_id, &result).await
+            };
+            match persisted {
+                Ok(true) => {}
+                Ok(false) => {
+                    // `cancel_all` persists Cancelled before cancelling the
+                    // token, so the task's own finish sees an already-terminal
+                    // row. That is an expected cancellation, not a duplicate
+                    // result: emit the terminal runtime event exactly once
+                    // (delivery stays `not_required`, so nothing is spoken).
+                    let already_cancelled = ctx
+                        .ledger
+                        .get_delegation(&task_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| {
+                            row.status == seneschal_common::db::DelegationStatus::Cancelled
+                        });
+                    if already_cancelled {
+                        self.emit(WorkerEvent::Cancelled {
+                            task_id: task_id.clone(),
+                        });
+                    } else {
+                        info!(
+                            target: "deep_worker",
+                            "duplicate finish for task {task_id}; result already recorded"
+                        );
+                    }
+                    return;
+                }
+                Err(e) => {
+                    warn!(
+                        target: "deep_worker",
+                        "failed to persist terminal outcome for task {task_id}: {e}; not announcing"
+                    );
+                    return;
+                }
+            }
+        }
+
         if failed {
             self.emit(WorkerEvent::Failed {
                 task_id: task_id.clone(),
                 message: result.clone(),
+            });
+        } else if cancelled {
+            self.emit(WorkerEvent::Cancelled {
+                task_id: task_id.clone(),
             });
         } else {
             self.emit(WorkerEvent::Done {
@@ -288,7 +422,8 @@ impl DeepWorkerEngine {
     }
 
     /// The tool-calling loop. Returns the final answer text, a
-    /// "[Tarea cancelada.]" marker, or a "Deep worker …" error string.
+    /// "[Tarea cancelada.]" marker, or a "Deep worker error:"/"Deep worker
+    /// timeout:" string.
     async fn run_loop(&self, task_id: &str, task: &str, cancel: CancellationToken) -> String {
         let system = serde_json::json!({"role": "system", "content": self.effective_prompt()});
         let mut messages = vec![
@@ -580,7 +715,7 @@ mod tests {
         let (engine, mut rx, provider) =
             build(mock, registry, params(true, ThinkingMode::External, 5));
 
-        let id = engine.spawn_task("analiza el fichero".to_string());
+        let id = engine.spawn_task("analiza el fichero".to_string()).await;
         let (task, result, corr) = next_result(&mut rx).await;
         assert_eq!(task, "analiza el fichero");
         assert_eq!(result, "Resumen final");
@@ -617,7 +752,7 @@ mod tests {
         let (engine, mut rx, provider) =
             build(mock, registry, params(false, ThinkingMode::External, 5));
 
-        engine.spawn_task("doble llamada".to_string());
+        engine.spawn_task("doble llamada".to_string()).await;
         let (_, result, _) = next_result(&mut rx).await;
         assert_eq!(result, "final");
 
@@ -657,7 +792,7 @@ mod tests {
             params(true, ThinkingMode::Inline, 3),
         );
 
-        engine.spawn_task("tarea".to_string());
+        engine.spawn_task("tarea".to_string()).await;
         let (_, result, _) = next_result(&mut rx).await;
         assert_eq!(result, "respuesta");
 
@@ -687,7 +822,7 @@ mod tests {
         let (engine, mut rx, provider) =
             build(mock, registry, params(false, ThinkingMode::External, 2));
 
-        engine.spawn_task("t".to_string());
+        engine.spawn_task("t".to_string()).await;
         let (_, result, _) = next_result(&mut rx).await;
         assert_eq!(result, "final forzado");
 
@@ -713,7 +848,7 @@ mod tests {
         registry.register(NoopTool);
         let (engine, mut rx, _p) = build(mock, registry, params(false, ThinkingMode::External, 2));
 
-        engine.spawn_task("t".to_string());
+        engine.spawn_task("t".to_string()).await;
         let (_, result, _) = next_result(&mut rx).await;
         assert!(result.starts_with("Deep worker error"), "{result:?}");
     }
@@ -726,7 +861,7 @@ mod tests {
         p.timeout = Duration::from_millis(150);
         let (engine, mut rx, _prov) = build(mock, ToolRegistry::new(), p);
 
-        engine.spawn_task("tarea lenta".to_string());
+        engine.spawn_task("tarea lenta".to_string()).await;
         let (_, result, _) = next_result(&mut rx).await;
         assert!(result.starts_with("Deep worker timeout"), "{result:?}");
     }
@@ -742,7 +877,7 @@ mod tests {
         registry.register(HangingTool);
         let (engine, mut rx, _p) = build(mock, registry, params(false, ThinkingMode::External, 5));
 
-        let id = engine.spawn_task("bloqueante".to_string());
+        let id = engine.spawn_task("bloqueante".to_string()).await;
         // Wait until the tool is actually running (status shows 1 task).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while engine.active_count() == 0 && tokio::time::Instant::now() < deadline {
@@ -750,7 +885,7 @@ mod tests {
         }
         // Give the loop a moment to enter the hanging tool, then cancel.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let n = engine.cancel_all();
+        let n = engine.cancel_all().await;
         assert_eq!(n, 1);
 
         let (_, result, corr) = next_result(&mut rx).await;
@@ -771,15 +906,15 @@ mod tests {
         p.timeout = Duration::from_secs(60);
         let (engine, _rx, _prov) = build(mock, ToolRegistry::new(), p);
 
-        engine.spawn_task("tarea A".to_string());
-        engine.spawn_task("tarea B".to_string());
+        engine.spawn_task("tarea A".to_string()).await;
+        engine.spawn_task("tarea B".to_string()).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             engine.active_count(),
             2,
             "concurrent delegations must coexist — no implicit cancellation"
         );
-        engine.cancel_all();
+        engine.cancel_all().await;
     }
 
     #[tokio::test]
@@ -814,7 +949,7 @@ mod tests {
         registry.register(SlowTool { secs: 0 });
         let (engine, mut rx, _p) = build(mock, registry, params(false, ThinkingMode::External, 5));
 
-        let id = engine.spawn_task("tarea".to_string());
+        let id = engine.spawn_task("tarea".to_string()).await;
         let (_, result, corr) = next_result(&mut rx).await;
         assert_eq!(result, "resultado tras la tool");
         assert_eq!(corr, id);
@@ -849,7 +984,7 @@ mod tests {
             proactive_tx,
             params(true, ThinkingMode::External, 3),
         );
-        engine.spawn_task("tarea".to_string());
+        engine.spawn_task("tarea".to_string()).await;
 
         let mut saw_plan = false;
         while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await
@@ -867,5 +1002,222 @@ mod tests {
         assert!(saw_plan, "reasoning-only plan must emit a Thinking event");
         let (_, result, _) = next_result(&mut rx).await;
         assert_eq!(result, "final");
+    }
+
+    // ── Durable ledger instrumentation (issue #8) ─────────────────────────
+
+    async fn ledger_engine(
+        mock: MockProvider,
+        params: DeepWorkerParams,
+    ) -> (
+        Arc<DeepWorkerEngine>,
+        mpsc::Receiver<ProactiveEvent>,
+        Arc<MockProvider>,
+        seneschal_common::db::Database,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            seneschal_common::db::Database::new(dir.path().join("worker.sqlite").to_str().unwrap())
+                .await
+                .unwrap();
+        let (engine, mut rx, provider) = build(mock, ToolRegistry::new(), params);
+        engine.set_delegation_context(seneschal_common::db::DelegationContext::new(
+            db.clone(),
+            "chat-session",
+            "/work",
+        ));
+        // Re-wrap with a fresh channel to observe results reliably.
+        let _ = &mut rx;
+        (engine, rx, provider, db, dir)
+    }
+
+    #[tokio::test]
+    async fn spawn_persists_running_before_provider_call() {
+        let (engine, _rx, _provider, db, _dir) = ledger_engine(
+            MockProvider::new(vec![MockResponse::Hang]),
+            params(false, ThinkingMode::External, 5),
+        )
+        .await;
+        let id = engine
+            .spawn_task_checked("tarea persistida".to_string())
+            .await
+            .unwrap();
+
+        let row = db.get_delegation(&id).await.unwrap().expect("row exists");
+        assert_eq!(row.status, seneschal_common::db::DelegationStatus::Running);
+        // The row was written by `spawn_task_checked` before it returned; the
+        // spawned Tokio task may already have started, which is fine.
+        assert!(row.result.is_none());
+        engine.cancel_all().await;
+    }
+
+    #[tokio::test]
+    async fn result_is_pending_delivery_before_agent_result() {
+        let (engine, mut rx, _provider, db, _dir) = ledger_engine(
+            MockProvider::new(vec![MockResponse::text("respuesta final")]),
+            params(false, ThinkingMode::External, 3),
+        )
+        .await;
+        let id = engine
+            .spawn_task_checked("tarea".to_string())
+            .await
+            .unwrap();
+        let (_, result, corr) = next_result(&mut rx).await;
+        assert_eq!(corr, id);
+        assert_eq!(result, "respuesta final");
+
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::CompletedPendingDelivery
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::Pending
+        );
+        assert_eq!(row.result.as_deref(), Some("respuesta final"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_finish_emits_once() {
+        let (engine, mut rx, _provider, db, _dir) = ledger_engine(
+            MockProvider::new(vec![MockResponse::text("una vez")]),
+            params(false, ThinkingMode::External, 3),
+        )
+        .await;
+        let id = engine
+            .spawn_task_checked("tarea".to_string())
+            .await
+            .unwrap();
+        let (_, first, _) = next_result(&mut rx).await;
+        assert_eq!(first, "una vez");
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::CompletedPendingDelivery
+        );
+
+        // A late/duplicate finish hits the ledger's terminal row and must not
+        // emit a second AgentResult.
+        engine.run_task(id.clone(), "tarea".to_string()).await;
+        let duplicate = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
+        assert!(duplicate.is_err(), "duplicate AgentResult emitted");
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(row.result.as_deref(), Some("una vez"));
+    }
+
+    #[tokio::test]
+    async fn cancel_persists_before_token() {
+        let (engine, _rx, _provider, db, _dir) = ledger_engine(
+            MockProvider::new(vec![MockResponse::Hang]),
+            params(false, ThinkingMode::External, 5),
+        )
+        .await;
+        let id = engine
+            .spawn_task_checked("tarea cancelable".to_string())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while engine.active_count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let n = engine.cancel_all().await;
+        assert_eq!(n, 1);
+        // Cancellation is durable before the runtime token gets a chance to
+        // finish the task and announce.
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::Cancelled
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::NotRequired
+        );
+    }
+
+    #[test]
+    fn worker_failure_classification_is_prefix_exact() {
+        assert!(is_worker_failure("Deep worker error: boom"));
+        assert!(is_worker_failure("Deep worker timeout: too slow"));
+        assert!(!is_worker_failure("Deep worker completó el análisis"));
+        assert!(!is_worker_failure("El Deep worker terminó bien"));
+    }
+
+    /// `cancel_all` persists `Cancelled` before cancelling the token, so the
+    /// task's own finish sees an already-terminal row. It must still emit one
+    /// terminal runtime event (and no voice announcement).
+    #[tokio::test]
+    async fn ledger_cancellation_emits_terminal_event_without_announcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            seneschal_common::db::Database::new(dir.path().join("worker.sqlite").to_str().unwrap())
+                .await
+                .unwrap();
+        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![MockResponse::Hang]));
+        let tools = Arc::new(Mutex::new(ToolRegistry::new()));
+        let (proactive_tx, mut proactive_rx) = mpsc::channel::<ProactiveEvent>(8);
+        let (engine, mut event_rx) = DeepWorkerEngine::new(
+            provider,
+            tools,
+            proactive_tx,
+            params(false, ThinkingMode::External, 5),
+        );
+        engine.set_delegation_context(seneschal_common::db::DelegationContext::new(
+            db.clone(),
+            "chat-session",
+            "/work",
+        ));
+
+        let id = engine
+            .spawn_task_checked("tarea cancelable".to_string())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while engine.active_count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.cancel_all().await, 1);
+
+        let mut saw_cancelled = false;
+        let mut saw_other_terminal = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some(WorkerEvent::Cancelled { task_id })) => {
+                    assert_eq!(task_id, id);
+                    saw_cancelled = true;
+                }
+                Ok(Some(WorkerEvent::Done { .. } | WorkerEvent::Failed { .. })) => {
+                    saw_other_terminal = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(saw_cancelled, "missing terminal Cancelled event");
+        assert!(
+            !saw_other_terminal,
+            "cancellation must not emit Done/Failed"
+        );
+
+        let announcement =
+            tokio::time::timeout(Duration::from_millis(200), proactive_rx.recv()).await;
+        assert!(
+            announcement.is_err(),
+            "a cancelled ledger task must not announce a result"
+        );
+
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::Cancelled
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::NotRequired
+        );
     }
 }

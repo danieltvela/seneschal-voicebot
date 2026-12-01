@@ -235,3 +235,53 @@ The main pipeline loop drains this channel and injects results as LLM context or
 5. If acp_warmup → spawn prewarm task
 6. If keepalive → spawn AcpKeepAliveDaemon
 ```
+
+## Durable delegation ledger (issue #8)
+
+Every delegated task is persisted in SQLite (`delegated_tasks`, migration owned
+by `crates/seneschal-common/src/db/delegations.rs`) **before** work is
+dispatched:
+
+- `delegation_id` is also the real result's `correlation_id`.
+- `owner_instance_id` is generated once per Seneschal process. Startup
+  reconciliation only touches rows owned by a previous process, so repeating
+  it in one process cannot interrupt live work.
+- States: `running`, `recovering`, `completed_pending_delivery`, `delivered`,
+  `interrupted`, `failed`, `cancelled`. Delivery state is separate
+  (`not_required`, `pending`, `in_flight`, `delivered`).
+- Terminal writes are first-result-wins compare-and-swap updates; a duplicate
+  completion returns "already recorded" and never emits a second event.
+- A voice-facing result is persisted with `delivery_status=pending` before the
+  `AgentResult` event. The main loop atomically claims it
+  (`pending -> in_flight`) before handing the notification to the pipeline, and
+  `llm_task` acknowledges it (`in_flight -> delivered`) only after accepting the
+  frame. The frame carries the delegation id as its idempotency key. If the
+  process dies between claim and acknowledgement, startup resets the row to
+  `pending`, so an unconfirmed handoff is retried instead of lost. Failed
+  lookups/claims/sends requeue or release the claim rather than dropping it.
+- `AnnouncementWindow` deduplicates queued delegation IDs and preserves
+  durable pending announcements across barge-in/`interrupt()`.
+- Nested agent calls are recorded as `nested_agent` with
+  `delivery_status=not_required`; their result is consumed by the live parent
+  and is never announced independently.
+
+### Recovery matrix at startup
+
+| Persisted row | Action |
+|---|---|
+| Terminal with `delivery_status=pending` | Queue the stored result once; no backend call |
+| Terminal with `delivery_status=in_flight` | Reset to `pending`, then queue the stored result once |
+| Previous-owner deep worker / nested | `interrupted` (outcome unknown); never respawn |
+| Previous-owner CLI/visible/OpenCode/Hermes | `interrupted`; objective never replayed |
+| Previous-owner ACP with session + original prompt id | `recovering`; only the `session/resume` handshake is bounded, then the shared collector continues through the normal result path (real proactive channel, permission gate, session events, shared writer). The ledger stays `recovering` until the original request answers |
+| ACP resume unsupported, missing backend, handshake timeout or ambiguous sibling prompts | `interrupted` |
+| Verified ACP unknown session (`-32002`) | `failed` |
+| Original ACP request cancelled | `cancelled`; never resumed |
+| Recovered ACP transport lost before the terminal response | `failed` without a fabricated result/announcement |
+
+ACP pre-warm and keep-alive are started only after reconciliation, and both
+refuse a session that is busy or waiting for input, so warm-up traffic can
+never be appended to a recovered prompt's result.
+
+`session/load` and restored history are never treated as proof that an
+in-flight prompt completed. No recovery path resubmits the objective.

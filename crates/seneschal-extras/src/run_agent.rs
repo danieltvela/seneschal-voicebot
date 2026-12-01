@@ -1,6 +1,7 @@
 // Imports used only in test code (AcpWriter was extracted to common).
 // Suppress warnings in non-test builds.
 #![cfg_attr(not(test), allow(unused_imports))]
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -18,9 +19,12 @@ use seneschal_agents::{
     AcpSessionManager, AgentConfig, HttpAgentTransport, OpenCodeHttpTransport, SessionEvent,
     SessionEventTx,
 };
+use seneschal_common::db::delegations::{DelegationContext, DelegationKind, NewDelegation};
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::permission::PermissionGate;
 use seneschal_common::tools::Tool;
+
+use crate::delegation_recovery::RecoveryProbe;
 
 // Re-imported for test code (AcpWriter was extracted to common)
 use seneschal_common::acp_writer::{jsonrpc_notification, jsonrpc_request, parse_jsonrpc};
@@ -138,6 +142,8 @@ pub struct RunAgentTool {
     tool_description: String,
     /// Resolved task parameter description (config.task_description or built-in fallback).
     task_description: String,
+    /// Optional durable delegation ledger (issue #8).
+    delegation: Option<DelegationContext>,
 }
 
 impl RunAgentTool {
@@ -171,9 +177,144 @@ impl RunAgentTool {
             tool_name: OnceLock::new(),
             tool_description,
             task_description,
+            delegation: None,
         }
     }
 
+    /// Attach the durable delegation ledger (issue #8). Every top-level mode
+    /// persists `Running` before dispatch and its terminal outcome before the
+    /// proactive `AgentResult`.
+    pub fn with_delegation_context(mut self, context: DelegationContext) -> Self {
+        self.delegation = Some(context);
+        self
+    }
+
+    fn delegation_kind(&self) -> DelegationKind {
+        match self.config.mode.as_str() {
+            "acp" => DelegationKind::Acp,
+            "remote"
+                if self
+                    .opencode_transport
+                    .as_ref()
+                    .map(|t| t.is_hermes())
+                    .unwrap_or(false) =>
+            {
+                DelegationKind::Hermes
+            }
+            "remote" => DelegationKind::Opencode,
+            "visible" => DelegationKind::Visible,
+            _ => DelegationKind::Cli,
+        }
+    }
+
+    async fn start_top_level_delegation(
+        &self,
+        delegation_id: &str,
+        objective: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(ctx) = &self.delegation {
+            let new = NewDelegation::voice(
+                delegation_id,
+                self.config.name.clone(),
+                self.delegation_kind(),
+                ctx,
+                objective,
+            );
+            ctx.ledger.start_delegation(&new).await?;
+        }
+        Ok(())
+    }
+
+    /// Persist a nested (non-announcing) outcome. Consumed by a live parent.
+    async fn persist_nested_outcome(&self, delegation_id: &str, result: &str) {
+        persist_nested_for(self.delegation.as_ref(), delegation_id, result).await
+    }
+}
+
+async fn persist_terminal_for(
+    context: Option<&DelegationContext>,
+    delegation_id: &str,
+    result: &str,
+) -> bool {
+    let Some(ctx) = context else {
+        return true;
+    };
+    let cancelled = result == "[Tarea cancelada.]";
+    let outcome = if cancelled {
+        ctx.ledger
+            .cancel_delegation(delegation_id, "agent task cancelled")
+            .await
+    } else if is_agent_error_result(result) {
+        ctx.ledger
+            .fail_delegation(delegation_id, result, Some(result))
+            .await
+    } else {
+        ctx.ledger.complete_delegation(delegation_id, result).await
+    };
+    match outcome {
+        Ok(true) => true,
+        Ok(false) if cancelled => {
+            // `cancel()` persists `Cancelled` before cancelling the runtime
+            // token, so the collector's own cancellation write is an expected
+            // no-op. Reload the row: when it really is Cancelled, authorize
+            // the caller's single terminal AgentResult (the main loop emits
+            // the task event and skips the announcement because delivery is
+            // `not_required`). Genuine duplicate completions stay suppressed.
+            match ctx.ledger.get_delegation(delegation_id).await {
+                Ok(Some(row))
+                    if row.status == seneschal_common::db::DelegationStatus::Cancelled =>
+                {
+                    true
+                }
+                Ok(_) => false,
+                Err(e) => {
+                    warn!(
+                        target: "agent",
+                        "failed to reload cancelled delegation {delegation_id}: {e}"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(false) => false,
+        Err(e) => {
+            warn!(
+                target: "agent",
+                "failed to persist terminal delegation outcome for {delegation_id}: {e}"
+            );
+            false
+        }
+    }
+}
+
+async fn persist_nested_for(
+    context: Option<&DelegationContext>,
+    delegation_id: &str,
+    result: &str,
+) {
+    let Some(ctx) = context else {
+        return;
+    };
+    let outcome = if result == "[Tarea cancelada.]" {
+        ctx.ledger
+            .cancel_delegation(delegation_id, "nested task cancelled")
+            .await
+    } else if is_agent_error_result(result) {
+        ctx.ledger
+            .fail_delegation(delegation_id, result, None)
+            .await
+    } else {
+        ctx.ledger.complete_delegation(delegation_id, result).await
+    };
+    if let Err(e) = outcome {
+        warn!(
+            target: "agent",
+            "failed to persist nested delegation outcome for {delegation_id}: {e}"
+        );
+    }
+}
+
+impl RunAgentTool {
     /// Attach the shared permission gate. When set, the gate cancels any
     /// pending permission slots for the task's scope at the end of every
     /// ACP prompt (so a finishing turn never leaves a permission hanging).
@@ -228,6 +369,16 @@ impl RunAgentTool {
         let keys: Vec<String> = self.task_map.iter().map(|e| e.key().clone()).collect();
         if keys.len() == 1 {
             let task_id = keys[0].clone();
+            // Persist cancellation before requesting runtime cancellation. If
+            // this fails, do not claim a durable cancellation we cannot keep.
+            if let Some(ctx) = &self.delegation
+                && let Err(e) = ctx
+                    .ledger
+                    .cancel_delegation(&task_id, "cancelled by user")
+                    .await
+            {
+                return format!("Error: no se pudo persistir la cancelación: {e}");
+            }
             if let Some((_k, active)) = self.task_map.remove(&task_id) {
                 active.cancel_handle.cancel();
             }
@@ -340,12 +491,31 @@ impl RunAgentTool {
     /// runs the delegation to completion and returns the final result, so
     /// the worker loop can keep reasoning over it.
     pub async fn run_await(&self, task: String, cancel: CancellationToken) -> String {
-        match self.config.mode.as_str() {
+        let delegation_id = Uuid::new_v4().to_string();
+        if let Some(ctx) = &self.delegation {
+            let new = NewDelegation::voice(
+                delegation_id.clone(),
+                self.config.name.clone(),
+                self.delegation_kind(),
+                ctx,
+                task.clone(),
+            )
+            .nested();
+            if let Err(e) = ctx.ledger.start_delegation(&new).await {
+                return format!("Agent error: no se pudo registrar la delegación anidada: {e}");
+            }
+        }
+        let result = match self.config.mode.as_str() {
             "remote" => self.run_remote_await(task, cancel).await,
-            "acp" => self.run_acp_await(task, cancel).await,
+            "acp" => {
+                self.run_acp_await_with_id(task, cancel, delegation_id.clone())
+                    .await
+            }
             "visible" => self.run_visible_await(task, cancel).await,
             _ => self.run_cli_await(task, cancel).await,
-        }
+        };
+        self.persist_nested_outcome(&delegation_id, &result).await;
+        result
     }
     /// OpenCode remote mode (voice path): fire-and-forget + proactive result.
     async fn run_remote_opencode(
@@ -353,9 +523,15 @@ impl RunAgentTool {
         transport: Arc<OpenCodeHttpTransport>,
         task: String,
     ) -> String {
+        let delegation_id = Uuid::new_v4().to_string();
+        if let Err(e) = self.start_top_level_delegation(&delegation_id, &task).await {
+            return format!("Error: no se pudo registrar la delegación: {e}");
+        }
         let query = build_agent_query(&task, &self.config.prompt);
         let proactive_tx = self.proactive_tx.clone();
         let agent_name = self.config.name.clone();
+        let delegation = self.delegation.clone();
+        let result_id = delegation_id.clone();
 
         tokio::spawn(async move {
             info!(target: "opencode", "RunAgentTool(remote): task started: {:?}", task);
@@ -367,12 +543,15 @@ impl RunAgentTool {
                 agent_name,
             )
             .await;
+            if !persist_terminal_for(delegation.as_ref(), &result_id, &result).await {
+                return;
+            }
             if proactive_tx
                 .send(ProactiveEvent::AgentResult {
                     task,
                     result,
                     tool_call_id: None,
-                    correlation_id: String::new(),
+                    correlation_id: result_id,
                 })
                 .await
                 .is_err()
@@ -383,16 +562,24 @@ impl RunAgentTool {
             }
         });
 
-        "[Tarea delegada al agente remoto. El resultado llegará en breve.]".to_string()
+        format!(
+            "[Tarea delegada al agente remoto ({delegation_id}). El resultado llegará en breve.]"
+        )
     }
 
     /// Hermes remote mode (voice path): fire-and-forget + proactive result.
     /// Submits via the Hermes protocol (POST /v1/runs, per-run events,
     /// cancel via POST /v1/runs/{id}/stop).
     async fn run_remote_hermes(&self, transport: Arc<HttpAgentTransport>, task: String) -> String {
+        let delegation_id = Uuid::new_v4().to_string();
+        if let Err(e) = self.start_top_level_delegation(&delegation_id, &task).await {
+            return format!("Error: no se pudo registrar la delegación: {e}");
+        }
         let query = build_agent_query(&task, &self.config.prompt);
         let proactive_tx = self.proactive_tx.clone();
         let agent_name = self.config.name.clone();
+        let delegation = self.delegation.clone();
+        let result_id = delegation_id.clone();
         tokio::spawn(async move {
             info!(target: "hermes", "RunAgentTool(hermes): task started: {:?}", task);
             let result = hermes_prompt_core(
@@ -403,12 +590,15 @@ impl RunAgentTool {
                 agent_name,
             )
             .await;
+            if !persist_terminal_for(delegation.as_ref(), &result_id, &result).await {
+                return;
+            }
             if proactive_tx
                 .send(ProactiveEvent::AgentResult {
                     task,
                     result,
                     tool_call_id: None,
-                    correlation_id: String::new(),
+                    correlation_id: result_id,
                 })
                 .await
                 .is_err()
@@ -419,7 +609,9 @@ impl RunAgentTool {
             }
         });
 
-        "[Tarea delegada al agente remoto (Hermes). El resultado llegará en breve.]".to_string()
+        format!(
+            "[Tarea delegada al agente remoto (Hermes, {delegation_id}). El resultado llegará en breve.]"
+        )
     }
 
     /// Visible mode (voice path): fire-and-forget + proactive result.
@@ -428,14 +620,20 @@ impl RunAgentTool {
             Some(c) => c.clone(),
             None => return "Error: Visible agent command not configured.".to_string(),
         };
-        let query = build_agent_query(&task, &self.config.prompt);
-        let proactive_tx = self.proactive_tx.clone();
         let visible_mgr = match &self.visible_manager {
             Some(m) => Arc::clone(m),
             None => return "Error: Visible session manager not configured.".to_string(),
         };
+        let delegation_id = Uuid::new_v4().to_string();
+        if let Err(e) = self.start_top_level_delegation(&delegation_id, &task).await {
+            return format!("Error: no se pudo registrar la delegación: {e}");
+        }
+        let query = build_agent_query(&task, &self.config.prompt);
+        let proactive_tx = self.proactive_tx.clone();
         let agent_name = self.config.name.clone();
         let session_dir = self.session_dir.clone();
+        let delegation = self.delegation.clone();
+        let result_id = delegation_id.clone();
 
         let handle = tokio::runtime::Handle::current();
 
@@ -443,12 +641,20 @@ impl RunAgentTool {
             info!(target: "agent", "RunAgentTool(visible): task started: {:?}", task);
             let result =
                 visible_task_core(&visible_mgr, &agent_name, &command, &session_dir, &query);
+            let persisted = handle.block_on(persist_terminal_for(
+                delegation.as_ref(),
+                &result_id,
+                &result,
+            ));
+            if !persisted {
+                return;
+            }
             if handle
                 .block_on(proactive_tx.send(ProactiveEvent::AgentResult {
                     task,
                     result,
                     tool_call_id: None,
-                    correlation_id: String::new(),
+                    correlation_id: result_id,
                 }))
                 .is_err()
             {
@@ -458,7 +664,9 @@ impl RunAgentTool {
             }
         });
 
-        "[Tarea delegada al agente visible. El resultado llegará en breve.]".to_string()
+        format!(
+            "[Tarea delegada al agente visible ({delegation_id}). El resultado llegará en breve.]"
+        )
     }
 
     /// CLI mode: spawn agent as one-shot subprocess, deliver result proactively.
@@ -467,19 +675,28 @@ impl RunAgentTool {
             Some(c) => c.clone(),
             None => return "Error: CLI agent command not configured.".to_string(),
         };
+        let delegation_id = Uuid::new_v4().to_string();
+        if let Err(e) = self.start_top_level_delegation(&delegation_id, &task).await {
+            return format!("Error: no se pudo registrar la delegación: {e}");
+        }
         let query = build_agent_query(&task, &self.config.prompt);
         let proactive_tx = self.proactive_tx.clone();
+        let delegation = self.delegation.clone();
+        let result_id = delegation_id.clone();
 
         tokio::spawn(async move {
             info!("RunAgentTool(cli): task started: {:?}", task);
             let result = call_agent(command, query).await;
             info!("RunAgentTool(cli): task complete ({} chars)", result.len());
+            if !persist_terminal_for(delegation.as_ref(), &result_id, &result).await {
+                return;
+            }
             if proactive_tx
                 .send(ProactiveEvent::AgentResult {
                     task,
                     result,
                     tool_call_id: None,
-                    correlation_id: String::new(),
+                    correlation_id: result_id,
                 })
                 .await
                 .is_err()
@@ -490,12 +707,15 @@ impl RunAgentTool {
             }
         });
 
-        "[Tarea delegada al agente. El resultado llegará en breve.]".to_string()
+        format!("[Tarea delegada al agente ({delegation_id}). El resultado llegará en breve.]")
     }
 
     /// ACP mode: spawn a new ACP process per task, deliver result proactively.
     async fn run_acp(&self, task: String) -> String {
         let task_id = Uuid::new_v4().to_string();
+        if let Err(e) = self.start_top_level_delegation(&task_id, &task).await {
+            return format!("Error: no se pudo registrar la delegación: {e}");
+        }
         let task_id_return = task_id.clone();
         info!(target: "agent", "RunAgentTool(acp): task started: {:?} (id={})", task, task_id);
 
@@ -504,6 +724,7 @@ impl RunAgentTool {
         let permission_gate = self.permission_gate.clone();
         let task_map = Arc::clone(&self.task_map);
         let proactive_tx = self.proactive_tx.clone();
+        let delegation = self.delegation.clone();
         let task_c = task.clone();
         let task_id_c = task_id.clone();
 
@@ -515,10 +736,14 @@ impl RunAgentTool {
                 Some(task_map),
                 proactive_tx.clone(),
                 task_id_c,
+                delegation.clone(),
                 task_c,
                 CancellationToken::new(),
             )
             .await;
+            if !persist_terminal_for(delegation.as_ref(), &task_id, &result).await {
+                return;
+            }
             if proactive_tx
                 .send(ProactiveEvent::AgentResult {
                     task,
@@ -545,6 +770,15 @@ impl RunAgentTool {
     /// but RETURNS the final result instead of announcing it proactively.
     pub async fn run_acp_await(&self, task: String, cancel: CancellationToken) -> String {
         let task_id = Uuid::new_v4().to_string();
+        self.run_acp_await_with_id(task, cancel, task_id).await
+    }
+
+    async fn run_acp_await_with_id(
+        &self,
+        task: String,
+        cancel: CancellationToken,
+        task_id: String,
+    ) -> String {
         info!(target: "agent", "RunAgentTool(acp/await): task started: {:?} (id={})", task, task_id);
         acp_task_core(
             self.config.clone(),
@@ -553,6 +787,7 @@ impl RunAgentTool {
             Some(Arc::clone(&self.task_map)),
             self.proactive_tx.clone(),
             task_id,
+            self.delegation.clone(),
             task,
             cancel,
         )
@@ -860,8 +1095,271 @@ fn visible_task_core(
     result
 }
 
-/// Build the prompt sent to the agent.
+// ── ACP recovery (issue #8) ───────────────────────────────────────────────────
+
+/// Reattach to a previous-owner ACP request and start collecting its original
+/// terminal response through the shared collector. Never sends `session/new`,
+/// `session/load`, or another `session/prompt`.
 ///
+/// Only the initialize/resume handshake is bounded by `timeout`. The original
+/// prompt may legitimately run for minutes (or wait for a permission), so the
+/// collection is spawned as a normal task that keeps the session `Busy` and
+/// pushes its result through the regular `ProactiveEvent::AgentResult` path.
+/// The ledger stays `Recovering` until that collector persists a terminal
+/// outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn recover_acp_delegation(
+    config: AgentConfig,
+    manager: Arc<AcpSessionManager>,
+    record: &seneschal_common::db::DelegationRecord,
+    timeout: std::time::Duration,
+    proactive_tx: mpsc::Sender<ProactiveEvent>,
+    permission_gate: Option<Arc<PermissionGate>>,
+    ledger: Option<seneschal_common::db::Database>,
+) -> RecoveryProbe {
+    use seneschal_common::acp_writer::AcpResumeError;
+
+    let Some(external_session) = record.external_session_id.as_deref() else {
+        return RecoveryProbe::Unsupported {
+            reason: "ACP recovery: missing external session id".to_string(),
+        };
+    };
+    let Some(request_id) = record
+        .external_request_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return RecoveryProbe::Unsupported {
+            reason: "ACP recovery: missing or invalid original prompt request id".to_string(),
+        };
+    };
+
+    let entry = match tokio::time::timeout(
+        timeout,
+        manager.resume_session(&config, external_session, &record.working_directory),
+    )
+    .await
+    {
+        Err(_) => {
+            return RecoveryProbe::Unsupported {
+                reason: format!(
+                    "ACP recovery timed out after {}s during initialize/resume",
+                    timeout.as_secs()
+                ),
+            };
+        }
+        Ok(Ok(entry)) => entry,
+        Ok(Err(e)) => {
+            if let Some(resume) = e.downcast_ref::<AcpResumeError>() {
+                return if resume.unknown_session {
+                    RecoveryProbe::UnknownSession {
+                        error: resume.message.clone(),
+                    }
+                } else {
+                    RecoveryProbe::Unsupported {
+                        reason: resume.message.clone(),
+                    }
+                };
+            }
+            return RecoveryProbe::Unsupported {
+                reason: format!("ACP resume failed: {e}"),
+            };
+        }
+    };
+
+    // The recovered session is actively collecting the original request. Mark
+    // it busy before spawning so prewarm/keep-alive refuse it (finding: warm-up
+    // traffic must never enter the recovered prompt's collector).
+    manager.mark_session_busy(&config.name);
+    manager.add_task(&config.name, &record.delegation_id);
+
+    let task_id = record.delegation_id.clone();
+    let objective = record.objective.clone();
+    let agent_name = config.name.clone();
+    let entry_for_collect = entry.clone();
+    let manager_for_collect = Arc::clone(&manager);
+    let ledger_for_collect = ledger;
+    let session_event_tx = manager.event_sender();
+
+    // Detached collection: this is the same collector the live ACP path uses,
+    // with the real proactive channel, permission gate, shared writer and
+    // session events. It owns the terminal ledger transition.
+    tokio::spawn(async move {
+        let pending = {
+            let mut buffer = entry_for_collect.pending_inbound.lock().await;
+            buffer.drain(..).collect::<VecDeque<_>>()
+        };
+        let mut rx = entry_for_collect.inbound_rx.lock().await;
+        let outcome = collect_acp_response_outcome(
+            Some(Arc::clone(&entry_for_collect.writer)),
+            &mut rx,
+            proactive_tx.clone(),
+            entry_for_collect.session_id.clone(),
+            request_id,
+            CancellationToken::new(),
+            task_id.clone(),
+            agent_name.clone(),
+            session_event_tx,
+            Some(Arc::clone(&manager_for_collect)),
+            pending,
+        )
+        .await;
+        drop(rx);
+
+        // Same end-of-task cleanup as the normal ACP path.
+        if let Some(gate) = &permission_gate {
+            let cancelled = gate.cancel_scope(&task_id);
+            if cancelled > 0 {
+                info!(
+                    target: "acp",
+                    "Cancelled {cancelled} dangling permission(s) at end of recovered task={task_id}",
+                );
+            }
+        }
+        manager_for_collect.remove_task(&agent_name, &task_id);
+        if !manager_for_collect.has_tasks(&agent_name) {
+            manager_for_collect.mark_session_idle(&agent_name);
+        }
+
+        let cancelled =
+            outcome.explicitly_cancelled || outcome.stop_reason.as_deref() == Some("cancelled");
+        let result = if cancelled {
+            "[Tarea cancelada.]".to_string()
+        } else if outcome.transport_lost {
+            "ACP error: transport closed before terminal response".to_string()
+        } else {
+            outcome.text
+        };
+
+        let accepted = match ledger_for_collect {
+            None => true,
+            Some(ledger) => {
+                let persisted = if cancelled {
+                    ledger
+                        .cancel_delegation(&task_id, "ACP original request was cancelled")
+                        .await
+                } else if outcome.transport_lost {
+                    // Outcome unknown: never announce a manufactured result.
+                    manager_for_collect.close_session(&entry_for_collect.session_id);
+                    ledger.fail_delegation(&task_id, &result, None).await
+                } else if is_agent_error_result(&result) {
+                    ledger
+                        .fail_delegation(&task_id, &result, Some(&result))
+                        .await
+                } else {
+                    ledger.complete_delegation(&task_id, &result).await
+                };
+                match persisted {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        warn!(
+                            target: "delegation",
+                            "failed to persist recovered ACP outcome for {task_id}: {e}"
+                        );
+                        false
+                    }
+                }
+            }
+        };
+
+        if !accepted {
+            info!(
+                target: "delegation",
+                "recovered ACP request {task_id} produced no new terminal outcome; not announcing"
+            );
+            return;
+        }
+
+        if proactive_tx
+            .send(ProactiveEvent::AgentResult {
+                task: objective,
+                result,
+                tool_call_id: None,
+                correlation_id: task_id,
+            })
+            .await
+            .is_err()
+        {
+            warn!(
+                target: "delegation",
+                "recovered ACP result could not be delivered: main loop channel closed"
+            );
+        }
+    });
+
+    RecoveryProbe::Reattached
+}
+
+/// Production recovery backend over the configured ACP agents.
+pub struct AcpRecoveryBackend {
+    manager: Arc<AcpSessionManager>,
+    configs: std::collections::HashMap<String, AgentConfig>,
+    timeout: std::time::Duration,
+    proactive_tx: mpsc::Sender<ProactiveEvent>,
+    permission_gate: Option<Arc<PermissionGate>>,
+    ledger: Option<seneschal_common::db::Database>,
+}
+
+impl AcpRecoveryBackend {
+    pub fn new(
+        manager: Arc<AcpSessionManager>,
+        configs: impl IntoIterator<Item = AgentConfig>,
+        proactive_tx: mpsc::Sender<ProactiveEvent>,
+    ) -> Self {
+        Self {
+            manager,
+            configs: configs.into_iter().map(|c| (c.name.clone(), c)).collect(),
+            timeout: crate::delegation_recovery::DEFAULT_RECOVERY_TIMEOUT,
+            proactive_tx,
+            permission_gate: None,
+            ledger: None,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_permission_gate(mut self, gate: Arc<PermissionGate>) -> Self {
+        self.permission_gate = Some(gate);
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: seneschal_common::db::Database) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+}
+
+#[async_trait]
+impl crate::delegation_recovery::RecoveryBackend for AcpRecoveryBackend {
+    async fn recover(
+        &self,
+        record: &seneschal_common::db::DelegationRecord,
+    ) -> crate::delegation_recovery::RecoveryProbe {
+        let Some(config) = self.configs.get(&record.backend) else {
+            return crate::delegation_recovery::RecoveryProbe::Unsupported {
+                reason: format!(
+                    "ACP recovery: backend '{}' is no longer configured",
+                    record.backend
+                ),
+            };
+        };
+        recover_acp_delegation(
+            config.clone(),
+            Arc::clone(&self.manager),
+            record,
+            self.timeout,
+            self.proactive_tx.clone(),
+            self.permission_gate.clone(),
+            self.ledger.clone(),
+        )
+        .await
+    }
+}
+
+/// Build the prompt sent to the agent.
 /// Prepends the agent's own prompt (role, capabilities, style) when available
 /// so the agent knows how to behave, followed by the delegated task.
 fn build_agent_query(task: &str, prompt: &str) -> String {
@@ -878,6 +1376,33 @@ fn parse_task(args: &str) -> String {
         .ok()
         .and_then(|v| v["task"].as_str().map(String::from))
         .unwrap_or_else(|| args.to_string())
+}
+
+/// Stable classification shared by ledger persistence and the main loop.
+/// Structured outcomes are preferred where available; this is the edge
+/// conversion for subprocess/transport errors that only exist as text.
+pub fn is_agent_error_result(result: &str) -> bool {
+    const ERROR_PREFIXES: &[&str] = &[
+        "ACP error:",
+        "ACP spawn error:",
+        "ACP init error:",
+        "ACP send error:",
+        "ACP persistence error:",
+        "ACP session error:",
+        "Agent error:",
+        "Deep worker error:",
+        "Deep worker timeout",
+        "Hermes error:",
+        "Hermes internal error:",
+        "Visible session error:",
+        "Visible agent send error:",
+        "OpenCode session error:",
+        "OpenCode error:",
+        "OpenCode internal error:",
+    ];
+    ERROR_PREFIXES
+        .iter()
+        .any(|prefix| result.starts_with(prefix))
 }
 // ── AcpWriter (moved to seneschal-common, re-exported for compat) ──────────
 pub use seneschal_common::acp_writer::AcpWriter;
@@ -976,6 +1501,7 @@ async fn acp_task_core(
     task_map: Option<Arc<DashMap<String, ActiveTask>>>,
     proactive_tx: mpsc::Sender<ProactiveEvent>,
     task_id: String,
+    delegation: Option<DelegationContext>,
     task: String,
     cancel: CancellationToken,
 ) -> String {
@@ -1022,6 +1548,18 @@ async fn acp_task_core(
         true
     };
 
+    // Persist the external session id as soon as it is known, before the
+    // prompt write. A crash after this point is recoverable as an ACP row.
+    if let Some(ctx) = &delegation
+        && let Err(e) = ctx
+            .ledger
+            .attach_external_ids(&task_id, Some(&session_id), None)
+            .await
+    {
+        warn!(target: "agent", "failed to persist ACP session id for {task_id}: {e}");
+        return format!("ACP persistence error: {e}");
+    }
+
     // ── Announce the task to the UI (task-level identity) ───────────
     if let Some(tx) = &session_event_tx {
         let _ = tx.try_send(SessionEvent::TaskStarted {
@@ -1045,22 +1583,33 @@ async fn acp_task_core(
         mgr.drain_pending_prewarm(&agent_name, drain_timeout).await;
     }
 
-    // ── Send prompt ───────────────────────────────────────────────────
-    let send_result = {
+    // ── Reserve and persist the prompt request id, then write the prompt ──
+    // A crash at any gap leaves the row without a complete request identity,
+    // which recovery maps to `Interrupted`; the objective is never replayed.
+    let prompt_request_id = {
         let mut w = writer_arc.lock().await;
-        w.send_prompt(&session_id, &query).await
-    };
-    let prompt_request_id = match send_result {
-        Ok(id) => id,
-        Err(e) => {
+        let request_id = w.reserve_request_id();
+        if let Some(ctx) = &delegation
+            && let Err(e) = ctx
+                .ledger
+                .attach_external_ids(&task_id, None, Some(&request_id.to_string()))
+                .await
+        {
             if let Some(ref mgr) = session_mgr {
                 mgr.mark_session_error(&agent_name);
                 mgr.remove_task(&agent_name, &task_id);
             }
-            let mut w = writer_arc.lock().await;
+            return format!("ACP persistence error: {e}");
+        }
+        if let Err(e) = w.send_prompt_with_id(request_id, &session_id, &query).await {
+            if let Some(ref mgr) = session_mgr {
+                mgr.mark_session_error(&agent_name);
+                mgr.remove_task(&agent_name, &task_id);
+            }
             let _ = w.kill().await;
             return format!("ACP send error: {e}");
         }
+        request_id
     };
 
     if let Some(ref tx) = session_event_tx {
@@ -1096,11 +1645,9 @@ async fn acp_task_core(
     }
 
     // ── Collect responses ─────────────────────────────────────────────
-    let acp_writer_for_collect: Arc<Mutex<Option<AcpWriter>>> = Arc::new(Mutex::new(None));
-
     let mut rx_guard = inbound_rx.lock().await;
-    let result = collect_acp_response(
-        Arc::clone(&acp_writer_for_collect),
+    let outcome = collect_acp_response_outcome(
+        Some(Arc::clone(&writer_arc)),
         &mut rx_guard,
         proactive_tx,
         session_id.clone(),
@@ -1110,8 +1657,17 @@ async fn acp_task_core(
         agent_name.clone(),
         session_event_tx.clone(),
         session_mgr.clone(),
+        VecDeque::new(),
     )
     .await;
+    let result =
+        if outcome.explicitly_cancelled || outcome.stop_reason.as_deref() == Some("cancelled") {
+            "[Tarea cancelada.]".to_string()
+        } else if outcome.transport_lost {
+            "ACP error: transport closed before terminal response".to_string()
+        } else {
+            outcome.text
+        };
     let latency_ms = latency_start.elapsed().as_millis();
     info!(target: "acp", latency_ms, task_id, "ACP round-trip complete");
     drop(rx_guard);
@@ -1161,13 +1717,40 @@ async fn acp_task_core(
     result
 }
 
+/// Structured terminal result of one ACP prompt collection.
+///
+/// Text alone is ambiguous: `"[Tarea cancelada.]"` is produced both by an
+/// explicit `session/cancel` and by transport loss, and a `stopReason`
+/// of `cancelled` is otherwise lost. Recovery persists an honest state from
+/// these fields instead of inferring from prefixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpCollectOutcome {
+    text: String,
+    stop_reason: Option<String>,
+    /// Our cancellation token fired (user/deep-worker cancellation).
+    explicitly_cancelled: bool,
+    /// The ACP transport closed before the original terminal response.
+    transport_lost: bool,
+}
+
+impl AcpCollectOutcome {
+    fn resumed(text: String, stop_reason: Option<String>) -> Self {
+        Self {
+            text,
+            stop_reason,
+            explicitly_cancelled: false,
+            transport_lost: false,
+        }
+    }
+}
+
 /// Drive the ACP inbound message loop for one task.
 ///
 /// Handles streaming session/update notifications, permission requests, and
 /// cancellation. Returns the accumulated text result or an error/cancel string.
 #[allow(clippy::too_many_arguments)]
-async fn collect_acp_response(
-    acp_writer: Arc<Mutex<Option<AcpWriter>>>,
+async fn collect_acp_response_outcome(
+    acp_writer: Option<Arc<Mutex<AcpWriter>>>,
     inbound_rx: &mut mpsc::Receiver<JsonRpcMessage>,
     proactive_tx: mpsc::Sender<ProactiveEvent>,
     session_id: String,
@@ -1177,7 +1760,8 @@ async fn collect_acp_response(
     agent_name: String,
     session_event_tx: Option<SessionEventTx>,
     session_mgr: Option<Arc<AcpSessionManager>>,
-) -> String {
+    mut pending: VecDeque<JsonRpcMessage>,
+) -> AcpCollectOutcome {
     let emit_log = |tx: &Option<SessionEventTx>, text: String| {
         if let Some(tx) = tx {
             let _ = tx.try_send(SessionEvent::AgentMessage {
@@ -1192,46 +1776,66 @@ async fn collect_acp_response(
     let mut progress: Vec<String> = Vec::new();
 
     loop {
-        let maybe_msg = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            msg = inbound_rx.recv() => msg,
+        // Replay messages that raced the session/resume handshake before
+        // reading live traffic. They belong to the original prompt and must
+        // not be dropped.
+        let maybe_msg = if let Some(msg) = pending.pop_front() {
+            Some(msg)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                msg = inbound_rx.recv() => msg,
+            }
         };
 
         match maybe_msg {
             None => {
-                // Cancel fired or channel closed — send cancel to the agent.
-                let mut guard = acp_writer.lock().await;
-                if let Some(w) = guard.as_mut() {
-                    let _ = w.send_cancel(prompt_request_id).await;
+                let explicitly_cancelled = cancel.is_cancelled();
+                // Cancel fired or channel closed — notify the agent only when
+                // we still have a writer.
+                if let Some(writer) = acp_writer.as_ref() {
+                    let mut guard = writer.lock().await;
+                    let _ = guard.send_cancel(prompt_request_id).await;
                 }
-                return "[Tarea cancelada.]".to_string();
+                return AcpCollectOutcome {
+                    text: "[Tarea cancelada.]".to_string(),
+                    stop_reason: None,
+                    explicitly_cancelled,
+                    transport_lost: !explicitly_cancelled,
+                };
             }
             // ── Response to our prompt request → task complete ─────────────
             Some(JsonRpcMessage::Response { id, result, error }) if id == prompt_request_id => {
                 if let Some(err) = error {
-                    return format!("ACP error: {}", err);
+                    return AcpCollectOutcome {
+                        text: format!("ACP error: {}", err),
+                        stop_reason: None,
+                        explicitly_cancelled: false,
+                        transport_lost: false,
+                    };
                 }
                 let stop_reason = result
                     .as_ref()
                     .and_then(|r| r["stopReason"].as_str())
-                    .unwrap_or("unknown");
+                    .unwrap_or("unknown")
+                    .to_string();
                 debug!(target: "acp", "Prompt complete, stopReason={}", stop_reason);
 
-                if accumulated_text.is_empty() && !progress.is_empty() {
-                    return format!("[Progreso: {}]", progress.join("; "));
-                }
-                if !accumulated_text.is_empty() && !progress.is_empty() {
-                    return format!(
+                let text = if accumulated_text.is_empty() && !progress.is_empty() {
+                    format!("[Progreso: {}]", progress.join("; "))
+                } else if !accumulated_text.is_empty() && !progress.is_empty() {
+                    format!(
                         "{}\n\n[Progreso: {}]",
                         accumulated_text.trim(),
                         progress.join("; ")
-                    );
-                }
-                if accumulated_text.is_empty() {
-                    return format!("[Agente terminó con stopReason={stop_reason}]");
-                }
-                return accumulated_text.trim().to_string();
+                    )
+                } else if accumulated_text.is_empty() {
+                    format!("[Agente terminó con stopReason={stop_reason}]")
+                } else {
+                    accumulated_text.trim().to_string()
+                };
+                return AcpCollectOutcome::resumed(text, Some(stop_reason));
             }
             // ── session/update notification → streaming content ───────────
             Some(JsonRpcMessage::Notification { method, params }) if method == "session/update" => {
@@ -1343,9 +1947,9 @@ async fn collect_acp_response(
                     serde_json::json!({"outcome": "selected", "optionId": outcome_option_id})
                 };
 
-                let mut guard = acp_writer.lock().await;
-                if let Some(w) = guard.as_mut() {
-                    let _ = w.send_response(id, result).await;
+                if let Some(writer) = acp_writer.as_ref() {
+                    let mut guard = writer.lock().await;
+                    let _ = guard.send_response(id, result).await;
                 }
             }
             // ── Unmatched response (different id) ─────────────────────────
@@ -1368,6 +1972,7 @@ mod tests {
 
     use super::*;
 
+    use crate::delegation_recovery::RecoveryProbe;
     use seneschal_agents::AgentConfig;
 
     fn test_agent_config(name: &str, mode: &str, command: Option<String>) -> AgentConfig {
@@ -1436,6 +2041,258 @@ mod tests {
         let tool = cli_tool("echo", tx);
         assert_eq!(tool.name(), "run_hermes");
         assert!(!tool.description().is_empty());
+    }
+
+    // ── ACP collector structured outcomes ─────────────────────────────────────
+
+    async fn collect_from(
+        rx: &mut mpsc::Receiver<JsonRpcMessage>,
+        cancel: CancellationToken,
+    ) -> AcpCollectOutcome {
+        let (proactive_tx, _proactive_rx) = mpsc::channel::<ProactiveEvent>(8);
+        collect_acp_response_outcome(
+            None,
+            rx,
+            proactive_tx,
+            "session-1".to_string(),
+            7,
+            cancel,
+            "delegation-1".to_string(),
+            "hermes".to_string(),
+            None,
+            None,
+            VecDeque::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn acp_collector_preserves_cancelled_stop_reason() {
+        let (tx, mut rx) = mpsc::channel::<JsonRpcMessage>(8);
+        tx.send(JsonRpcMessage::Notification {
+            method: "session/update".to_string(),
+            params: Some(serde_json::json!({
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "hola"}}
+            })),
+        })
+        .await
+        .unwrap();
+        tx.send(JsonRpcMessage::Response {
+            id: 7,
+            result: Some(serde_json::json!({"stopReason": "cancelled"})),
+            error: None,
+        })
+        .await
+        .unwrap();
+
+        let outcome = collect_from(&mut rx, CancellationToken::new()).await;
+        assert_eq!(outcome.text, "hola");
+        assert_eq!(outcome.stop_reason.as_deref(), Some("cancelled"));
+        assert!(!outcome.explicitly_cancelled);
+        assert!(!outcome.transport_lost);
+    }
+
+    #[tokio::test]
+    async fn acp_transport_loss_is_not_an_explicit_cancellation() {
+        let (tx, mut rx) = mpsc::channel::<JsonRpcMessage>(8);
+        drop(tx); // transport closed without a terminal response
+        let outcome = collect_from(&mut rx, CancellationToken::new()).await;
+        assert!(!outcome.explicitly_cancelled);
+        assert!(outcome.transport_lost);
+    }
+
+    #[tokio::test]
+    async fn acp_explicit_cancel_maps_to_cancelled() {
+        let (_tx, mut rx) = mpsc::channel::<JsonRpcMessage>(8);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = collect_from(&mut rx, cancel).await;
+        assert!(outcome.explicitly_cancelled);
+        assert!(!outcome.transport_lost);
+    }
+
+    // ── Production ACP recovery path (scripted process) ───────────────────────
+
+    /// A tiny JSON-RPC ACP peer: answers initialize/resume, emits a permission
+    /// request, waits for its response, then streams a chunk and the original
+    /// terminal response (id 7). Uses only `/bin/sh` + `sed`.
+    const SCRIPTED_RECOVERY_ACP: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      # These race the handshake: they arrive *before* the session/resume
+      # response and must be buffered by resume_session, never dropped.
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"prefijo recuperado "}}}}\n'
+      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"acp-session-1","options":[{"optionId":"allow","name":"Allow","kind":"allow"}],"toolCall":{"name":"bash"}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      while IFS= read -r reply; do
+        case "$reply" in
+          *'"id":900'*) break;;
+        esac
+      done
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"resultado recuperado"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#;
+
+    async fn scripted_recovery_setup() -> (
+        tempfile::TempDir,
+        seneschal_common::db::Database,
+        AgentConfig,
+        String,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("scripted_acp.sh");
+        std::fs::write(&script, SCRIPTED_RECOVERY_ACP).expect("write script");
+
+        let db = seneschal_common::db::Database::new(
+            dir.path().join("recovery.sqlite").to_str().unwrap(),
+        )
+        .await
+        .expect("open db");
+
+        let new = seneschal_common::db::delegations::NewDelegation {
+            delegation_id: "recovered-acp".to_string(),
+            correlation_id: "recovered-acp".to_string(),
+            idempotency_key: "acp:recovered-acp".to_string(),
+            backend: "scripted".to_string(),
+            kind: seneschal_common::db::DelegationKind::Acp,
+            execution_kind: seneschal_common::db::ExecutionKind::ExternalSession,
+            conversation_session_id: "chat".to_string(),
+            owner_instance_id: "previous-process".to_string(),
+            external_session_id: Some("acp-session-1".to_string()),
+            external_request_id: Some("7".to_string()),
+            objective: "objetivo original".to_string(),
+            working_directory: dir.path().to_string_lossy().to_string(),
+            recovery_policy:
+                seneschal_common::db::delegations::RecoveryPolicy::ResumeOriginalRequest,
+            delivery_required: true,
+            ..Default::default()
+        };
+        db.start_delegation(&new).await.expect("start delegation");
+
+        let mut config = test_agent_config("scripted", "acp", None);
+        config.acp_command = format!("sh {}", script.display());
+        (dir, db, config, "recovered-acp".to_string())
+    }
+
+    #[tokio::test]
+    async fn recovered_acp_request_runs_through_normal_collector_and_permission_path() {
+        let (_dir, db, config, id) = scripted_recovery_setup().await;
+        let manager = Arc::new(AcpSessionManager::new());
+        let (proactive_tx, mut proactive_rx) = mpsc::channel::<ProactiveEvent>(16);
+        let record = db.get_delegation(&id).await.unwrap().unwrap();
+        assert!(db.mark_recovering(&id).await.unwrap());
+
+        let probe = recover_acp_delegation(
+            config.clone(),
+            Arc::clone(&manager),
+            &record,
+            std::time::Duration::from_secs(10),
+            proactive_tx,
+            None,
+            Some(db.clone()),
+        )
+        .await;
+        assert_eq!(probe, RecoveryProbe::Reattached);
+
+        // The ledger stays Recovering while the original request is in flight.
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::Recovering
+        );
+        assert!(!manager.is_session_available_for_keepalive("scripted"));
+
+        // Concurrent startup warm-up must refuse the recovered session: if it
+        // wrote a prompt and waited for its reply, this call would block on
+        // `drain_pending_prewarm` and time out.
+        let warm = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.prewarm_agent(&config),
+        )
+        .await
+        .expect("prewarm must not touch a recovered session")
+        .expect("session id");
+        assert_eq!(warm, "acp-session-1");
+        assert!(!manager.is_session_available_for_keepalive("scripted"));
+
+        // The real collector forwards the permission request to the proactive
+        // channel; the main loop answers it exactly like a live task.
+        let permission =
+            tokio::time::timeout(std::time::Duration::from_secs(10), proactive_rx.recv())
+                .await
+                .expect("permission timeout")
+                .expect("channel closed");
+        match permission {
+            ProactiveEvent::AgentQuestion {
+                task_id,
+                response_tx,
+                options,
+                ..
+            } => {
+                assert_eq!(task_id, id);
+                assert!(options.iter().any(|o| o.id == "allow"), "{options:?}");
+                response_tx.send("allow".to_string()).unwrap();
+            }
+            other => panic!("expected AgentQuestion, got {other:?}"),
+        }
+
+        // Delayed terminal completion arrives through the normal result path.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), proactive_rx.recv())
+            .await
+            .expect("result timeout")
+            .expect("channel closed");
+        let (result, correlation_id) = match event {
+            ProactiveEvent::AgentResult {
+                result,
+                correlation_id,
+                tool_call_id,
+                ..
+            } => {
+                assert!(tool_call_id.is_none());
+                (result, correlation_id)
+            }
+            other => panic!("expected AgentResult, got {other:?}"),
+        };
+        assert_eq!(correlation_id, id);
+        assert!(result.contains("prefijo recuperado"), "{result:?}");
+        assert!(result.contains("resultado recuperado"), "{result:?}");
+
+        let row = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::CompletedPendingDelivery
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::Pending
+        );
+        assert!(manager.is_session_available_for_keepalive("scripted"));
+    }
+
+    // ── Stable error classification ───────────────────────────────────────────
+
+    #[test]
+    fn agent_error_classification_covers_remote_transport_failures() {
+        for text in [
+            "OpenCode error: connection refused",
+            "OpenCode internal error: panicked",
+            "OpenCode session error: missing session",
+            "Hermes error: run failed",
+            "Hermes internal error: panicked",
+        ] {
+            assert!(is_agent_error_result(text), "{text:?}");
+        }
+        // Legitimate agent output that merely mentions the backend is not an error.
+        assert!(!is_agent_error_result("Hermes encontró 3 tareas"));
+        assert!(!is_agent_error_result("El agente OpenCode terminó bien"));
     }
 
     // ── RunAgentTool — CLI mode ───────────────────────────────────────────────
@@ -1965,6 +2822,147 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(options[0], "allow");
     }
+
+    // ── Durable delegation ledger (issue #8) ─────────────────────────────
+
+    async fn cli_tool_with_ledger(
+        command: &str,
+        tx: mpsc::Sender<ProactiveEvent>,
+    ) -> (
+        RunAgentTool,
+        seneschal_common::db::Database,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            seneschal_common::db::Database::new(dir.path().join("agent.sqlite").to_str().unwrap())
+                .await
+                .unwrap();
+        let context = seneschal_common::db::DelegationContext::new(db.clone(), "chat", "/work");
+        (
+            cli_tool(command, tx).with_delegation_context(context),
+            db,
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn cli_delegation_completes_with_nonempty_correlation_and_pending_delivery() {
+        let (tx, mut rx) = mpsc::channel::<ProactiveEvent>(8);
+        let (tool, db, _dir) = cli_tool_with_ledger("echo hola-desde-agente", tx).await;
+
+        let ack = tool.run(r#"{"task": "saluda"}"#).await;
+        assert!(ack.contains("delegada"), "{ack:?}");
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out")
+            .expect("channel closed");
+        let (result, correlation_id) = match event {
+            ProactiveEvent::AgentResult {
+                result,
+                correlation_id,
+                tool_call_id,
+                ..
+            } => {
+                assert!(tool_call_id.is_none());
+                (result, correlation_id)
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(result.contains("hola-desde-agente"), "{result:?}");
+        assert!(!correlation_id.is_empty(), "correlation id must be durable");
+
+        let row = db
+            .get_delegation(&correlation_id)
+            .await
+            .unwrap()
+            .expect("ledger row");
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::CompletedPendingDelivery
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::Pending
+        );
+        assert_eq!(row.correlation_id, correlation_id);
+    }
+
+    #[tokio::test]
+    async fn nested_await_delegation_is_not_independently_announced() {
+        let (tx, _rx) = mpsc::channel::<ProactiveEvent>(8);
+        let (tool, db, _dir) = cli_tool_with_ledger("echo resultado-anidado", tx).await;
+
+        let result = tool
+            .run_await("subterea".to_string(), CancellationToken::new())
+            .await;
+        assert!(result.contains("resultado-anidado"), "{result:?}");
+
+        let rows = db.list_delegations(10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].kind, DelegationKind::NestedAgent);
+        assert_eq!(
+            rows[0].delivery_status,
+            seneschal_common::db::DeliveryStatus::NotRequired
+        );
+        assert!(
+            db.pending_deliveries().await.unwrap().is_empty(),
+            "nested outcomes must not be queued for voice delivery"
+        );
+    }
+
+    /// ACP `cancel()` persists `Cancelled` before cancelling the runtime token.
+    /// When the collector finishes, its own cancellation write is an expected
+    /// no-op; it must still authorize exactly one terminal AgentResult (the
+    /// main loop projects it and skips the announcement because delivery is
+    /// `not_required`). Genuine duplicate completions stay suppressed.
+    #[tokio::test]
+    async fn expected_acp_cancellation_authorizes_terminal_event_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seneschal_common::db::Database::new(
+            dir.path().join("acp-cancel.sqlite").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let ctx = DelegationContext::new(db.clone(), "chat", "/work");
+
+        let new = NewDelegation::voice(
+            "cancel-acp",
+            "scripted",
+            DelegationKind::Acp,
+            &ctx,
+            "objetivo",
+        );
+        ctx.ledger.start_delegation(&new).await.unwrap();
+        assert!(
+            ctx.ledger
+                .cancel_delegation("cancel-acp", "cancelled by user")
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            persist_terminal_for(Some(&ctx), "cancel-acp", "[Tarea cancelada.]").await,
+            "the collector's expected cancellation must authorize the terminal event"
+        );
+        let row = db.get_delegation("cancel-acp").await.unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::Cancelled
+        );
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::NotRequired,
+            "a cancellation must not be announced"
+        );
+
+        // A genuine duplicate completion is still suppressed.
+        let done = NewDelegation::voice("done-once", "scripted", DelegationKind::Acp, &ctx, "otra");
+        ctx.ledger.start_delegation(&done).await.unwrap();
+        assert!(persist_terminal_for(Some(&ctx), "done-once", "respuesta final").await);
+        assert!(!persist_terminal_for(Some(&ctx), "done-once", "respuesta final").await);
+    }
 }
 
 // ── Integration tests (require running `hermes acp`) ──────────────────────────
@@ -2028,14 +3026,14 @@ mod integration_tests {
 
         println!("Sent prompt with request id={prompt_id}");
 
-        let writer = Arc::new(Mutex::new(Some(writer)));
+        let writer = Arc::new(Mutex::new(writer));
         let (proactive_tx, _proactive_rx) = tokio::sync::mpsc::channel(8);
         let cancel = CancellationToken::new();
 
-        let result = tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            collect_acp_response(
-                writer.clone(),
+            collect_acp_response_outcome(
+                Some(Arc::clone(&writer)),
                 &mut rx,
                 proactive_tx,
                 session_id,
@@ -2045,10 +3043,12 @@ mod integration_tests {
                 String::new(),
                 None,
                 None,
+                VecDeque::new(),
             ),
         )
         .await
         .expect("timed out waiting for agent response");
+        let result = outcome.text;
 
         println!("Agent response: {result}");
         assert!(!result.is_empty(), "response should not be empty");
@@ -2058,9 +3058,7 @@ mod integration_tests {
         );
 
         let mut guard = writer.lock().await;
-        if let Some(w) = guard.as_mut() {
-            w.kill().await;
-        }
+        guard.kill().await;
     }
 
     /// Start a prompt, immediately cancel it, verify we get the cancel result.

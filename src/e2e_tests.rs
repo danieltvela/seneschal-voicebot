@@ -2356,3 +2356,186 @@ async fn e2e_deep_worker_disabled_is_transparent() {
         .collect();
     assert!(!names.contains(&"run_deep_task"), "{names:?}");
 }
+
+/// Issue #8: a completed delegation result survives a restart and is handed to
+/// the announcement pipeline exactly once. This is the durable-delivery
+/// contract without any real agent, model, audio device or network.
+#[tokio::test]
+#[ignore]
+async fn e2e_delegated_result_recovery_delivers_once() {
+    use seneschal_common::db::delegations::{
+        DelegationKind, DeliveryStatus, NewDelegation, RecoveryPolicy,
+    };
+    use seneschal_core::pipeline::AnnouncementWindow;
+    use seneschal_extras::delegation_recovery::{DelegationReconciler, NoopRecoveryBackend};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("delegations.sqlite");
+    let path_str = path.to_str().unwrap();
+
+    // ── Process 1 persists the terminal result, then "crashes" before the
+    // announcement is consumed.
+    {
+        let db = Database::new(path_str).await.expect("open db");
+        let id = "delegation-e2e-1".to_string();
+        let mut new = NewDelegation::default();
+        new.delegation_id = id.clone();
+        new.correlation_id = id.clone();
+        new.idempotency_key = format!("deep_worker:{id}");
+        new.backend = "deep_worker".to_string();
+        new.kind = DelegationKind::DeepWorker;
+        new.execution_kind = DelegationKind::DeepWorker.execution_kind();
+        new.conversation_session_id = "chat".to_string();
+        new.owner_instance_id = "process-1".to_string();
+        new.objective = "resume el repositorio".to_string();
+        new.working_directory = "/work".to_string();
+        new.recovery_policy = RecoveryPolicy::NoRetry;
+        new.delivery_required = true;
+        db.start_delegation(&new).await.unwrap();
+        assert!(
+            db.complete_delegation(&id, "resultado recuperado")
+                .await
+                .unwrap()
+        );
+    }
+
+    // ── Process 2 reopens the DB, claims the handoff, then "crashes" before
+    // the downstream acknowledgement. The in-flight claim must not be lost.
+    {
+        let db = Database::new(path_str).await.expect("reopen db");
+        let reconciler = DelegationReconciler::new(db.clone(), "process-2");
+        let notices = reconciler
+            .reconcile(&NoopRecoveryBackend)
+            .await
+            .expect("reconcile");
+        let mut window = AnnouncementWindow::new();
+        for notice in &notices {
+            if notice.deliverable {
+                window.queue_delegation_announcement(
+                    notice.delegation_id.clone(),
+                    notice.task.clone(),
+                    notice.result.clone().unwrap(),
+                );
+            }
+        }
+        let item = window.pop_announcement().expect("one announcement");
+        let id = item.delegation_id.expect("durable id");
+        assert!(db.claim_delivery(&id).await.unwrap());
+        let claimed = db.get_delegation(&id).await.unwrap().unwrap();
+        assert_eq!(claimed.delivery_status, DeliveryStatus::InFlight);
+        // Crash here: no pipeline handoff, no acknowledgement.
+    }
+
+    // ── Process 3 recovers the unacknowledged handoff and delivers it once.
+    let db = Database::new(path_str).await.expect("reopen db");
+    let reconciler = DelegationReconciler::new(db.clone(), "process-3");
+    let notices = reconciler
+        .reconcile(&NoopRecoveryBackend)
+        .await
+        .expect("reconcile");
+    let mut window = AnnouncementWindow::new();
+    let mut handoffs = 0usize;
+    for notice in &notices {
+        if notice.deliverable {
+            window.queue_delegation_announcement(
+                notice.delegation_id.clone(),
+                notice.task.clone(),
+                notice.result.clone().unwrap(),
+            );
+        }
+    }
+    while let Some(item) = window.pop_announcement() {
+        let Some(id) = item.delegation_id else {
+            continue;
+        };
+        // A send failure before acceptance releases the claim for a later
+        // safe window instead of losing the result.
+        if !db.claim_delivery(&id).await.unwrap() {
+            continue;
+        }
+        // The real main loop sends exactly this frame here; the downstream
+        // pipeline acknowledges only after accepting it.
+        let frame = PipelineFrame::SystemNotification {
+            text: item.result,
+            delivery_id: Some(id.clone()),
+        };
+        let (pipeline_tx, mut pipeline_rx) = mpsc::channel(1);
+        let accepted = pipeline_tx.send(frame).await.is_ok();
+        if !accepted {
+            db.release_delivery(&id).await.unwrap();
+            continue;
+        }
+        let received = pipeline_rx.recv().await.expect("frame accepted");
+        match received {
+            PipelineFrame::SystemNotification {
+                delivery_id: Some(received_id),
+                ..
+            } => assert_eq!(received_id, id),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(db.ack_delivery(&id).await.unwrap());
+        handoffs += 1;
+    }
+    assert_eq!(handoffs, 1, "exactly one accepted pipeline handoff");
+
+    let row = db
+        .get_delegation("delegation-e2e-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.delivery_status, DeliveryStatus::Delivered);
+    assert!(row.delivered_at.is_some());
+
+    // ── Duplicate completion + repeated reconciliation must not re-deliver.
+    assert!(
+        !db.complete_delegation("delegation-e2e-1", "duplicado")
+            .await
+            .unwrap()
+    );
+    let repeat = reconciler.reconcile(&NoopRecoveryBackend).await.unwrap();
+    assert!(!repeat.iter().any(|n| n.deliverable));
+    assert!(db.pending_deliveries().await.unwrap().is_empty());
+
+    // ── Failed handoff: claim, release, retry once, then deliver.
+    let failed_id = "delegation-e2e-failed-handoff".to_string();
+    let failed_new = NewDelegation {
+        delegation_id: failed_id.clone(),
+        correlation_id: failed_id.clone(),
+        idempotency_key: format!("deep_worker:{failed_id}"),
+        backend: "deep_worker".to_string(),
+        kind: DelegationKind::DeepWorker,
+        execution_kind: DelegationKind::DeepWorker.execution_kind(),
+        conversation_session_id: "chat".to_string(),
+        owner_instance_id: "process-3".to_string(),
+        objective: "tarea con handoff fallido".to_string(),
+        working_directory: "/work".to_string(),
+        recovery_policy: RecoveryPolicy::NoRetry,
+        delivery_required: true,
+        ..Default::default()
+    };
+    db.start_delegation(&failed_new).await.unwrap();
+    db.complete_delegation(&failed_id, "resultado tras reintento")
+        .await
+        .unwrap();
+    assert!(db.claim_delivery(&failed_id).await.unwrap());
+    assert!(db.release_delivery(&failed_id).await.unwrap());
+    assert!(db.claim_delivery(&failed_id).await.unwrap());
+    assert!(db.ack_delivery(&failed_id).await.unwrap());
+    assert_eq!(
+        db.get_delegation(&failed_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        DeliveryStatus::Delivered
+    );
+
+    // ── A fourth process reopening sees only the delivered tombstones.
+    drop(db);
+    let db = Database::new(path_str).await.unwrap();
+    let reconciler = DelegationReconciler::new(db.clone(), "process-4");
+    let fourth = reconciler.reconcile(&NoopRecoveryBackend).await.unwrap();
+    assert!(!fourth.iter().any(|n| n.deliverable));
+    assert!(!db.claim_delivery("delegation-e2e-1").await.unwrap());
+    assert!(db.pending_deliveries().await.unwrap().is_empty());
+}

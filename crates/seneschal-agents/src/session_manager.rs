@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,11 @@ pub struct SessionEntry {
     /// be drained before the next prompt is sent so the warm-up reply never
     /// leaks into a real task's result.
     pub prewarm_request_id: Option<u64>,
+    /// Messages that arrived while the `session/resume` handshake was still in
+    /// progress (agent chunks, permission requests, even the original terminal
+    /// response). They are replayed into the recovery collector before live
+    /// traffic so a fast agent cannot lose its result during reattachment.
+    pub pending_inbound: Arc<Mutex<VecDeque<JsonRpcMessage>>>,
 }
 
 impl std::fmt::Debug for SessionEntry {
@@ -257,6 +262,99 @@ impl AcpSessionManager {
             task_ids: HashSet::new(),
             status: SessionStatus::Idle,
             prewarm_request_id: None,
+            pending_inbound: Arc::new(Mutex::new(VecDeque::new())),
+        };
+        self.sessions
+            .insert(agent_config.name.clone(), entry.clone());
+        self.backoff_states
+            .insert(agent_config.name.clone(), BackoffState::default());
+        Ok(entry)
+    }
+
+    /// Reattach to an existing external ACP session without creating a new
+    /// one. Recovery only proceeds when the agent advertises
+    /// `sessionCapabilities.resume`; `session/load` is history restoration,
+    /// not in-flight prompt recovery (issue #8).
+    pub async fn resume_session(
+        &self,
+        agent_config: &AgentConfig,
+        external_session_id: &str,
+        cwd: &str,
+    ) -> Result<SessionEntry> {
+        if external_session_id.is_empty() {
+            anyhow::bail!("ACP resume: empty external session id");
+        }
+        let (mut writer, mut inbound_rx) = AcpWriter::spawn(&agent_config.acp_command).await?;
+        let capabilities = match writer.initialize_only(&mut inbound_rx).await {
+            Ok(caps) => caps,
+            Err(e) => {
+                let _ = writer.kill().await;
+                return Err(e);
+            }
+        };
+        if !capabilities.session_resume {
+            let _ = writer.kill().await;
+            anyhow::bail!(
+                "ACP resume unsupported: agent '{}' does not advertise sessionCapabilities.resume",
+                agent_config.name
+            );
+        }
+
+        let request_id = match writer.send_resume_session(external_session_id, cwd).await {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = writer.kill().await;
+                return Err(e);
+            }
+        };
+
+        // The agent may emit prompt chunks, permission requests or even the
+        // original terminal response before its session/resume reply. Buffer
+        // them: discarding them would lose part (or all) of the recovered
+        // result and could make the collector wait for a permission answer
+        // that never reaches the UI.
+        let mut pending_inbound: VecDeque<JsonRpcMessage> = VecDeque::new();
+        loop {
+            match inbound_rx.recv().await {
+                Some(JsonRpcMessage::Response {
+                    id,
+                    result: _,
+                    error,
+                }) if id == request_id => {
+                    if let Some(err) = error {
+                        let unknown =
+                            seneschal_common::acp_writer::jsonrpc_error_means_unknown_session(&err);
+                        let _ = writer.kill().await;
+                        return Err(anyhow::Error::new(
+                            seneschal_common::acp_writer::AcpResumeError {
+                                unknown_session: unknown,
+                                message: format!("ACP session/resume error: {err}"),
+                            },
+                        ));
+                    }
+                    break;
+                }
+                Some(msg) => pending_inbound.push_back(msg),
+                None => {
+                    let _ = writer.kill().await;
+                    anyhow::bail!("ACP process closed before session/resume response");
+                }
+            }
+        }
+
+        writer.session_id = Some(external_session_id.to_string());
+        let now = Instant::now();
+        let entry = SessionEntry {
+            writer: Arc::new(Mutex::new(writer)),
+            inbound_rx: Arc::new(Mutex::new(inbound_rx)),
+            session_id: external_session_id.to_string(),
+            agent_name: agent_config.name.clone(),
+            created_at: now,
+            last_used: now,
+            task_ids: HashSet::new(),
+            status: SessionStatus::Idle,
+            prewarm_request_id: None,
+            pending_inbound: Arc::new(Mutex::new(pending_inbound)),
         };
         self.sessions
             .insert(agent_config.name.clone(), entry.clone());
@@ -467,6 +565,28 @@ impl AcpSessionManager {
     /// Warm up a single agent session (spawn + initialize + warm-up prompt).
     /// Convenience method so callers (e.g. `main.rs`) only need this type.
     pub async fn prewarm_agent(&self, config: &AgentConfig) -> Result<String> {
+        // Never inject a warm-up prompt into a session that is already busy or
+        // waiting for input. In particular, a recovered ACP collector owns the
+        // session while it waits for the original prompt's terminal response:
+        // warm-up chunks carry no request id and would pollute that result
+        // (issue #8).
+        if let Some(entry) = self.sessions.get(&config.name)
+            && matches!(
+                entry.status,
+                SessionStatus::Busy | SessionStatus::NeedsInput
+            )
+        {
+            let session_id = entry.session_id.clone();
+            drop(entry);
+            warn!(
+                target: "agent",
+                "ACP pre-warm [{}]: session is {}; skipping warm-up",
+                config.name,
+                "busy/needs_input"
+            );
+            return Ok(session_id);
+        }
+
         let entry = self.get_or_create_session(config).await?;
         let timeout_secs = Config::from_env()?.agent_acp_warmup_timeout_secs;
 
@@ -598,6 +718,7 @@ mod tests {
             task_ids: HashSet::new(),
             status: SessionStatus::Idle,
             prewarm_request_id: None,
+            pending_inbound: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -742,6 +863,47 @@ mod tests {
             .expect("should find existing");
         assert_eq!(entry.session_id, "reuse-me");
         assert_eq!(entry.agent_name, "hermes");
+    }
+
+    #[tokio::test]
+    async fn prewarm_refuses_busy_or_needs_input_sessions() {
+        use crate::config::AgentConfig;
+
+        for status in [SessionStatus::Busy, SessionStatus::NeedsInput] {
+            let mgr = AcpSessionManager::new();
+            let mut entry = make_dummy_entry("owned-by-recovery", "hermes");
+            entry.status = status;
+            mgr.sessions.insert("hermes".into(), entry);
+
+            let cfg = AgentConfig {
+                name: "hermes".to_string(),
+                mode: "acp".to_string(),
+                command: None,
+                acp_command: "/bin/cat".to_string(),
+                remote_url: String::new(),
+                remote_dir: String::new(),
+                remote_session_path: String::new(),
+                remote_message_path: String::new(),
+                remote_event_path: String::new(),
+                remote_api_key: String::new(),
+                when_to_use: "test".to_string(),
+                prompt: "test".to_string(),
+                description: String::new(),
+                task_description: String::new(),
+            };
+
+            // A warm-up write would block on this unread writer/session; the
+            // guard must return the existing session untouched.
+            let sid = tokio::time::timeout(Duration::from_secs(1), mgr.prewarm_agent(&cfg))
+                .await
+                .expect("prewarm must not block on a busy session")
+                .expect("existing session id");
+            assert_eq!(sid, "owned-by-recovery");
+            assert!(!mgr.is_session_available_for_keepalive("hermes"));
+            let stored = mgr.sessions.get("hermes").unwrap();
+            assert_eq!(stored.status, status);
+            assert!(stored.prewarm_request_id.is_none());
+        }
     }
 
     #[tokio::test]

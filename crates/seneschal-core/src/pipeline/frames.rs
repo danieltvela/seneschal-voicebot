@@ -29,7 +29,15 @@ pub enum PipelineFrame {
     PlaybackDone { utterance_id: u64 },
 
     /// System or background notification injected into the LLM as a system turn.
-    SystemNotification { text: String },
+    ///
+    /// `delivery_id` is the durable delegation ledger key for a recovered
+    /// result (issue #8). It travels with the frame so the downstream pipeline
+    /// can acknowledge exactly-once delivery after durable acceptance. Plain
+    /// notifications carry `None`.
+    SystemNotification {
+        text: String,
+        delivery_id: Option<String>,
+    },
 
     /// Result from a background tool/agent, continuing a prior LLM turn.
     AgentResult {

@@ -14,6 +14,10 @@ use std::collections::VecDeque;
 pub struct PendingAnnouncement {
     pub task: String,
     pub result: String,
+    /// Durable ledger identity. `None` marks a legacy, in-memory-only
+    /// announcement (e.g. an untracked result producer) that may be dropped by
+    /// `interrupt()`.
+    pub delegation_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -117,9 +121,44 @@ impl AnnouncementWindow {
 
     // ── Announcement queue ────────────────────────────────────────────────────
 
-    /// Enqueue an agent task result to be announced when safe.
+    /// Enqueue an agent task result that is not backed by the durable ledger.
+    /// Legacy producers keep their current behavior (dropped on interrupt).
     pub fn queue_announcement(&mut self, task: String, result: String) {
-        self.pending.push_back(PendingAnnouncement { task, result });
+        self.pending.push_back(PendingAnnouncement {
+            task,
+            result,
+            delegation_id: None,
+        });
+    }
+
+    /// Enqueue a durable delegation result. Queueing the same delegation twice
+    /// is a no-op (issue #8): the ledger still holds the authoritative row.
+    pub fn queue_delegation_announcement(
+        &mut self,
+        delegation_id: impl Into<String>,
+        task: String,
+        result: String,
+    ) {
+        let delegation_id = delegation_id.into();
+        if self
+            .pending
+            .iter()
+            .any(|item| item.delegation_id.as_deref() == Some(delegation_id.as_str()))
+        {
+            return;
+        }
+        self.pending.push_back(PendingAnnouncement {
+            task,
+            result,
+            delegation_id: Some(delegation_id),
+        });
+    }
+
+    /// True when the delegation is already queued for announcement.
+    pub fn contains_delegation(&self, delegation_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|item| item.delegation_id.as_deref() == Some(delegation_id))
     }
 
     /// Try to pop the next announcement from the queue.
@@ -138,11 +177,13 @@ impl AnnouncementWindow {
         !self.pending.is_empty()
     }
 
-    /// Interrupt: clear all pending announcements and reset audio-queued
-    /// count. Does NOT affect `playing_count` (ongoing playback isn't
-    /// cancelled by us), `user_speaking`, or `turn_pending`.
+    /// Interrupt: reset the audio-queued count and drop only announcements
+    /// that are not backed by the durable ledger. Durable results survive
+    /// barge-in and are delivered on a later safe window; SQLite remains the
+    /// authority, so `reset()` may still clear the in-memory queue. Does NOT
+    /// affect `playing_count`, `user_speaking`, or `turn_pending`.
     pub fn interrupt(&mut self) {
-        self.pending.clear();
+        self.pending.retain(|item| item.delegation_id.is_some());
         self.audio_queued_count = 0;
     }
 
@@ -305,5 +346,59 @@ mod tests {
         assert_eq!(w.pop_announcement().unwrap().task, "b");
         assert_eq!(w.pop_announcement().unwrap().task, "c");
         assert!(w.pop_announcement().is_none());
+    }
+
+    #[test]
+    fn same_delegation_queued_twice_produces_one_item() {
+        let mut w = AnnouncementWindow::new();
+        w.queue_delegation_announcement("delegation-1", "task".into(), "result".into());
+        w.queue_delegation_announcement("delegation-1", "task".into(), "result".into());
+        assert!(w.contains_delegation("delegation-1"));
+        let item = w.pop_announcement().unwrap();
+        assert_eq!(item.delegation_id.as_deref(), Some("delegation-1"));
+        assert!(w.pop_announcement().is_none());
+    }
+
+    #[test]
+    fn distinct_delegations_retain_fifo_order() {
+        let mut w = AnnouncementWindow::new();
+        w.queue_delegation_announcement("d1", "a".into(), "ra".into());
+        w.queue_delegation_announcement("d2", "b".into(), "rb".into());
+
+        assert_eq!(
+            w.pop_announcement().unwrap().delegation_id.as_deref(),
+            Some("d1")
+        );
+        assert_eq!(
+            w.pop_announcement().unwrap().delegation_id.as_deref(),
+            Some("d2")
+        );
+    }
+
+    #[test]
+    fn interrupt_preserves_durable_announcements() {
+        let mut w = AnnouncementWindow::new();
+        w.queue_announcement("legacy".into(), "ephemeral".into());
+        w.queue_delegation_announcement("durable", "task".into(), "result".into());
+        w.queue_audio();
+
+        w.interrupt();
+
+        assert!(!w.contains_delegation("legacy"));
+        assert!(w.contains_delegation("durable"));
+        assert_eq!(w.audio_queued_count, 0);
+        let item = w.pop_announcement().unwrap();
+        assert_eq!(item.delegation_id.as_deref(), Some("durable"));
+    }
+
+    #[test]
+    fn reset_clears_durable_queue_but_ledger_remains_authoritative() {
+        let mut w = AnnouncementWindow::new();
+        w.queue_delegation_announcement("durable", "task".into(), "result".into());
+        w.reset();
+        assert!(!w.has_pending());
+        // A recovery pass may re-queue it from SQLite after reset.
+        w.queue_delegation_announcement("durable", "task".into(), "result".into());
+        assert!(w.contains_delegation("durable"));
     }
 }

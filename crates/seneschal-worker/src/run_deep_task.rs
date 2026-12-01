@@ -79,7 +79,7 @@ impl Tool for RunDeepTaskTool {
         // Inline commands — mirror run_agent's cancel/status precedent.
         let lower = task.trim().to_lowercase();
         if lower == "cancel" || lower.starts_with("cancel ") {
-            let n = self.engine.cancel_all();
+            let n = self.engine.cancel_all().await;
             return if n == 0 {
                 "[El deep worker no tiene ninguna tarea en curso para cancelar.]".to_string()
             } else {
@@ -90,8 +90,14 @@ impl Tool for RunDeepTaskTool {
             return self.engine.status();
         }
 
-        let task_id = self.engine.spawn_task(task);
-        format!("[Tarea delegada al deep worker ({task_id}). El resultado llegará en breve.]")
+        match self.engine.spawn_task_checked(task).await {
+            Ok(task_id) => {
+                format!(
+                    "[Tarea delegada al deep worker ({task_id}). El resultado llegará en breve.]"
+                )
+            }
+            Err(e) => format!("Error: no se pudo registrar la tarea del deep worker: {e}"),
+        }
     }
 }
 

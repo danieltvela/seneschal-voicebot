@@ -109,3 +109,33 @@ cargo run --bin test_stt_plus --release
 - Wiremock-based e2e: add to `src/e2e_tests.rs` and mark `#[ignore]`. Picked up by `test-e2e`.
 - Real-LLM / real-audio integration: `#[ignore]` + check env at top of fn. Add to `test-llm` / `test-stt` filter patterns.
 - Zero-coverage modules: **add unit tests**, do not ignore them.
+## Delegation recovery (issue #8)
+
+Deterministic layers (no models, services, credentials or audio hardware):
+
+- `seneschal-common/src/db/delegations.rs`: tempfile SQLite round-trip,
+  idempotent start, first-result-wins completion, atomic `pending -> in_flight`
+  claim, downstream acknowledgement, unacknowledged `in_flight` recovery,
+  claim release after a failed handoff, current-owner skip, cancellation vs
+  late completion, nested `not_required` delivery and list previews.
+- `seneschal-extras/src/delegation_recovery.rs`: scripted `RecoveryBackend`
+  fakes cover pending-result scheduling, lost in-process work, ACP reattach
+  (ledger stays `recovering`), `session/load`-only rejection, `-32002` →
+  failed, cancellation, handshake timeout, recovered-failure projection and
+  ambiguous sibling prompts. Fakes assert zero objective replay/prompt calls.
+  A real scripted ACP process (`/bin/sh` JSON-RPC peer) exercises the
+  production `recover_acp_delegation` path: `session/resume`, a permission
+  request answered through the proactive channel, delayed completion, ledger
+  persistence and the normal `ProactiveEvent::AgentResult` handoff.
+- `seneschal-agents`: pre-warm refuses busy/needs-input sessions (no warm-up
+  traffic may enter a recovered prompt collector).
+- `seneschal-worker`: Running persisted before spawn, pending delivery before
+  `AgentResult`, duplicate finish suppressed, cancellation persisted before
+  the token.
+- `seneschal-core`: announcement queue dedupe and durable survival across
+  `interrupt()`; delivery acknowledgement only after frame acceptance;
+  `bg_*` delegation acknowledgements are not terminal results.
+- `src/e2e_tests.rs::e2e_delegated_result_recovery_delivers_once`: a completed
+  result survives a simulated restart, an interrupted claim is recovered and
+  delivered once, a failed handoff is released and retried, and a delivered
+  tombstone suppresses later delivery.

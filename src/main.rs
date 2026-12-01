@@ -310,6 +310,28 @@ async fn async_main() -> Result<()> {
 
     // ── Proactive event channel ───────────────────────────────────────────────
     let (proactive_tx, proactive_rx) = mpsc::channel::<ProactiveEvent>(32);
+
+    // ── Database (opened before delegation tools) ─────────────────────────────
+    // The delegation ledger must exist before any agent/worker tool is built so
+    // top-level dispatch can persist its `Running` row before work starts.
+    let db = Database::new(&config.db_path).await?;
+    let is_first_launch = match db.is_first_launch().await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(target: "db", "Failed to check first launch status: {} — assuming not first launch", e);
+            false
+        }
+    };
+    let session_id = db.get_or_create_session().await?;
+    let delegation_context = seneschal_common::db::DelegationContext::new(
+        db.clone(),
+        session_id.to_string(),
+        std::env::current_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    );
+    let owner_instance_id = delegation_context.owner_instance_id.clone();
     // Per-session flag: ensures L1Saturated is emitted at most once.
     let l1_saturation_notified: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
@@ -351,6 +373,9 @@ async fn async_main() -> Result<()> {
         Arc::clone(&conv_mode),
         Arc::clone(&hot_settings),
     ));
+    // Durable ledger-backed task status (issue #8). Replaces the process-local
+    // in-memory tracker for delegated work.
+    tool_registry.register(seneschal_extras::ListDelegationsTool::new(db.clone()));
 
     let prompt_build_state: Arc<Mutex<PromptBuildState>> =
         Arc::new(Mutex::new(PromptBuildState::Inactive));
@@ -451,6 +476,7 @@ async fn async_main() -> Result<()> {
             proactive_tx.clone(),
             params,
         );
+        engine.set_delegation_context(delegation_context.clone());
 
         // Voice-facing single door to the worker.
         tool_registry.register(seneschal_worker::RunDeepTaskTool::new(Arc::clone(&engine)));
@@ -508,6 +534,14 @@ async fn async_main() -> Result<()> {
                             status: SessionStatus::Done,
                             correlation_id: task_id,
                         },
+                        seneschal_worker::WorkerEvent::Cancelled { task_id } => {
+                            SessionEvent::Status {
+                                agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
+                                session_id: task_id.clone(),
+                                status: SessionStatus::Closed,
+                                correlation_id: task_id,
+                            }
+                        }
                         seneschal_worker::WorkerEvent::Failed { task_id, message } => {
                             SessionEvent::Error {
                                 agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
@@ -554,6 +588,7 @@ async fn async_main() -> Result<()> {
         info!(target: "seneschal", "Agent '{}' enabled (mode={})", agent.name, agent.mode);
         let task_map: Arc<dashmap::DashMap<String, ActiveTask>> = Arc::new(dashmap::DashMap::new());
         let mut run_agent_tool = RunAgentTool::new(agent.clone(), task_map, proactive_tx.clone());
+        run_agent_tool = run_agent_tool.with_delegation_context(delegation_context.clone());
         // Issue #167: pass the shared gate so the agent task cancels any
         // pending permissions for its scope at the end of every ACP prompt.
         run_agent_tool = run_agent_tool.with_permission_gate(Arc::clone(&permission_gate));
@@ -611,49 +646,6 @@ async fn async_main() -> Result<()> {
         ctx.engine
             .set_extra_sections(deep_worker_delegate.agents_section());
         info!(target: "deep_worker", "nested run_agent tool enabled in the worker pool");
-    }
-
-    // ── ACP pre-warm (per-agent) — skipped for remote agents ────────────────
-    for agent in &agent_registry.agents {
-        if agent.mode != "acp" {
-            continue;
-        }
-        let mgr = Arc::clone(&session_manager);
-        let config = agent.clone();
-        let agent_name = agent.name.clone();
-
-        tokio::spawn(async move {
-            match mgr.prewarm_agent(&config).await {
-                Ok(sid) => {
-                    info!(target: "agent", "ACP pre-warm [{}]: session ready (sid={sid})", agent_name);
-                }
-                Err(e) => {
-                    warn!(target: "agent", "ACP pre-warm [{}]: init failed: {e}", agent_name);
-                }
-            }
-        });
-    }
-
-    // ── ACP keep-alive daemon ────────────────────────────────────────────────
-    if config.agent_acp_keepalive_enabled {
-        let acp_agents: Vec<_> = agent_registry
-            .agents
-            .iter()
-            .filter(|a| a.mode == "acp")
-            .cloned()
-            .collect();
-
-        if !acp_agents.is_empty() {
-            seneschal_extras::daemon::AcpKeepAliveDaemon {
-                interval_secs: config.agent_acp_keepalive_interval_secs,
-                manager: Arc::clone(&session_manager),
-                configs: acp_agents,
-            }
-            .spawn();
-
-            info!(target: "agent", "ACP keep-alive daemon started (interval={}s)",
-                  config.agent_acp_keepalive_interval_secs);
-        }
     }
 
     // ── MCP tools (multi-server) ──────────────────────────────────────────────
@@ -758,6 +750,14 @@ async fn async_main() -> Result<()> {
     // tokio::time::timeout wrapped around it, so the task hangs forever.
     drop(mcp_worker_guard);
 
+    // ACP agents available for startup recovery (base + active plugin agents).
+    let mut recovery_acp_configs: Vec<_> = agent_registry
+        .agents
+        .iter()
+        .filter(|agent| agent.mode == "acp")
+        .cloned()
+        .collect();
+
     // ── Plugin activation, MCP spawn, agent registration ────────────────────
     if let Some(ref active_plugin_id) = config.active_plugin {
         let available = plugin_manager.list_available();
@@ -817,6 +817,12 @@ async fn async_main() -> Result<()> {
                 if !plugin_agents.is_empty() {
                     info!(agents = ?plugin_agents.iter().map(|a| &a.name).collect::<Vec<_>>(),
                           "Resolved plugin agents");
+                    recovery_acp_configs.extend(
+                        plugin_agents
+                            .iter()
+                            .filter(|agent| agent.mode == "acp")
+                            .cloned(),
+                    );
                 }
 
                 // Spawn plugin MCP servers and register tools.
@@ -860,6 +866,7 @@ async fn async_main() -> Result<()> {
                         plugin_agent_target,
                         proactive_tx.clone(),
                         Some(Arc::clone(&session_manager)),
+                        Some(delegation_context.clone()),
                     );
                     // Issue #236: plugin agents join the worker delegate so
                     // the nested run_agent tool can reach them.
@@ -914,15 +921,9 @@ async fn async_main() -> Result<()> {
     // }
 
     // ── Database ──────────────────────────────────────────────────────────────
-    let db = Database::new(&config.db_path).await?;
-    let is_first_launch = match db.is_first_launch().await {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(target: "db", "Failed to check first launch status: {} — assuming not first launch", e);
-            false
-        }
-    };
-    let session_id = db.get_or_create_session().await?;
+    // Opened earlier, before the delegation tools, so the ledger is available
+    // at dispatch time (issue #8). `is_first_launch` was captured before the
+    // session was created.
     config.llm_system_prompt = db
         .ensure_active_system_prompt(session_id, &config.llm_system_prompt)
         .await?;
@@ -1821,6 +1822,176 @@ async fn async_main() -> Result<()> {
     let announcement_window = Arc::new(std::sync::Mutex::new(
         seneschal_core::pipeline::AnnouncementWindow::new(),
     ));
+
+    // ── Startup delegation reconciliation (issue #8) ──────────────────────────
+    // Runs after every startup agent/worker tool is registered and *before*
+    // ACP pre-warm/keep-alive (below), so a recovered prompt collector is
+    // never polluted by warm-up traffic. Pending results are queued once;
+    // previous-owner work follows the conservative recovery matrix (no
+    // objective replay, only capability-checked ACP reattach).
+    {
+        let reconciler = seneschal_extras::delegation_recovery::DelegationReconciler::new(
+            db.clone(),
+            owner_instance_id.clone(),
+        );
+        let backend = seneschal_extras::run_agent::AcpRecoveryBackend::new(
+            Arc::clone(&session_manager),
+            recovery_acp_configs.clone(),
+            proactive_tx.clone(),
+        )
+        .with_permission_gate(Arc::clone(&permission_gate))
+        .with_ledger(db.clone());
+        match reconciler.reconcile(&backend).await {
+            Ok(notices) => {
+                for notice in notices {
+                    let task_id = notice.delegation_id.clone();
+                    let objective = notice.task.clone();
+                    if notice.deliverable {
+                        if let Some(ref result) = notice.result {
+                            // The ledger's structured status decides success vs
+                            // failure. A recovered `Failed`/`Cancelled` row must
+                            // never surface as a successful completion.
+                            if notice.is_failure() {
+                                #[cfg(feature = "tui")]
+                                tui_tx
+                                    .send(seneschal_tui::events::TuiEvent::AgentTaskFailed {
+                                        task_id: task_id.clone(),
+                                        message: result.clone(),
+                                    })
+                                    .ok();
+                                #[cfg(feature = "control")]
+                                {
+                                    use seneschal_control::control::broadcast::ControlEvent;
+                                    control_broadcast.send(ControlEvent::AgentTaskFailed {
+                                        task_id: task_id.clone(),
+                                        message: result.clone(),
+                                    });
+                                }
+                            } else {
+                                #[cfg(feature = "tui")]
+                                tui_tx
+                                    .send(seneschal_tui::events::TuiEvent::AgentTaskCompleted {
+                                        task_id: task_id.clone(),
+                                        objective: objective.clone(),
+                                        result: result.clone(),
+                                    })
+                                    .ok();
+                                #[cfg(feature = "control")]
+                                {
+                                    use seneschal_control::control::broadcast::ControlEvent;
+                                    control_broadcast.send(ControlEvent::AgentTaskCompleted {
+                                        task_id: task_id.clone(),
+                                        objective: objective.clone(),
+                                        result: result.clone(),
+                                    });
+                                }
+                            }
+                            announcement_window
+                                .lock()
+                                .unwrap()
+                                .queue_delegation_announcement(task_id, objective, result.clone());
+                        }
+                    } else if notice.is_in_progress() {
+                        // A reattached ACP request is still running. Report it
+                        // honestly instead of inventing an outcome.
+                        info!(
+                            target: "delegation",
+                            "recovering delegation {} is still in progress",
+                            notice.delegation_id
+                        );
+                        #[cfg(feature = "tui")]
+                        tui_tx
+                            .send(seneschal_tui::events::TuiEvent::AgentTaskRunning {
+                                task_id: task_id.clone(),
+                                objective: objective.clone(),
+                            })
+                            .ok();
+                        #[cfg(feature = "control")]
+                        {
+                            use seneschal_control::control::broadcast::ControlEvent;
+                            control_broadcast
+                                .send(ControlEvent::AgentTaskRunning { task_id, objective });
+                        }
+                    } else {
+                        let message = format!(
+                            "{}: {}",
+                            notice.status.as_str(),
+                            notice
+                                .message
+                                .as_deref()
+                                .unwrap_or("outcome unknown after restart")
+                        );
+                        info!(
+                            target: "delegation",
+                            "recovered delegation {} as {}",
+                            notice.delegation_id,
+                            message
+                        );
+                        #[cfg(feature = "tui")]
+                        tui_tx
+                            .send(seneschal_tui::events::TuiEvent::AgentTaskFailed {
+                                task_id: task_id.clone(),
+                                message: message.clone(),
+                            })
+                            .ok();
+                        #[cfg(feature = "control")]
+                        {
+                            use seneschal_control::control::broadcast::ControlEvent;
+                            control_broadcast
+                                .send(ControlEvent::AgentTaskFailed { task_id, message });
+                        }
+                    }
+                }
+            }
+            Err(e) => warn!(target: "delegation", "startup reconciliation failed: {e}"),
+        }
+    }
+
+    // ── ACP pre-warm (per-agent) — skipped for remote agents ────────────────
+    // Deliberately started *after* reconciliation: a recovered session is
+    // already collecting its original request and must stay untouched.
+    for agent in &agent_registry.agents {
+        if agent.mode != "acp" {
+            continue;
+        }
+        let mgr = Arc::clone(&session_manager);
+        let agent_config = agent.clone();
+        let agent_name = agent.name.clone();
+
+        tokio::spawn(async move {
+            match mgr.prewarm_agent(&agent_config).await {
+                Ok(sid) => {
+                    info!(target: "agent", "ACP pre-warm [{}]: session ready (sid={sid})", agent_name);
+                }
+                Err(e) => {
+                    warn!(target: "agent", "ACP pre-warm [{}]: init failed: {e}", agent_name);
+                }
+            }
+        });
+    }
+
+    // ── ACP keep-alive daemon ────────────────────────────────────────────────
+    if config.agent_acp_keepalive_enabled {
+        let acp_agents: Vec<_> = agent_registry
+            .agents
+            .iter()
+            .filter(|a| a.mode == "acp")
+            .cloned()
+            .collect();
+
+        if !acp_agents.is_empty() {
+            seneschal_extras::daemon::AcpKeepAliveDaemon {
+                interval_secs: config.agent_acp_keepalive_interval_secs,
+                manager: Arc::clone(&session_manager),
+                configs: acp_agents,
+            }
+            .spawn();
+
+            info!(target: "agent", "ACP keep-alive daemon started (interval={}s)",
+                  config.agent_acp_keepalive_interval_secs);
+        }
+    }
+
     // `permission_gate` is created earlier (right after Config::from_env) so
     // it can be shared with the tool/agent setup that runs before this point.
 
@@ -2148,7 +2319,10 @@ async fn async_main() -> Result<()> {
                     .replace("{date_str}", &date_str)
             };
             transcript_tx
-                .send(PipelineFrame::SystemNotification { text: notification })
+                .send(PipelineFrame::SystemNotification {
+                    text: notification,
+                    delivery_id: None,
+                })
                 .await
                 .ok();
         } else {
@@ -2157,6 +2331,7 @@ async fn async_main() -> Result<()> {
             transcript_tx
                 .send(PipelineFrame::SystemNotification {
                     text: msg.to_string(),
+                    delivery_id: None,
                 })
                 .await
                 .ok();
@@ -2205,6 +2380,90 @@ async fn async_main() -> Result<()> {
                         // Inject pending agent results when AnnouncementWindow allows it.
                         let maybe_announcement = announcement_window.lock().unwrap().pop_announcement();
                         if let Some(announcement) = maybe_announcement {
+                            let delegation_id = announcement.delegation_id.clone();
+                            let task = announcement.task;
+                            let result = announcement.result;
+
+                            // Durable results are claimed (`pending -> in_flight`)
+                            // immediately before the pipeline handoff. The
+                            // acknowledgement happens downstream in `llm_task`
+                            // after acceptance, so a crash in this window is
+                            // recovered as `pending` at the next startup.
+                            if let Some(ref id) = delegation_id {
+                                match db.get_delegation(id).await {
+                                    Ok(Some(row)) => {
+                                        use seneschal_common::db::DeliveryStatus;
+                                        match row.delivery_status {
+                                            DeliveryStatus::Delivered => {
+                                                info!(
+                                                    target: "delegation",
+                                                    "announcement for {id} was already delivered"
+                                                );
+                                                continue;
+                                            }
+                                            DeliveryStatus::InFlight => {
+                                                info!(
+                                                    target: "delegation",
+                                                    "announcement for {id} is already in flight"
+                                                );
+                                                continue;
+                                            }
+                                            DeliveryStatus::NotRequired => {
+                                                info!(
+                                                    target: "delegation",
+                                                    "announcement for {id} does not require delivery"
+                                                );
+                                                continue;
+                                            }
+                                            DeliveryStatus::Pending => {}
+                                        }
+                                        match db.claim_delivery(id).await {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                info!(
+                                                    target: "delegation",
+                                                    "delivery claim for {id} was lost to another consumer"
+                                                );
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    target: "delegation",
+                                                    "delivery claim failed for {id}: {e}; requeueing"
+                                                );
+                                                announcement_window
+                                                    .lock()
+                                                    .unwrap()
+                                                    .queue_delegation_announcement(
+                                                        id.clone(),
+                                                        task,
+                                                        result,
+                                                    );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    // A durable id without a ledger row: keep the
+                                    // legacy handoff so the result is not lost.
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        warn!(
+                                            target: "delegation",
+                                            "delivery lookup failed for {id}: {e}; requeueing"
+                                        );
+                                        announcement_window
+                                            .lock()
+                                            .unwrap()
+                                            .queue_delegation_announcement(
+                                                id.clone(),
+                                                task,
+                                                result,
+                                            );
+                                        continue;
+                                    }
+                                }
+                            }
+
                             // issue #221: the announcement previously injected the FULL
                             // rewritten task into the LLM history (a third copy — the
                             // tool-call args and this one already carry it). Keep the
@@ -2212,11 +2471,40 @@ async fn async_main() -> Result<()> {
                             // result, which is enough for the model to announce it
                             // naturally without dragging the whole task around.
                             let task_short =
-                                seneschal_core::pipeline::truncate_chars(&announcement.task, 80);
+                                seneschal_core::pipeline::truncate_chars(&task, 80);
                             let notification = seneschal_common::i18n::get_notification("background_task_done", &config.language)
                                 .replace("{task}", &task_short)
-                                .replace("{result}", &announcement.result);
-                            transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
+                                .replace("{result}", &result);
+                            if transcript_tx
+                                .send(PipelineFrame::SystemNotification {
+                                    text: notification,
+                                    delivery_id: delegation_id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                warn!(
+                                    target: "delegation",
+                                    "pipeline handoff failed for {:?}; requeueing",
+                                    delegation_id
+                                );
+                                if let Some(ref id) = delegation_id {
+                                    let _ = db.release_delivery(id).await;
+                                    announcement_window
+                                        .lock()
+                                        .unwrap()
+                                        .queue_delegation_announcement(
+                                            id.clone(),
+                                            task,
+                                            result,
+                                        );
+                                } else {
+                                    announcement_window
+                                        .lock()
+                                        .unwrap()
+                                        .queue_announcement(task, result);
+                                }
+                            }
                         }
 
                         let chunk: AudioChunk = tokio::select! {
@@ -2251,22 +2539,37 @@ async fn async_main() -> Result<()> {
                                             } else {
                                                 correlation_id.clone()
                                             };
-                                            const ERROR_PREFIXES: &[&str] = &[
-                                                "ACP error:",
-                                                "ACP spawn error:",
-                                                "ACP init error:",
-                                                "ACP send error:",
-                                                "Agent error:",
-                                                "Deep worker error:",
-                                                "Deep worker timeout",
-                                                "Hermes",
-                                                "Visible session error:",
-                                                "Visible agent send error:",
-                                                "OpenCode session error:",
-                                            ];
-                                            let is_error = ERROR_PREFIXES
-                                                .iter()
-                                                .any(|p| result.starts_with(p));
+                                            // The durable ledger is authoritative for
+                                            // success/failure. Text-prefix guessing is
+                                            // only the fallback for untracked results.
+                                            let is_error = if correlation_id.is_empty() {
+                                                seneschal_extras::run_agent::is_agent_error_result(
+                                                    &result,
+                                                )
+                                            } else {
+                                                match db.get_delegation(&correlation_id).await {
+                                                    Ok(Some(row)) => matches!(
+                                                        row.status,
+                                                        seneschal_common::db::DelegationStatus::Failed
+                                                            | seneschal_common::db::DelegationStatus::Cancelled
+                                                            | seneschal_common::db::DelegationStatus::Interrupted
+                                                    ),
+                                                    Ok(None) => {
+                                                        seneschal_extras::run_agent::is_agent_error_result(
+                                                            &result,
+                                                        )
+                                                    }
+                                                    Err(e) => {
+                                                        warn!(
+                                                            target: "delegation",
+                                                            "result status lookup failed for {correlation_id}: {e}"
+                                                        );
+                                                        seneschal_extras::run_agent::is_agent_error_result(
+                                                            &result,
+                                                        )
+                                                    }
+                                                }
+                                            };
                                             #[cfg(feature = "tui")]
                                             {
                                                 if is_error {
@@ -2352,7 +2655,16 @@ async fn async_main() -> Result<()> {
                                                 }).await.ok();
                                             }
                                         } else {
-                                            announcement_window.lock().unwrap().queue_announcement(task, result);
+                                            let mut window = announcement_window.lock().unwrap();
+                                            if correlation_id.is_empty() {
+                                                window.queue_announcement(task, result);
+                                            } else {
+                                                window.queue_delegation_announcement(
+                                                    correlation_id,
+                                                    task,
+                                                    result,
+                                                );
+                                            }
                                         }
                                     }
                                     ProactiveEvent::InferenceDaemon { .. } => {}
@@ -2360,7 +2672,13 @@ async fn async_main() -> Result<()> {
                                         let prompt = seneschal_common::i18n::get_notification("l1_saturated", &config.language)
                                             .replace("{total_chars}", &total_chars.to_string())
                                             .replace("{threshold}", &threshold.to_string());
-                                        transcript_tx.send(PipelineFrame::SystemNotification { text: prompt }).await.ok();
+                                        transcript_tx
+                                            .send(PipelineFrame::SystemNotification {
+                                                text: prompt,
+                                                delivery_id: None,
+                                            })
+                                            .await
+                                            .ok();
                                     }
                                     ProactiveEvent::AgentQuestion { task_id, agent_name, question, options, response_tx } => {
                                         // ── Mode "full" (issue #167) ────────────────────────
@@ -2456,7 +2774,10 @@ async fn async_main() -> Result<()> {
                                              (`always` si consintió, `reject` si rechazó)."
                                         );
                                         transcript_tx
-                                            .send(PipelineFrame::SystemNotification { text: llm_prompt })
+                                            .send(PipelineFrame::SystemNotification {
+                                                text: llm_prompt,
+                                                delivery_id: None,
+                                            })
                                             .await
                                             .ok();
                                     }
@@ -2532,7 +2853,13 @@ async fn async_main() -> Result<()> {
                                                     .replace("{time_str}", &time_str)
                                                     .replace("{date_str}", &date_str)
                                             };
-                                            transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
+                                            transcript_tx
+                                .send(PipelineFrame::SystemNotification {
+                                    text: notification,
+                                    delivery_id: None,
+                                })
+                                .await
+                                .ok();
                                             startup_greeted = true;
                                         }
                                     }
@@ -2605,6 +2932,7 @@ async fn async_main() -> Result<()> {
                                             transcript_tx
                                                 .send(PipelineFrame::SystemNotification {
                                                     text: milestone,
+                                                    delivery_id: None,
                                                 })
                                                 .await
                                                 .ok();

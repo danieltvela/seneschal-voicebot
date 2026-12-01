@@ -40,12 +40,18 @@ pub struct SearchResult {
 }
 
 /// SQLite database for persistent chat history.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Database {
     pool: SqlitePool,
 }
 
 impl Database {
+    /// Controlled crate-internal access for sibling persistence modules.
+    /// SQLx stays an implementation detail of this module tree.
+    pub(crate) fn database_pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub async fn new(database_path: &str) -> Result<Self> {
         if let Some(parent) = Path::new(database_path).parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -107,6 +113,10 @@ impl Database {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id)")
             .execute(&self.pool)
             .await?;
+
+        // Durable delegation ledger (issue #8): additive migration. Kept in a
+        // sibling module so the state machine and its SQL live together.
+        super::delegations::migrate(&self.pool).await?;
 
         // User profile: one row per fact key, updated in place.
         sqlx::query(

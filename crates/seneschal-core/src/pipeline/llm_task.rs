@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::frames::PipelineFrame;
 use super::fsm::PipelineState;
@@ -73,6 +73,18 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
     }
 }
 
+/// Background tools that represent a *delegation*: their immediate placeholder
+/// is an acknowledgement, not the delegated task's terminal result. The
+/// durable ledger records the real outcome later (issue #8).
+pub fn is_delegated_background_tool(name: &str) -> bool {
+    if name == "run_deep_task" {
+        return true;
+    }
+    // Generic shell background execution is not a delegation: its immediate
+    // result is terminal and must stay tracked.
+    name.starts_with("run_") && name != "run_shell"
+}
+
 /// Stable Control wire origin for a finalized user utterance (issue #41).
 fn transcript_source(is_text_input: bool) -> Option<String> {
     Some(if is_text_input { "text" } else { "voice" }.to_string())
@@ -124,17 +136,20 @@ pub async fn llm_task(
             }
         };
 
-        // Decode the incoming frame into (text, tool_continuation, is_text_input, is_system_notification).
-        let (text, tool_continuation, is_text_input, is_system_notification) = match frame {
-            PipelineFrame::TranscriptReady { text, .. } => (text, false, false, false),
-            PipelineFrame::TextInput { text } => (text, false, true, false),
-            PipelineFrame::SystemNotification { text } => (text, false, false, true),
-            PipelineFrame::AgentResult {
-                tool_call_id: Some(_),
-                ..
-            } => (String::new(), true, false, false),
-            _ => continue, // unexpected frame type — wait for next
-        };
+        // Decode the incoming frame into (text, tool_continuation, is_text_input, is_system_notification, delivery_id).
+        let (text, tool_continuation, is_text_input, is_system_notification, delivery_id) =
+            match frame {
+                PipelineFrame::TranscriptReady { text, .. } => (text, false, false, false, None),
+                PipelineFrame::TextInput { text } => (text, false, true, false, None),
+                PipelineFrame::SystemNotification { text, delivery_id } => {
+                    (text, false, false, true, delivery_id)
+                }
+                PipelineFrame::AgentResult {
+                    tool_call_id: Some(_),
+                    ..
+                } => (String::new(), true, false, false, None),
+                _ => continue, // unexpected frame type — wait for next
+            };
 
         // Wait for consolidation to finish before starting a new turn.
         loop {
@@ -204,6 +219,24 @@ pub async fn llm_task(
                 s.add_internal_notification(&text);
             }
             turn_commit_counter.fetch_add(1, Ordering::SeqCst);
+
+            // The frame carried the ledger idempotency key: acknowledge only
+            // after the notification was accepted into the turn. A crash
+            // before this point leaves the row `in_flight`, which startup
+            // recovery resets to `pending` (issue #8).
+            if let Some(delivery_id) = delivery_id {
+                match db.ack_delivery(&delivery_id).await {
+                    Ok(true) => debug!(target: "delegation", "delivery {delivery_id} acknowledged"),
+                    Ok(false) => info!(
+                        target: "delegation",
+                        "delivery {delivery_id} was already acknowledged; duplicate frame"
+                    ),
+                    Err(e) => warn!(
+                        target: "delegation",
+                        "failed to acknowledge delivery {delivery_id}: {e}"
+                    ),
+                }
+            }
         } else if !tool_continuation {
             let appended = {
                 let mut s = llm_session.lock().unwrap();
@@ -545,7 +578,10 @@ pub async fn llm_task(
                                 || placeholder.starts_with("Unknown tool:")
                             {
                                 tracker.fail(&tc_id, placeholder.clone());
-                            } else {
+                            } else if !is_delegated_background_tool(&name) {
+                                // The immediate placeholder of a delegated task
+                                // is only an acknowledgement. Its real terminal
+                                // result arrives through the durable ledger.
                                 tracker.complete(&tc_id, placeholder.clone());
                             }
                             proactive_tx
@@ -765,6 +801,15 @@ mod tests {
     fn transcript_source_distinguishes_text_and_voice() {
         assert_eq!(transcript_source(true), Some("text".to_string()));
         assert_eq!(transcript_source(false), Some("voice".to_string()));
+    }
+
+    #[test]
+    fn delegated_ack_is_not_the_terminal_result() {
+        assert!(is_delegated_background_tool("run_deep_task"));
+        assert!(is_delegated_background_tool("run_hermes"));
+        assert!(!is_delegated_background_tool("run_shell"));
+        assert!(!is_delegated_background_tool("web_search"));
+        assert!(!is_delegated_background_tool("current_time"));
     }
 
     /// Streams one token per request, enough for a full `Transcript` →
