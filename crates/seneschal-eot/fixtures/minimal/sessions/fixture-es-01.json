@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "session_id": "fixture-es-01",
+  "split": "calibration",
+  "language": "es",
+  "profile": "command",
+  "microphone_condition": "headset",
+  "consent": {
+    "granted": true,
+    "participant_id": "fixture",
+    "basis": "synthetic fixture; no human audio"
+  },
+  "wav_sha256": "0057d2a55757b6cc53aefc9ed17e3e2ecddf8bdd9a1f9bee99c2a0d9b05e1374",
+  "sample_rate": 16000,
+  "channels": 1,
+  "duration_samples": 8000,
+  "finalized": true,
+  "dropped_samples": 0,
+  "config": {
+    "endpointing_ms": 300,
+    "hold_ms": 800,
+    "preroll_ms": 300,
+    "final_timeout_ms": 2500,
+    "vad_probe_ms": 200,
+    "vad_start_threshold": 0.65,
+    "vad_end_threshold": 0.45,
+    "stt_language": "es-ES",
+    "stt_model": "nemotron-3.5",
+    "stt_provider": "nemotron"
+  },
+  "app_revision": "fixture",
+  "service_version": "none"
+}

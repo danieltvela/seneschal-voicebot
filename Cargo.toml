@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/asr",
+    "crates/seneschal-eot",
     "crates/seneschal-common",
     "crates/seneschal-models",
     "crates/seneschal-core",
@@ -33,6 +34,7 @@ documentation = "https://github.com/danieltvela/seneschal-voicebot"
 [dependencies]
 # Always-present workspace crates (core voice pipeline)
 asr = { path = "crates/asr" }
+seneschal-eot = { path = "crates/seneschal-eot" }
 seneschal-common = { path = "crates/seneschal-common" }
 seneschal-core = { path = "crates/seneschal-core" }
 seneschal-worker = { path = "crates/seneschal-worker" }
@@ -185,6 +187,9 @@ avspeech = ["dep:objc2", "dep:block2", "dep:objc2-foundation", "dep:objc2-avf-au
 openai-tts = ["seneschal-core/openai-tts", "seneschal-common/openai-tts"]
 # STT — remote transcription via an OpenAI-compatible API (issue #17)
 openai-stt = ["seneschal-core/openai-stt", "seneschal-common/openai-stt"]
+# EOT evidence pipeline (issue #42): opt-in Smart Turn ONNX inference only.
+# Never part of default/full; `make qa` loads no model.
+eot-smart-turn = ["seneschal-eot/smart-turn", "asr/eot-smart-turn"]
 # STT backends
 speaker = ["dep:sherpa-rs", "seneschal-core/speaker", "seneschal-common/speaker"]
 parakeet = ["dep:parakeet-rs", "seneschal-core/parakeet", "seneschal-common/parakeet"]

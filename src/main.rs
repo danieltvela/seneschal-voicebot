@@ -10,6 +10,7 @@
 mod audio_events;
 mod config;
 mod db;
+mod eot_capture;
 // dream → seneschal_memory::dream
 // llm → seneschal_core::llm
 // memory → seneschal_core::memory
@@ -2202,6 +2203,10 @@ async fn async_main() -> Result<()> {
     #[cfg(not(feature = "control"))]
     type AudioTestState = ();
     let mut active_audio_test: Option<AudioTestState> = None;
+    // Passive EOT corpus tap (issue #42). Default-off; an enabled but
+    // incomplete/consent-less configuration is a hard startup error.
+    let mut eot_capture =
+        eot_capture::EotCapture::from_env().context("EOT recording configuration is incomplete")?;
     tokio::select! {
                 _ = async {
                     loop {
@@ -2785,6 +2790,12 @@ async fn async_main() -> Result<()> {
                         };
                         let mono = resample_nearest(&mono, chunk.sample_rate, config.sample_rate);
 
+                        // Passive EOT tap: exactly the signal STT consumes,
+                        // before any diagnostic/gate branch (issue #42).
+                        if let Some(capture) = eot_capture.as_mut() {
+                            capture.feed(&mono);
+                        }
+
                         // Live input level for the desktop VU meter (issue #34).
                         // Computed after downmix/resample so it matches the exact
                         // signal the STT consumes; the broadcast send is non-blocking.
@@ -2922,6 +2933,21 @@ async fn async_main() -> Result<()> {
                     shutdown.store(true, Ordering::SeqCst);
                 }
             }
+
+    if let Some(capture) = eot_capture.take() {
+        match capture.finish() {
+            Ok(recorded) => info!(
+                target: "eot_capture",
+                path = %recorded.path.display(),
+                samples = recorded.duration_samples,
+                valid = recorded.valid,
+                "EOT recording finalized"
+            ),
+            Err(error) => {
+                error!(target: "eot_capture", "EOT recording finalization failed: {error:#}")
+            }
+        }
+    }
 
     Ok(())
 }

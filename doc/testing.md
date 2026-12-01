@@ -109,6 +109,26 @@ contract proof (see `doc/e2e.md`).
 When a budget trips in L3, run the `vad_probe_calibration` audit first —
 Silero's probability behavior on synthetic audio is the usual suspect.
 
+## EOT evidence tests (issue #42)
+
+`cargo test -p seneschal-eot` is entirely deterministic: synthetic PCM16 bundles
+exercise WAV/hash/consent/coverage validation, streaming recorder round-trips,
+sample-clocked replay, identical PCM slices, stale results, both baselines,
+hand-computed false-cut/latency/stratification denominators, shadow queue
+overflow/errors/panics, idle-silence gating, turn-start PCM parity between shadow
+and replay, live stale/superseded dispositions, capture-writer backpressure and
+Smart Turn log-mel shape/silence behavior. A capture→trace→replay test proves
+non-empty provider traces produce the recorded ASR-final latency. No model,
+service, audio device or credential is read.
+
+`cargo test -p asr` adds the gate/provider layers: read-only probe observations
+do not alter `GateAction` sequences, observation offsets are chunking-invariant
+and bounded, shadow is default-off, and a fake-server scenario proves the
+ordered `SpeechEvent` stream is identical with shadow off/on.
+
+Smart Turn ONNX parity is `#[ignore]` behind `--features smart-turn` and requires
+`EOT_MODEL_PATH`/`EOT_MODEL_SHA256`; it is never discovered by `make qa`.
+
 ## Debugging Binary
 
 The `test_stt_plus` binary provides standalone STT testing without full pipeline:

@@ -48,6 +48,32 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_ONSET_END_PEAK` | `0.01` | Amplitude fallback only: peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
 | `STT_FINAL_TIMEOUT_MS` | `2500` | How long a held Nemotron turn waits for its endpointing final before the stream is reset. A pending acoustic onset (speech resumed during the hold) is promoted and replayed; late transcripts from the old epoch are rejected until the clear acknowledgement. Also bounds the pending replay buffer. |
 | `STT_KEEPALIVE_SECS` | `15` | While no turn is being streamed, send `input_audio_buffer.clear` at this interval so the server's socket read timeout cannot drop the session. Minimum 5 s. |
+
+### EOT evidence and shadow (issue #42)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EOT_RECORDING_ENABLED` | `0` | Passive corpus capture from the exact STT signal. Disabled writes nothing. Enabling requires **all** values below plus `EOT_CONSENT=granted`; a missing value is a hard startup error. |
+| `EOT_CORPUS_DIR` | — | Root of the private immutable corpus store (kept outside git). |
+| `EOT_SESSION_ID` | — | Pseudonymous id restricted to `[A-Za-z0-9_-]+`. |
+| `EOT_CONSENT` | — | Must be `granted` (or `yes`/`1`) when recording. |
+| `EOT_PARTICIPANT_ID`, `EOT_CONSENT_BASIS` | — | Pseudonymous participant/group and consent provenance. |
+| `EOT_SPLIT` | — | `calibration` \| `validation` \| `test`; frozen by session group. |
+| `EOT_LANGUAGE` | — | `es` \| `en` \| `mixed`. |
+| `EOT_PROFILE` | — | `command` \| `conversation`. |
+| `EOT_MIC_CONDITION` | — | Microphone/noise condition label. |
+| `EOT_RECORDING_MAX_MINUTES` | `10` | Bounded capture length; overflow invalidates the session. |
+| `EOT_TRACE_PATH` | _(derived)_ | JSONL trace sink. When recording is enabled it defaults to `<EOT_CORPUS_DIR>/traces/<EOT_SESSION_ID>.jsonl`; set explicitly for manual runs. |
+| `EOT_SHADOW_ENABLED` | `0` | Diagnostics-only `p_turn_complete` JSONL observations. Never emits `SpeechEvent` or changes turn policy. |
+| `EOT_SHADOW_PATH` | — | JSONL sink; required when shadow is enabled. |
+| `EOT_MODEL_PATH` | — | Pinned Smart Turn v3 CPU ONNX artifact; only read when shadow is enabled and the `eot-smart-turn` feature is built. |
+| `EOT_MODEL_SHA256` | — | Required pinned artifact hash. |
+| `EOT_SHADOW_CADENCE_MS` | `100` | Shadow scoring cadence during a pause. |
+| `EOT_SHADOW_CONTEXT_MS` | `8000` | Shadow causal context bound. |
+| `EOT_SHADOW_QUEUE` | `16` | Bounded shadow job queue; overflow is a diagnostic gap, never a block. |
+
+See [eot-evaluation.md](eot-evaluation.md).
+
 | `LLM_URL` | `http://127.0.0.1:8000` | LLM server URL (mlx-lm default; oMLX is 8001) |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>`; leave unset for local servers with no auth. Settings can write it to TOML, but never returns it in snapshots; an env override remains read-only. |
 | `LLM_MODEL` | `qwen3.8-27b` | Model name sent in the `model` field of API requests. |

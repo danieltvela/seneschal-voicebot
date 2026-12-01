@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "corpus_version": "fixture-synthetic-v1",
+  "created_revision": "issue-42",
+  "split_policy": "single synthetic session; format only",
+  "sessions": [
+    "fixture-es-01"
+  ]
+}

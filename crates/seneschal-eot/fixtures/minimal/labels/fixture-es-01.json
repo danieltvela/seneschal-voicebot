@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "session_id": "fixture-es-01",
+  "turns": [
+    {
+      "turn_id": "t1",
+      "start_sample": 0,
+      "last_spoken_sample": 4000,
+      "end_sample": 8000,
+      "pauses": [
+        {
+          "pause_id": "p-hold",
+          "start_sample": 1600,
+          "end_sample": 3200,
+          "kind": "comma",
+          "label": "hold",
+          "trigger_sample": 1600,
+          "notes": "synthetic"
+        },
+        {
+          "pause_id": "p-eot",
+          "start_sample": 4000,
+          "end_sample": 8000,
+          "kind": "turn_end",
+          "label": "eot",
+          "trigger_sample": 4020,
+          "notes": "synthetic"
+        }
+      ]
+    }
+  ]
+}

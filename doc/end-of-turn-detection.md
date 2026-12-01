@@ -2,7 +2,7 @@
 
 **Status:** research baseline — inputs for future investigations and experiments
 **Date:** 2026-10-14
-**Related:** [stt-contract.md](stt-contract.md) (P1–P6, the current mechanism), [env-vars.md](env-vars.md) (canonical knobs), `tasks/stt-audit-report-2026-08-25.md` (internal audit, source of the measured numbers)
+**Related:** [stt-contract.md](stt-contract.md) (P1–P6, the current mechanism), [env-vars.md](env-vars.md) (canonical knobs), `tasks/stt-audit-report-2026-08-25.md` (internal audit, source of the measured numbers), [eot-evaluation.md](eot-evaluation.md) (issue #42 corpus/replay/shadow implementation and no-go status)
 
 This document consolidates (1) the current Seneschal end-of-speech mechanism and its measured behavior, (2) what human conversation research says about turn-taking timing, (3) what production voice systems ship, and (4) the state of the art in semantic / audio-native end-of-turn (EOT) detection. It closes with options, open questions, and a test plan. Sources are numbered `[S#]` and listed at the end.
 
