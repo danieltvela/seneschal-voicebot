@@ -83,6 +83,12 @@ async fn real_service_completes_a_fixture_turn() {
         hold_ms: asr::gate::DEFAULT_HOLD_MS,
         onset_peak: asr::gate::DEFAULT_ONSET_PEAK,
         onset_end_peak: asr::gate::DEFAULT_ONSET_END_PEAK,
+        vad_model: std::env::var("VAD_MODEL")
+            .unwrap_or_else(|_| "models/ggml-silero-vad.bin".to_string()),
+        probe_ms: 200,
+        vad_start_threshold: 0.65,
+        vad_end_threshold: 0.45,
+        final_timeout_ms: asr::config::DEFAULT_FINAL_TIMEOUT_MS,
         keepalive_secs: 60,
         gate_enabled: true,
     };
@@ -165,6 +171,12 @@ async fn onset_survives_repeated_turns_after_long_silences() {
         hold_ms: asr::gate::DEFAULT_HOLD_MS,
         onset_peak: asr::gate::DEFAULT_ONSET_PEAK,
         onset_end_peak: asr::gate::DEFAULT_ONSET_END_PEAK,
+        vad_model: std::env::var("VAD_MODEL")
+            .unwrap_or_else(|_| "models/ggml-silero-vad.bin".to_string()),
+        probe_ms: 200,
+        vad_start_threshold: 0.65,
+        vad_end_threshold: 0.45,
+        final_timeout_ms: asr::config::DEFAULT_FINAL_TIMEOUT_MS,
         keepalive_secs: 60,
         gate_enabled: true,
     };

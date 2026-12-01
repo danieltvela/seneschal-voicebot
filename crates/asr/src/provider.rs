@@ -1,10 +1,12 @@
 //! Nemotron 3.5 ASR over the NeMo-Speech.cpp realtime WebSocket.
 //!
-//! The server owns the VAD-driven endpointing. A `.delta` event opens a turn
-//! (there is no separate ASR speech-start event on this endpoint), `.completed`
-//! closes it, and multiple utterances may arrive over one persistent session.
-//! Only the transport changed: events keep the existing `SpeechEvent` /
-//! `NoSpeechGate` contract.
+//! The server owns the VAD-driven endpointing, but the **client** owns the
+//! acoustic onset: [`UtteranceGate`] probes the captured audio with the shared
+//! [`SpeechDetector`] (Silero on CPU) and emits `SpeechStart` before the first
+//! `.delta` reaches the service. A `.completed` (endpointing final) closes the
+//! turn, and multiple utterances arrive over one persistent session. Events
+//! keep the existing `SpeechEvent` / `NoSpeechGate` contract: only the final
+//! transcript ever reaches the LLM.
 //!
 //! ## Why the client resets the stream per utterance
 //!
@@ -16,12 +18,25 @@
 //! the reference service, and fixed by `input_audio_buffer.clear` before each
 //! turn (10/10 turns preserved the first words).
 //!
-//! [`UtteranceGate`] therefore withholds audio that is not part of an utterance
-//! and keeps a real-audio pre-roll (contract P4, the same fix already applied to
-//! the `speech` and legacy OpenAI providers). On onset the worker resets the
-//! session and replays the ring; after `hold_ms` of trailing silence it stops
-//! feeding and lets the service endpoint on the audio it already has.
+//! The gate withholds audio that is not part of an utterance and keeps a
+//! real-audio pre-roll (contract P4). On onset the worker emits `SpeechStart`
+//! and then resets the session and replays the ring; after `hold_ms` of
+//! trailing silence it stops feeding and lets the service endpoint on the audio
+//! it already has.
+//!
+//! ## Event identity vs transport identity
+//!
+//! A new acoustic onset can arrive while the previous transport's final is
+//! still in flight. [`TurnState`] keeps them apart: `event` is the segment the
+//! pipeline follows (`SpeechStart` already emitted), `transport` is the stream
+//! the service is decoding. The old final is emitted with the *old* transport
+//! sequence (the pipeline drops it as stale); only then is the stream reset,
+//! the pending onset promoted and its audio replayed. A bounded recovery
+//! timeout (`STT_FINAL_TIMEOUT_MS`) forces the promotion if the final never
+//! arrives, and transcripts from the old epoch are rejected until
+//! `input_audio_buffer.cleared` is acknowledged.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -31,7 +46,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -39,8 +54,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{debug, info, warn};
 
 use seneschal_common::config::Config;
+use seneschal_core::stt::segmenter::SileroDetector;
 use seneschal_core::stt::wav::encode_pcm16_mono_16k;
-use seneschal_core::stt::{SpeechEvent, SttProvider, TranscriptionQuality};
+use seneschal_core::stt::whisper::load_vad;
+use seneschal_core::stt::{SpeechDetector, SpeechEvent, SttProvider, TranscriptionQuality};
 
 use crate::config::{AsrConfig, SAMPLE_RATE};
 use crate::gate::{GateAction, UtteranceGate};
@@ -56,71 +73,151 @@ enum Command {
     Audio(Vec<f32>),
 }
 
+/// A new acoustic onset detected while the previous transport final is still
+/// in flight.
+///
+/// The pipeline already received the new `SpeechStart` (`event_seq`); the audio
+/// is kept here until the old final arrives (or the recovery timeout fires) and
+/// only then replayed on a reset stream. It must never be attached to the old
+/// `transport_seq`: an old `.completed` that leaked into the new segment would
+/// contaminate the turn.
+#[derive(Debug)]
+struct PendingUtterance {
+    /// Identity emitted to the pipeline at the acoustic onset.
+    event_seq: u64,
+    /// Real audio captured since that onset (bounded).
+    audio: Vec<f32>,
+}
+
 /// Per-connection turn state.
+///
+/// Two identities are tracked separately (contract N1/P2):
+///
+/// - `event`: the acoustic segment the pipeline is following (`SpeechStart`
+///   was emitted for it).
+/// - `transport`: the PCM stream the service is currently decoding. It only
+///   changes when the transport is actually reset (`clear`), so a final that is
+///   still in flight is always reported with the sequence of its own audio.
 #[derive(Debug)]
 struct TurnState {
     /// Next `segment_seq` handed to the pipeline. Starts at 1; 0 is the
     /// legacy "no committed segment" reset value.
     next_seq: u64,
-    /// Sequence of the turn currently open, if any.
-    current: Option<u64>,
-    /// Accumulated partial transcript of the current turn.
+    /// Active acoustic segment (its `SpeechStart` was emitted).
+    event: Option<u64>,
+    /// When the active segment's onset was emitted (performance milestone).
+    event_started_at: Option<Instant>,
+    /// Sequence attached to the audio currently decoded by the service.
+    transport: Option<u64>,
+    /// Accumulated partial transcript of the transport stream.
     partial: String,
-}
-
-impl Default for TurnState {
-    fn default() -> Self {
-        Self {
-            next_seq: 1,
-            current: None,
-            partial: String::new(),
-        }
-    }
+    /// New onset waiting for the previous transport's final.
+    pending: Option<PendingUtterance>,
+    /// `STT_GATE_ENABLED=0` keeps the historical text-gated opening.
+    open_on_delta: bool,
+    /// A reset was sent while a transcript from the previous epoch could still
+    /// be in flight: ignore `.delta`/`.completed` until `cleared` arrives.
+    awaiting_clear_ack: bool,
+    /// When a held transport started waiting for its endpointing final.
+    awaiting_final_since: Option<Instant>,
+    /// Bound on the pending replay buffer (samples).
+    pending_limit_samples: usize,
 }
 
 impl TurnState {
-    /// Open a new turn and emit its `SpeechStart`.
-    async fn open(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) -> u64 {
+    fn new(gate_enabled: bool, pending_limit_samples: usize) -> Self {
+        Self {
+            next_seq: 1,
+            event: None,
+            event_started_at: None,
+            transport: None,
+            partial: String::new(),
+            pending: None,
+            open_on_delta: !gate_enabled,
+            awaiting_clear_ack: false,
+            awaiting_final_since: None,
+            pending_limit_samples,
+        }
+    }
+
+    /// Open a new acoustic segment and emit its `SpeechStart`.
+    async fn open_event(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.current = Some(seq);
+        self.event = Some(seq);
+        self.event_started_at = Some(Instant::now());
         emit(event_tx, SpeechEvent::SpeechStart { segment_seq: seq }).await;
         seq
     }
 
-    /// Close an incomplete turn after a transport failure. The empty final is
-    /// rejected by `NoSpeechGate` and only resets the pipeline FSM.
-    async fn close(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) {
-        if let Some(seq) = self.current.take() {
-            emit(
-                event_tx,
-                SpeechEvent::SpeechEnd {
-                    segment_seq: seq,
-                    quality: TranscriptionQuality::empty(),
-                },
-            )
-            .await;
+    /// Append audio to the pending onset, refusing to grow past the bound.
+    ///
+    /// Returns `false` when the new audio no longer fits; the caller must
+    /// force the transport recovery *before* dropping the beginning of the new
+    /// utterance.
+    fn push_pending(&mut self, audio: &[f32]) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        if pending.audio.len() + audio.len() > self.pending_limit_samples {
+            return false;
         }
-        self.partial.clear();
+        pending.audio.extend_from_slice(audio);
+        true
     }
 
-    /// Supersede the open turn because the stream is being reset for a new
-    /// utterance. The pipeline drops the empty final (NoSpeechGate) and leaves
-    /// LISTENING; the next `.delta` opens the following sequence number.
-    async fn reset_for_new_stream(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) {
-        if self.current.is_some() {
+    /// Close the active acoustic segment after a transport failure. The empty
+    /// final is rejected by `NoSpeechGate` and only resets the pipeline FSM.
+    async fn close(&mut self, event_tx: &mpsc::Sender<SpeechEvent>) {
+        if let Some(seq) = self.event.take() {
             debug!(
                 target: "asr",
-                "Resetting the realtime stream — closing the previous turn with an empty end"
+                "Closing the open turn with an empty end after a transport failure"
             );
-            self.close(event_tx).await;
+            empty_end(event_tx, seq).await;
         }
+        self.event_started_at = None;
+        self.transport = None;
+        self.partial.clear();
+        self.pending = None;
+        self.awaiting_clear_ack = false;
+        self.awaiting_final_since = None;
     }
 }
 
 /// Forward one event, ignoring a closed receiver (the audio loop is gone).
 async fn emit(event_tx: &mpsc::Sender<SpeechEvent>, event: SpeechEvent) {
     let _ = event_tx.send(event).await;
+}
+
+/// Promote a pending acoustic onset to the transport right before its replay.
+///
+/// Called only after the old transport's final was consumed (or the recovery
+/// timeout fired), and immediately before the caller sends the `clear` + the
+/// pending audio; no server event is processed in between, so the old final can
+/// never be attributed to the new sequence.
+///
+/// If the new utterance already reached its own hold window while the previous
+/// final was in flight, its endpointing final is now due: arm the recovery
+/// deadline again so a silent promoted transport cannot stall forever.
+fn promote_pending(state: &mut TurnState, gate: &UtteranceGate, event_seq: u64) {
+    state.transport = Some(event_seq);
+    if !gate.is_streaming() && !gate.is_idle() {
+        state.awaiting_final_since = Some(Instant::now());
+    }
+}
+
+/// Emit an empty `SpeechEnd` for `seq` (NoSpeechGate rejects it, the pipeline
+/// only leaves LISTENING and drops stale sequences).
+async fn empty_end(event_tx: &mpsc::Sender<SpeechEvent>, seq: u64) {
+    emit(
+        event_tx,
+        SpeechEvent::SpeechEnd {
+            segment_seq: seq,
+            quality: TranscriptionQuality::empty(),
+        },
+    )
+    .await;
 }
 
 /// Provider backed by one persistent NeMo-Speech.cpp realtime session.
@@ -130,6 +227,11 @@ pub struct NemotronAsrProvider {
     session: Option<mpsc::Sender<Command>>,
     /// 1 while the WebSocket is connected (observability).
     connected: Arc<AtomicUsize>,
+    /// Detector injected by deterministic tests (production loads Silero from
+    /// `VAD_MODEL` inside the session worker). Kept behind a `Mutex` so the
+    /// provider stays `Sync` for `&self` async trait methods; it is taken once
+    /// when the session worker starts.
+    detector: std::sync::Mutex<Option<Box<dyn SpeechDetector>>>,
 }
 
 impl NemotronAsrProvider {
@@ -142,7 +244,7 @@ impl NemotronAsrProvider {
 
         info!(
             target: "asr",
-            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, endpointing_ms: {}, sample_rate: {}, gate: {}, preroll_ms: {}, hold_ms: {}, onset_peak: {:.3})",
+            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, endpointing_ms: {}, sample_rate: {}, gate: {}, preroll_ms: {}, hold_ms: {}, onset_peak: {:.3}, vad_model: {}, probe_ms: {}, vad_start: {:.2}, vad_end: {:.2})",
             cfg.base_url,
             cfg.model,
             cfg.language,
@@ -152,6 +254,10 @@ impl NemotronAsrProvider {
             cfg.preroll_ms,
             cfg.hold_ms,
             cfg.onset_peak,
+            if cfg.vad_model.is_empty() { "<unset>" } else { &cfg.vad_model },
+            cfg.probe_ms,
+            cfg.vad_start_threshold,
+            cfg.vad_end_threshold,
         );
         if !cfg.gate_enabled {
             warn!(
@@ -166,7 +272,16 @@ impl NemotronAsrProvider {
             client,
             session: None,
             connected: Arc::new(AtomicUsize::new(0)),
+            detector: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Deterministic test seam: use `detector` for acoustic onset instead of
+    /// loading Silero from `VAD_MODEL`.
+    pub fn with_detector(cfg: AsrConfig, detector: Box<dyn SpeechDetector>) -> Result<Self> {
+        let provider = Self::new(cfg)?;
+        *provider.detector.lock().unwrap() = Some(detector);
+        Ok(provider)
     }
 
     /// Start the persistent WebSocket worker on the first real audio chunk.
@@ -175,7 +290,10 @@ impl NemotronAsrProvider {
             let (command_tx, command_rx) = mpsc::channel::<Command>(64);
             let cfg = self.cfg.clone();
             let connected = Arc::clone(&self.connected);
-            tokio::spawn(run_session_loop(cfg, command_rx, event_tx, connected));
+            let detector = self.detector.lock().unwrap().take();
+            tokio::spawn(run_session_loop(
+                cfg, command_rx, event_tx, connected, detector,
+            ));
             self.session = Some(command_tx);
         }
     }
@@ -332,8 +450,25 @@ async fn run_session_loop(
     mut commands: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<SpeechEvent>,
     connected: Arc<AtomicUsize>,
+    detector: Option<Box<dyn SpeechDetector>>,
 ) {
-    let mut state = TurnState::default();
+    // The detector is loaded once for the lifetime of the worker, not per
+    // chunk or utterance; a reconnect keeps the same model instance. Loading
+    // the model is blocking CPU work, so keep it off the async worker thread.
+    let gate_cfg = cfg.clone();
+    let mut gate = match tokio::task::spawn_blocking(move || create_gate(&gate_cfg, detector)).await
+    {
+        Ok(gate) => gate,
+        Err(error) => {
+            warn!(
+                target: "asr",
+                "Acoustic onset detector task failed ({error}); using the amplitude fallback"
+            );
+            amplitude_gate(&cfg)
+        }
+    };
+    let pending_limit_samples = SAMPLE_RATE * (cfg.final_timeout_ms.saturating_add(1_000)) / 1000;
+    let mut state = TurnState::new(cfg.gate_enabled, pending_limit_samples);
     let mut attempt = 0u32;
     loop {
         connected.store(0, Ordering::SeqCst);
@@ -345,8 +480,15 @@ async fn run_session_loop(
                 connected.store(1, Ordering::SeqCst);
                 attempt = 0;
                 debug!(target: "asr", "Realtime ASR WebSocket connected");
-                match run_connected_session(&mut ws, &cfg, &mut commands, &event_tx, &mut state)
-                    .await
+                match run_connected_session(
+                    &mut ws,
+                    &cfg,
+                    &mut commands,
+                    &event_tx,
+                    &mut state,
+                    &mut gate,
+                )
+                .await
                 {
                     Ok(()) => return, // command channel closed: normal shutdown
                     Err(error) => {
@@ -360,6 +502,7 @@ async fn run_session_loop(
         }
 
         state.close(&event_tx).await;
+        gate.reset();
         // Drop audio queued while there was no usable transport.
         while let Ok(command) = commands.try_recv() {
             let _ = command;
@@ -369,6 +512,91 @@ async fn run_session_loop(
         debug!(target: "asr", "Reconnecting Nemotron ASR in {backoff:?}");
         tokio::time::sleep(backoff).await;
     }
+}
+
+/// Build the acoustic-onset gate for one transport worker.
+///
+/// Production loads the shared Silero model on CPU (never on the ASR/LLM/TTS
+/// GPUs). If the model is missing or cannot be loaded, the historical
+/// amplitude gate is used **explicitly and with a warning**: a silent fallback
+/// would make the onset fix look applied when it is not.
+fn create_gate(cfg: &AsrConfig, detector: Option<Box<dyn SpeechDetector>>) -> UtteranceGate {
+    if !cfg.gate_enabled {
+        return amplitude_gate(cfg);
+    }
+    if let Some(detector) = detector {
+        info!(
+            target: "asr",
+            "Acoustic onset detector: injected test detector (probe_ms={}, start={:.2}, end={:.2})",
+            cfg.probe_ms,
+            cfg.vad_start_threshold,
+            cfg.vad_end_threshold,
+        );
+        return UtteranceGate::with_detector(
+            true,
+            cfg.preroll_ms,
+            cfg.hold_ms,
+            cfg.probe_ms,
+            cfg.vad_start_threshold,
+            cfg.vad_end_threshold,
+            detector,
+            SAMPLE_RATE,
+        );
+    }
+    if cfg.vad_model.trim().is_empty() {
+        warn!(
+            target: "asr",
+            "VAD_MODEL is empty: using the amplitude onset fallback (STT_ONSET_PEAK={:.3}, \
+             STT_ONSET_END_PEAK={:.3}). LISTENING and barge-in are NOT detector-backed.",
+            cfg.onset_peak,
+            cfg.onset_end_peak,
+        );
+        return amplitude_gate(cfg);
+    }
+    match load_vad(&cfg.vad_model, None) {
+        Ok(vad) => {
+            info!(
+                target: "asr",
+                "Acoustic onset detector: Silero '{}' on CPU (probe_ms={}, start={:.2}, end={:.2})",
+                cfg.vad_model,
+                cfg.probe_ms,
+                cfg.vad_start_threshold,
+                cfg.vad_end_threshold,
+            );
+            UtteranceGate::with_detector(
+                true,
+                cfg.preroll_ms,
+                cfg.hold_ms,
+                cfg.probe_ms,
+                cfg.vad_start_threshold,
+                cfg.vad_end_threshold,
+                Box::new(SileroDetector::new(vad)),
+                SAMPLE_RATE,
+            )
+        }
+        Err(error) => {
+            warn!(
+                target: "asr",
+                "Silero VAD unavailable at '{}' ({error:#}): falling back to the amplitude onset \
+                 gate (STT_ONSET_PEAK={:.3}). LISTENING and barge-in are NOT detector-backed.",
+                cfg.vad_model,
+                cfg.onset_peak,
+            );
+            amplitude_gate(cfg)
+        }
+    }
+}
+
+/// The explicit amplitude fallback (100 ms chunk peak, historical thresholds).
+fn amplitude_gate(cfg: &AsrConfig) -> UtteranceGate {
+    UtteranceGate::new(
+        cfg.gate_enabled,
+        cfg.preroll_ms,
+        cfg.hold_ms,
+        cfg.onset_peak,
+        cfg.onset_end_peak,
+        SAMPLE_RATE,
+    )
 }
 
 /// Exponential reconnect backoff, capped at 5 s.
@@ -398,6 +626,42 @@ async fn connect_session(cfg: &AsrConfig) -> Result<WsStream> {
     Ok(stream)
 }
 
+/// Wait for the endpointing final of a held transport. Arms a deadline when
+/// `awaiting_final_since` changes and returns when it fires.
+struct FinalDeadline {
+    timeout: Duration,
+    armed_for: Option<Instant>,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl FinalDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            armed_for: None,
+            sleep: None,
+        }
+    }
+
+    /// Re-arm from the current state; call once per loop iteration.
+    fn sync(&mut self, state: &TurnState) {
+        let wanted = state.awaiting_final_since.map(|start| start + self.timeout);
+        if wanted == self.armed_for {
+            return;
+        }
+        self.armed_for = wanted;
+        self.sleep = wanted.map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
+    }
+
+    /// Await the armed deadline (never completes when unarmed).
+    async fn wait(&mut self) {
+        match self.sleep.as_mut() {
+            Some(sleep) => sleep.as_mut().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+}
+
 /// Drive one connected WebSocket until the command channel closes or the
 /// transport fails.
 async fn run_connected_session(
@@ -406,20 +670,13 @@ async fn run_connected_session(
     commands: &mut mpsc::Receiver<Command>,
     event_tx: &mpsc::Sender<SpeechEvent>,
     state: &mut TurnState,
+    gate: &mut UtteranceGate,
 ) -> Result<()> {
     let update = protocol::session_update(SAMPLE_RATE, &cfg.language, cfg.endpointing_ms);
     ws.send(Message::text(update))
         .await
         .context("failed to send session.update")?;
 
-    let mut gate = UtteranceGate::new(
-        cfg.gate_enabled,
-        cfg.preroll_ms,
-        cfg.hold_ms,
-        cfg.onset_peak,
-        cfg.onset_end_peak,
-        SAMPLE_RATE,
-    );
     // An idle WebSocket is dropped by the server's read timeout, so keep it
     // alive with a no-op reset while nothing is being streamed. Consume the
     // immediate first tick so no reset races the `session.update`.
@@ -427,13 +684,16 @@ async fn run_connected_session(
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
     keepalive.tick().await;
 
+    let mut final_deadline = FinalDeadline::new(Duration::from_millis(cfg.final_timeout_ms as u64));
+
     loop {
+        final_deadline.sync(state);
         tokio::select! {
             command = commands.recv() => {
                 match command {
                     None => return Ok(()),
                     Some(Command::Audio(samples)) => {
-                        send_gated(ws, event_tx, state, &mut gate, &samples, cfg).await?;
+                        send_gated(ws, event_tx, state, gate, &samples, cfg).await?;
                     }
                 }
             }
@@ -444,11 +704,35 @@ async fn run_connected_session(
                         .context("failed to send the idle keepalive")?;
                 }
             }
+            _ = final_deadline.wait() => {
+                recover_awaiting_final(ws, event_tx, state, gate, cfg).await?;
+                final_deadline.armed_for = None;
+                final_deadline.sleep = None;
+            }
             message = ws.next() => {
                 match message {
                     None => anyhow::bail!("realtime ASR WebSocket closed"),
                     Some(Ok(Message::Text(text))) => {
-                        handle_event(&text, event_tx, state, &mut gate).await?;
+                        if let Some(audio) =
+                            handle_event(&text, event_tx, state, gate).await?
+                        {
+                            // The previous final closed the old transport:
+                            // reset it and replay the pending acoustic onset
+                            // that arrived while it was in flight.
+                            debug!(
+                                target: "asr",
+                                "Previous final received — resetting the stream and replaying the pending onset ({} ms)",
+                                audio.len() * 1000 / SAMPLE_RATE,
+                            );
+                            ws.send(Message::text(protocol::clear()))
+                                .await
+                                .context("failed to reset the realtime ASR stream")?;
+                            if !audio.is_empty() {
+                                ws.send(Message::binary(encode_pcm16_le(&audio)))
+                                    .await
+                                    .context("failed to replay the pending utterance onset")?;
+                            }
+                        }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         ws.send(Message::Pong(payload))
@@ -467,6 +751,10 @@ async fn run_connected_session(
 }
 
 /// Gate one chunk and transport what the gate decided.
+///
+/// Event ordering is part of the contract: on an acoustic onset the
+/// `SpeechStart` is emitted *before* the transport is reset, so LISTENING and
+/// barge-in never wait for the WebSocket or the model.
 async fn send_gated(
     ws: &mut WsStream,
     event_tx: &mpsc::Sender<SpeechEvent>,
@@ -477,27 +765,98 @@ async fn send_gated(
 ) -> Result<()> {
     match gate.step(samples) {
         GateAction::Silent => Ok(()),
-        GateAction::Open(audio) => {
+        GateAction::Feed(audio) => {
+            if state.pending.is_some() {
+                if state.push_pending(&audio) {
+                    return Ok(());
+                }
+                // The pending buffer is the bound on how long the old final may
+                // remain in flight: recover now, before dropping the beginning
+                // of the new utterance.
+                warn!(
+                    target: "asr",
+                    "Pending acoustic onset reached its audio bound — forcing the transport recovery"
+                );
+                recover_awaiting_final(ws, event_tx, state, gate, cfg).await?;
+            }
+            ws.send(Message::binary(encode_pcm16_le(&audio)))
+                .await
+                .context("failed to send audio to the realtime ASR session")
+        }
+        GateAction::Open { audio } => {
+            let onset = Instant::now();
             // A fresh stream per utterance: supersede the open turn and reset
             // the service's encoder/predictor state before replaying the onset.
-            state.reset_for_new_stream(event_tx).await;
+            let superseded = state.event.is_some() || state.transport.is_some();
+            if superseded {
+                state.close(event_tx).await;
+            }
+            let seq = state.open_event(event_tx).await;
+            state.transport = Some(seq);
+            state.partial.clear();
+            state.awaiting_final_since = None;
+            // If a transcript from the superseded stream can still be in
+            // flight, ignore it until the server acknowledges the clear.
+            state.awaiting_clear_ack = superseded;
+
             ws.send(Message::text(protocol::clear()))
                 .await
                 .context("failed to reset the realtime ASR stream")?;
+            debug!(
+                target: "performance",
+                seq,
+                "SpeechStart → clear sent (+{} µs)",
+                onset.elapsed().as_micros(),
+            );
             if !audio.is_empty() {
                 ws.send(Message::binary(encode_pcm16_le(&audio)))
                     .await
                     .context("failed to send the utterance onset")?;
             }
+            info!(
+                target: "performance",
+                seq,
+                "Acoustic onset → SpeechStart emitted → stream reset + onset PCM sent ({} µs)",
+                onset.elapsed().as_micros(),
+            );
             Ok(())
         }
-        GateAction::Feed(audio) => ws
-            .send(Message::binary(encode_pcm16_le(&audio)))
-            .await
-            .context("failed to send audio to the realtime ASR session"),
+        GateAction::Resume { audio } => {
+            // Speech resumed while the previous final is still in flight. Emit
+            // the new segment identity immediately (UI/cancellation stay
+            // responsive) but keep the old transport untouched: clearing it now
+            // could discard the final that is about to arrive.
+            let seq = state.open_event(event_tx).await;
+            if let Some(stale) = state.pending.take() {
+                // A second resumed onset before the old final: the previous
+                // pending identity never reached the service. Close it with an
+                // empty end; the pipeline drops it as stale.
+                debug!(
+                    target: "asr",
+                    seq,
+                    stale_seq = stale.event_seq,
+                    "Resumed onset superseded a still-pending acoustic segment"
+                );
+                empty_end(event_tx, stale.event_seq).await;
+            }
+            debug!(
+                target: "asr",
+                seq,
+                buffered_ms = audio.len() * 1000 / SAMPLE_RATE,
+                "Pending acoustic onset — waiting for the previous final before resetting"
+            );
+            state.pending = Some(PendingUtterance {
+                event_seq: seq,
+                audio,
+            });
+            Ok(())
+        }
         GateAction::Hold => {
             // The service has already received enough trailing silence for its
             // endpointing to fire; stop feeding until the next onset.
+            if state.transport.is_some() {
+                state.awaiting_final_since.get_or_insert_with(Instant::now);
+            }
             debug!(
                 target: "asr",
                 "Turn hold: waiting for the service final (endpointing_ms={})",
@@ -508,13 +867,80 @@ async fn send_gated(
     }
 }
 
+/// Recover a held transport whose endpointing final never arrived.
+///
+/// The old stream is reset, the pending acoustic onset (if any) is promoted and
+/// replayed, and transcripts from the old epoch are rejected until the server
+/// acknowledges the clear (`input_audio_buffer.cleared`). Without the epoch
+/// guard a late final could be attached to the new segment.
+async fn recover_awaiting_final(
+    ws: &mut WsStream,
+    event_tx: &mpsc::Sender<SpeechEvent>,
+    state: &mut TurnState,
+    gate: &mut UtteranceGate,
+    cfg: &AsrConfig,
+) -> Result<()> {
+    let Some(since) = state.awaiting_final_since.take() else {
+        return Ok(());
+    };
+    let pending_ms = state
+        .pending
+        .as_ref()
+        .map(|pending| pending.audio.len() * 1000 / SAMPLE_RATE)
+        .unwrap_or(0);
+    warn!(
+        target: "asr",
+        waited_ms = since.elapsed().as_millis(),
+        timeout_ms = cfg.final_timeout_ms,
+        pending_ms,
+        "No endpointing final within the recovery timeout — resetting the realtime stream"
+    );
+
+    if let Some(seq) = state.transport.take() {
+        // Abandon the old transport. If a newer acoustic onset already opened
+        // its own segment, this empty end is stale and the pipeline drops it.
+        empty_end(event_tx, seq).await;
+    }
+    state.partial.clear();
+    state.awaiting_clear_ack = true;
+
+    ws.send(Message::text(protocol::clear()))
+        .await
+        .context("failed to reset the realtime ASR stream after the final timeout")?;
+
+    if let Some(pending) = state.pending.take() {
+        debug!(
+            target: "asr",
+            seq = pending.event_seq,
+            "Replaying the pending acoustic onset after the recovery reset"
+        );
+        promote_pending(state, gate, pending.event_seq);
+        if !pending.audio.is_empty() {
+            ws.send(Message::binary(encode_pcm16_le(&pending.audio)))
+                .await
+                .context("failed to replay the pending utterance onset")?;
+        }
+    } else {
+        // No pending onset: the acoustic turn is abandoned as well. The empty
+        // end above already reset the pipeline; clear the local identity so
+        // the next onset opens a clean segment (no duplicate empty end).
+        state.event = None;
+        state.event_started_at = None;
+        gate.reset();
+    }
+    Ok(())
+}
+
 /// Map one JSON server event onto the pipeline's `SpeechEvent` stream.
+///
+/// Returns the audio of a pending acoustic onset when this event is the final
+/// of the transport it superseded: the caller resets and replays it.
 async fn handle_event(
     text: &str,
     event_tx: &mpsc::Sender<SpeechEvent>,
     state: &mut TurnState,
     gate: &mut UtteranceGate,
-) -> Result<()> {
+) -> Result<Option<Vec<f32>>> {
     let event = protocol::parse_event(text)?;
     let kind = protocol::event_type(&event).to_string();
 
@@ -522,15 +948,53 @@ async fn handle_event(
         "conversation.item.input_audio_transcription.delta" => {
             let delta = protocol::string_field(&event, "delta").unwrap_or_default();
             if delta.trim().is_empty() {
-                return Ok(());
+                return Ok(None);
             }
-            let seq = match state.current {
+            if state.awaiting_clear_ack {
+                debug!(
+                    target: "asr",
+                    "Dropping a partial from the superseded stream until its clear is acknowledged"
+                );
+                return Ok(None);
+            }
+            let seq = match state.transport {
                 Some(seq) => seq,
-                None => state.open(event_tx).await,
+                None if state.open_on_delta => {
+                    let seq = state.open_event(event_tx).await;
+                    state.transport = Some(seq);
+                    seq
+                }
+                None => {
+                    debug!(
+                        target: "asr",
+                        "Partial without an acoustically opened transport — dropped"
+                    );
+                    return Ok(None);
+                }
             };
+            let first_delta = state.partial.is_empty();
             state.partial.push_str(delta);
+            if state.pending.is_some() {
+                // This text belongs to the transport that the pending onset
+                // superseded; keep it for that final, never surface it as the
+                // new utterance's live transcript.
+                debug!(
+                    target: "asr",
+                    seq,
+                    "Partial belongs to the superseded transport — kept for its final"
+                );
+                return Ok(None);
+            }
             let partial = state.partial.clone();
             let audio_processed = protocol::number_field(&event, "audio_processed").unwrap_or(0.0);
+            if first_delta && let Some(started) = state.event_started_at {
+                info!(
+                    target: "performance",
+                    seq,
+                    "Acoustic onset → first delta (+{} ms, audio_processed={audio_processed:.2})",
+                    started.elapsed().as_millis()
+                );
+            }
             debug!(
                 target: "asr",
                 seq,
@@ -540,13 +1004,27 @@ async fn handle_event(
             emit(event_tx, SpeechEvent::Speech(partial)).await;
         }
         "conversation.item.input_audio_transcription.completed" => {
-            let transcript = protocol::string_field(&event, "transcript").unwrap_or_default();
-            if state.current.is_none() && transcript.trim().is_empty() {
-                return Ok(());
+            if state.awaiting_clear_ack {
+                debug!(
+                    target: "asr",
+                    "Dropping an endpointing final from the superseded stream until its clear is acknowledged"
+                );
+                return Ok(None);
             }
-            let seq = match state.current {
+            let transcript = protocol::string_field(&event, "transcript").unwrap_or_default();
+            let had_pending = state.pending.is_some();
+            let seq = match state.transport {
                 Some(seq) => seq,
-                None => state.open(event_tx).await,
+                None if state.open_on_delta && !transcript.trim().is_empty() && !had_pending => {
+                    let seq = state.open_event(event_tx).await;
+                    state.transport = Some(seq);
+                    seq
+                }
+                None => {
+                    // Empty finals without a turn are ignored (legacy reset
+                    // paths); a pending onset always owns its own transport.
+                    return Ok(None);
+                }
             };
             let audio_processed = protocol::number_field(&event, "audio_processed").unwrap_or(0.0);
             let event_id = protocol::string_field(&event, "event_id").unwrap_or_default();
@@ -557,8 +1035,9 @@ async fn handle_event(
                 event_id,
                 "Endpointing: {transcript}"
             );
-            state.current = None;
+            state.transport = None;
             state.partial.clear();
+            state.awaiting_final_since = None;
             emit(
                 event_tx,
                 SpeechEvent::SpeechEnd {
@@ -572,6 +1051,18 @@ async fn handle_event(
                 },
             )
             .await;
+
+            if had_pending {
+                // The final belongs to the superseded transport. The gate is
+                // already tracking the new acoustic segment: do not idle it.
+                // Promote the pending identity to the transport and let the
+                // caller reset + replay its audio.
+                let pending = state.pending.take().expect("had_pending was just checked");
+                promote_pending(state, gate, pending.event_seq);
+                return Ok(Some(pending.audio));
+            }
+            state.event = None;
+            state.event_started_at = None;
             gate.on_final();
         }
         "error" => {
@@ -579,7 +1070,9 @@ async fn handle_event(
         }
         "input_audio_buffer.cleared" => {
             // Our own reset acknowledgement: the stream and its model state are
-            // gone; nothing is pending locally.
+            // gone. Any transcript still in flight from the previous epoch is
+            // now impossible to confuse with the new one.
+            state.awaiting_clear_ack = false;
             debug!(target: "asr", "Realtime ASR stream cleared");
         }
         "session.created" | "session.updated" | "input_audio_buffer.committed" => {
@@ -589,7 +1082,7 @@ async fn handle_event(
             debug!(target: "asr", "Ignoring ASR realtime event '{other}'");
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// POST one complete utterance to the OpenAI-compatible REST route.
@@ -689,6 +1182,8 @@ pub fn create_provider(config: &Config) -> Result<Box<dyn SttProvider>> {
 mod tests {
     use super::*;
 
+    const PENDING_LIMIT: usize = SAMPLE_RATE * 3;
+
     async fn recv_event(rx: &mut mpsc::Receiver<SpeechEvent>) -> SpeechEvent {
         tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
@@ -707,11 +1202,24 @@ mod tests {
         )
     }
 
+    fn state(gate_enabled: bool) -> TurnState {
+        TurnState::new(gate_enabled, PENDING_LIMIT)
+    }
+
+    /// Simulate the acoustic onset the gate reports: the provider opens the
+    /// event identity and marks the transport before sending the PCM.
+    async fn onset(state: &mut TurnState, tx: &mpsc::Sender<SpeechEvent>) -> u64 {
+        let seq = state.open_event(tx).await;
+        state.transport = Some(seq);
+        seq
+    }
+
     #[tokio::test]
-    async fn first_delta_opens_turn_and_accumulates_partials() {
+    async fn first_delta_after_onset_does_not_duplicate_start() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
+        let mut state = state(true);
         let mut gate = gate(true);
+        onset(&mut state, &tx).await;
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hola","audio_processed":0.16}"#,
@@ -748,14 +1256,43 @@ mod tests {
             },
             "Hola señor"
         );
-        assert_eq!(state.current, Some(1));
+        assert!(
+            rx.try_recv().is_err(),
+            "a delta must never emit a duplicate SpeechStart"
+        );
+        assert_eq!(state.event, Some(1));
+        assert_eq!(state.transport, Some(1));
+    }
+
+    /// `STT_GATE_ENABLED=0`: the historical text-gated opening is preserved.
+    #[tokio::test]
+    async fn gate_disabled_opens_on_the_first_delta() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(false);
+        let mut gate = gate(false);
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"Hola","audio_processed":0.2}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        assert!(matches!(recv_event(&mut rx).await, SpeechEvent::Speech(_)));
     }
 
     #[tokio::test]
-    async fn completed_closes_turn_and_next_delta_starts_a_new_one() {
+    async fn completed_closes_turn_and_next_onset_starts_a_new_one() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
+        let mut state = state(true);
         let mut gate = gate(true);
+        onset(&mut state, &tx).await;
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"uno","audio_processed":0.2}"#,
@@ -767,14 +1304,6 @@ mod tests {
         .unwrap();
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Uno.","audio_processed":1.2,"event_id":"event_9"}"#,
-            &tx,
-            &mut state,
-            &mut gate,
-        )
-        .await
-        .unwrap();
-        handle_event(
-            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"dos","audio_processed":1.5}"#,
             &tx,
             &mut state,
             &mut gate,
@@ -798,19 +1327,35 @@ mod tests {
             }
             other => panic!("expected SpeechEnd, got {other:?}"),
         }
+        assert_eq!(state.event, None);
+        assert_eq!(state.transport, None);
+
+        // The next acoustic onset opens a fresh sequence, not a text-driven one.
+        onset(&mut state, &tx).await;
         assert!(matches!(
             recv_event(&mut rx).await,
             SpeechEvent::SpeechStart { segment_seq: 2 }
         ));
-        assert_eq!(state.current, Some(2));
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"dos","audio_processed":1.5}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(recv_event(&mut rx).await, SpeechEvent::Speech(_)));
         assert_eq!(state.partial, "dos");
     }
 
+    /// The server may skip partials: the final must reuse the acoustic onset's
+    /// sequence instead of emitting an extra `SpeechStart`.
     #[tokio::test]
-    async fn completed_without_partial_emits_a_paired_start() {
+    async fn completed_without_delta_reuses_the_onset_segment_seq() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
+        let mut state = state(true);
         let mut gate = gate(true);
+        onset(&mut state, &tx).await;
 
         handle_event(
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Directo.","audio_processed":0.8}"#,
@@ -826,16 +1371,58 @@ mod tests {
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
         match recv_event(&mut rx).await {
-            SpeechEvent::SpeechEnd { segment_seq, .. } => assert_eq!(segment_seq, 1),
+            SpeechEvent::SpeechEnd {
+                segment_seq,
+                quality,
+            } => {
+                assert_eq!(segment_seq, 1);
+                assert_eq!(quality.text, "Directo.");
+            }
             other => panic!("expected SpeechEnd, got {other:?}"),
         }
-        assert_eq!(state.current, None);
+        assert_eq!(state.event, None);
+    }
+
+    /// A blip that triggered an acoustic onset but produced no text is closed
+    /// with an empty final (NoSpeechGate drops it; the pipeline leaves
+    /// LISTENING and never launches the LLM).
+    #[tokio::test]
+    async fn unconfirmed_onset_aborts_with_empty_end() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"","audio_processed":0.4}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        match recv_event(&mut rx).await {
+            SpeechEvent::SpeechEnd {
+                segment_seq,
+                quality,
+            } => {
+                assert_eq!(segment_seq, 1);
+                assert!(quality.text.is_empty());
+            }
+            other => panic!("expected empty SpeechEnd, got {other:?}"),
+        }
+        assert_eq!(state.event, None);
     }
 
     #[tokio::test]
     async fn empty_completed_without_turn_is_ignored() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
+        let mut state = state(true);
         let mut gate = gate(true);
 
         handle_event(
@@ -848,14 +1435,14 @@ mod tests {
         .unwrap();
 
         assert!(rx.try_recv().is_err());
-        assert_eq!(state.current, None);
+        assert_eq!(state.event, None);
     }
 
     #[tokio::test]
     async fn transport_failure_closes_the_open_turn_with_an_empty_end() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
-        state.open(&tx).await;
+        let mut state = state(true);
+        onset(&mut state, &tx).await;
         state.close(&tx).await;
 
         assert!(matches!(
@@ -872,49 +1459,139 @@ mod tests {
             }
             other => panic!("expected empty SpeechEnd, got {other:?}"),
         }
+        assert_eq!(state.event, None);
+        assert_eq!(state.transport, None);
     }
 
-    /// Contract P2/P4: a stream reset for a new utterance supersedes the open
-    /// turn with an empty final (the gate rejects it), so the pipeline leaves
-    /// LISTENING and the next delta opens a fresh sequence number.
+    /// The previous final must keep the previous transport identity even after
+    /// a new acoustic onset already emitted its own `SpeechStart`. The pending
+    /// audio is replayed only once that final arrived.
     #[tokio::test]
-    async fn reset_for_new_stream_supersedes_the_open_turn() {
+    async fn previous_final_keeps_previous_transport_seq_after_new_onset() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
-        state.open(&tx).await;
-        state.partial.push_str("hola");
-        state.reset_for_new_stream(&tx).await;
+        let mut state = state(true);
+        let mut gate = gate(true);
+
+        // Transport 1 is open and holding; the user starts a new utterance.
+        let first = onset(&mut state, &tx).await;
+        state.partial.push_str("vieja");
+        let second = state.open_event(&tx).await;
+        state.pending = Some(PendingUtterance {
+            event_seq: second,
+            audio: vec![0.25; 1_600],
+        });
+        assert_eq!(state.transport, Some(first));
+
+        // The old final arrives while transport 1 is still the streamed one.
+        let replay = handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Vieja.","audio_processed":1.2}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(
             recv_event(&mut rx).await,
             SpeechEvent::SpeechStart { segment_seq: 1 }
+        ));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SpeechEvent::SpeechStart { segment_seq: 2 }
         ));
         match recv_event(&mut rx).await {
             SpeechEvent::SpeechEnd {
                 segment_seq,
                 quality,
             } => {
-                assert_eq!(segment_seq, 1);
-                assert!(quality.text.is_empty(), "the superseded text is dropped");
+                assert_eq!(segment_seq, 1, "the old final keeps the old seq");
+                assert_eq!(quality.text, "Vieja.");
             }
-            other => panic!("expected empty SpeechEnd, got {other:?}"),
+            other => panic!("expected the old SpeechEnd, got {other:?}"),
         }
-        assert_eq!(state.current, None);
-        assert!(state.partial.is_empty());
+        assert_eq!(replay.as_deref(), Some(&[0.25f32; 1_600][..]));
+        assert_eq!(state.event, Some(2));
+        assert_eq!(state.transport, Some(2));
+        assert!(state.pending.is_none());
 
-        state.open(&tx).await;
-        assert!(matches!(
-            recv_event(&mut rx).await,
-            SpeechEvent::SpeechStart { segment_seq: 2 }
-        ));
+        // Deltas of the promoted transport belong to seq 2.
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"nueva","audio_processed":0.2}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            match recv_event(&mut rx).await {
+                SpeechEvent::Speech(text) => text,
+                other => panic!("expected Speech, got {other:?}"),
+            },
+            "nueva"
+        );
     }
 
+    /// After a forced recovery the old epoch's transcripts are rejected until
+    /// the server acknowledges the clear; the new segment never receives them.
     #[tokio::test]
-    async fn reset_without_an_open_turn_emits_nothing() {
+    async fn late_final_before_clear_ack_is_dropped() {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
-        state.reset_for_new_stream(&tx).await;
-        assert!(rx.try_recv().is_err());
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+        state.awaiting_clear_ack = true;
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"viejo","audio_processed":0.5}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"viejo","audio_processed":0.5}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(
+            rx.try_recv().is_ok(),
+            "the acoustic start is the only event so far"
+        );
+        assert!(rx.try_recv().is_err(), "late old-epoch events are dropped");
+        assert_eq!(state.transport, Some(1), "the new transport is untouched");
+        assert!(state.partial.is_empty());
+
+        handle_event(
+            r#"{"type":"input_audio_buffer.cleared"}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert!(!state.awaiting_clear_ack);
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"nuevo","audio_processed":0.2}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            match recv_event(&mut rx).await {
+                SpeechEvent::Speech(text) => text,
+                other => panic!("expected Speech, got {other:?}"),
+            },
+            "nuevo"
+        );
     }
 
     /// The server final that follows a held turn returns the gate to idle, so
@@ -922,13 +1599,14 @@ mod tests {
     #[tokio::test]
     async fn completed_returns_a_held_gate_to_idle() {
         let (tx, _rx) = mpsc::channel(8);
-        let mut state = TurnState::default();
+        let mut state = state(true);
         let mut gate = gate(true);
+        onset(&mut state, &tx).await;
 
         // Open and let the trailing silence reach the hold window.
         let speech = vec![0.2f32; SAMPLE_RATE / 10];
         let silence = vec![0.0f32; SAMPLE_RATE / 10];
-        assert!(matches!(gate.step(&speech), GateAction::Open(_)));
+        assert!(matches!(gate.step(&speech), GateAction::Open { .. }));
         for _ in 0..12 {
             gate.step(&silence);
         }
@@ -943,6 +1621,65 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(gate.phase(), crate::gate::GatePhase::Idle);
+    }
+
+    /// The service may endpoint before the local hold window. The final still
+    /// returns the gate to idle so the ongoing detector can open the next
+    /// acoustic segment instead of streaming into a closed turn.
+    #[tokio::test]
+    async fn final_while_streaming_returns_the_gate_to_idle() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut state = state(true);
+        let mut gate = gate(true);
+        onset(&mut state, &tx).await;
+
+        let speech = vec![0.2f32; SAMPLE_RATE / 10];
+        assert!(matches!(gate.step(&speech), GateAction::Open { .. }));
+        assert!(gate.is_streaming());
+
+        handle_event(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hola.","audio_processed":1.0}"#,
+            &tx,
+            &mut state,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gate.phase(), crate::gate::GatePhase::Idle);
+    }
+
+    /// If the pending utterance already reached its own hold window before the
+    /// previous final arrived, the promoted transport must get a fresh
+    /// endpointing-final deadline; otherwise a silent replay would stall.
+    #[test]
+    fn promoted_transport_rearms_the_recovery_timeout_when_already_holding() {
+        let chunk = vec![0.2f32; SAMPLE_RATE / 10];
+        let silence = vec![0.0f32; SAMPLE_RATE / 10];
+
+        let mut held = gate(true);
+        assert!(matches!(held.step(&chunk), GateAction::Open { .. }));
+        for _ in 0..12 {
+            held.step(&silence);
+        }
+        assert!(!held.is_streaming());
+
+        let mut held_state = state(true);
+        promote_pending(&mut held_state, &held, 2);
+        assert_eq!(held_state.transport, Some(2));
+        assert!(
+            held_state.awaiting_final_since.is_some(),
+            "a held promoted transport needs its own final timeout"
+        );
+
+        let mut streaming = gate(true);
+        assert!(matches!(streaming.step(&chunk), GateAction::Open { .. }));
+        let mut streaming_state = state(true);
+        promote_pending(&mut streaming_state, &streaming, 3);
+        assert_eq!(streaming_state.transport, Some(3));
+        assert!(
+            streaming_state.awaiting_final_since.is_none(),
+            "a streaming transport is not waiting for a final yet"
+        );
     }
 
     #[test]

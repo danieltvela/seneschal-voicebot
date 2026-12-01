@@ -22,6 +22,29 @@ with `ASR_INTEGRATION_WAV`. Its
 `onset_survives_repeated_turns_after_long_silences` case is the N1 regression:
 three utterances each preceded by 20 s of silence must keep their first words.
 
+The local acoustic onset adds two deterministic layers (no model, no service):
+
+- `crates/asr/src/gate.rs` unit tests with a scripted `SpeechDetector`:
+  onset on the first speech probe, quiet speech via detector normalization,
+  low-level noise never opening a stream (no reset storm), probe windows
+  preserving every real sample, and `Resume` only on a start-threshold
+  crossing during hold.
+- `crates/asr/tests/realtime.rs` fake-server tests: `SpeechStart` is emitted
+  before the `clear` and before the first delta (a full event channel blocks
+  the send, so the ordering is deterministic), duplicate starts are impossible,
+  a final without partials reuses the onset sequence, and the hold/resume
+  cases prove the old final keeps its old `transport_seq`, the pending audio is
+  replayed intact (PCM16 decoded and checked), no `clear` is sent before that
+  final, and the recovery timeout rejects late old-epoch finals.
+
+Playback cancellation is locked by
+`seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`
+(the producer's blocking enqueue returns once the speech path sets the flag,
+even with a full ring) and by `audio_events::tests::
+speechstart_requests_playback_cancel_immediately` /
+`later_utterance_does_not_inherit_cancelled_playback` (the speech path only
+*requests* cancellation; `tts_task` remains the only writer that clears it).
+
 1. **L1 — deterministic unit tests** (no models, run in `make qa`): state
    machine + streaming orchestrator behavior in
    `crates/seneschal-core/src/stt/segmenter.rs` and `streaming.rs` (onset-fired

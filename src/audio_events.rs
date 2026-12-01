@@ -11,7 +11,7 @@
 //! - P4: the LLM launch is gated on the final `SpeechEnd` transcript, after
 //!   the `NoSpeechGate` quality filter and the ambient/wake-word gating.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -56,6 +56,11 @@ pub struct AudioEvents<'a> {
     /// Background "processing" tone; stopped on barge-in (it is speaker output
     /// and must fall silent the moment the user speaks).
     pub filler_controller: Option<Arc<FillerController>>,
+    /// Playback cancellation flag owned by `tts_task` (the only writer that
+    /// clears it). The speech-event path requests cancellation directly so a
+    /// producer blocked inside `StreamSession::push` (full output ring) stops
+    /// immediately instead of waiting for the TTS actor to make progress.
+    pub play_cancel: Arc<AtomicBool>,
     #[cfg(feature = "tui")]
     pub tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
 }
@@ -72,6 +77,13 @@ impl<'a> AudioEvents<'a> {
     pub async fn handle(&mut self, event: SpeechEvent, mono: &[f32]) {
         match event {
             SpeechEvent::SpeechStart { segment_seq } => {
+                // Request playback cancellation before anything else: the TTS
+                // task may be blocked inside `StreamSession::push` on a full
+                // output ring, so it cannot be the one to observe the
+                // broadcast and set this flag. It stays the only writer that
+                // clears it, after its own cleanup.
+                self.play_cancel.store(true, Ordering::SeqCst);
+
                 *self.active_segment_seq = segment_seq;
                 *self.t_speech_start = Some(Instant::now());
                 info!(target: "performance", "[+0ms] SpeechStart (seq {segment_seq})");
@@ -410,6 +422,7 @@ mod tests {
         announcement_window: Arc<Mutex<AnnouncementWindow>>,
         no_speech_gate: NoSpeechGate,
         transcript_tx: mpsc::Sender<PipelineFrame>,
+        play_cancel: Arc<AtomicBool>,
         #[cfg(feature = "tui")]
         tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
     }
@@ -438,6 +451,7 @@ mod tests {
             announcement_window: Arc::new(Mutex::new(AnnouncementWindow::new())),
             no_speech_gate: NoSpeechGate::default(),
             transcript_tx,
+            play_cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "tui")]
             tui_tx,
         };
@@ -471,6 +485,7 @@ mod tests {
             transcript_tx: p.transcript_tx.clone(),
             identity_analyzer: None,
             filler_controller: None,
+            play_cancel: Arc::clone(&p.play_cancel),
             #[cfg(feature = "tui")]
             tui_tx: p.tui_tx.clone(),
         }
@@ -488,6 +503,58 @@ mod tests {
             no_speech_prob: 0.0,
             avg_logprob: -0.5,
             compression_ratio: 1.2,
+        }
+    }
+
+    /// The speech path requests playback cancellation directly (the TTS actor
+    /// may be blocked on a full output ring). Only the TTS cleanup clears it.
+    #[tokio::test]
+    async fn speechstart_requests_playback_cancel_immediately() {
+        let mut f = fixture();
+        {
+            let mut c = ctx(&mut f);
+            c.handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+                .await;
+        }
+        assert!(
+            f.ctx_parts.play_cancel.load(Ordering::SeqCst),
+            "SpeechStart must request cancellation before the TTS actor observes it"
+        );
+    }
+
+    /// The flag is reset by the TTS task after cleanup; a later utterance must
+    /// not inherit the previous cancellation state.
+    #[tokio::test]
+    async fn later_utterance_does_not_inherit_cancelled_playback() {
+        let mut f = fixture();
+        let cancel = Arc::clone(&f.ctx_parts.play_cancel);
+        {
+            let mut c = ctx(&mut f);
+            c.handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+                .await;
+            // tts_task cleanup: the only writer allowed to clear the flag.
+            cancel.store(false, Ordering::SeqCst);
+            c.handle(SpeechEvent::Speech("hola".into()), &[0.1; 1600])
+                .await;
+            c.handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("hola"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+            assert!(
+                !cancel.load(Ordering::SeqCst),
+                "a normal turn must not request playback cancellation"
+            );
+
+            c.handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+                .await;
+            assert!(
+                cancel.load(Ordering::SeqCst),
+                "a later barge-in must request cancellation again"
+            );
         }
     }
 

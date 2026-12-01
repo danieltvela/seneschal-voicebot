@@ -17,19 +17,42 @@ persistent WebSocket to NeMo-Speech.cpp
 (`/v1/audio/transcriptions/realtime`), sends PCM16LE mono, and maps server
 events to the same `SpeechEvent` stream:
 
-- VAD-driven endpointing runs in the server. `VAD_SILENCE_MS` is sent as
-  `endpointing_ms`.
+- VAD-driven **endpointing** runs in the server. `VAD_SILENCE_MS` is sent as
+  `endpointing_ms`. A `.completed` emits `SpeechEnd`; multiple endpointing
+  finals reuse the same connection.
 - The Nemotron chunk is configured server-side with
   `NEMO_SPEECH_ASR_STREAMING_RNNT_RIGHT_CONTEXT` (`1` = the 160 ms default).
 - Punctuation and capitalization are native to Nemotron 3.5; the client sends
   `automatic_punctuation: true`.
 - Partials are accumulated and logged as `debug` traces under target `asr`;
   every `.completed` is logged as the endpointing trace.
-- A non-empty `.delta` opens the turn and fires `SpeechStart` (barge-in).
-  The ASR endpoint does not expose the acoustic VAD onset, so barge-in
-  intentionally starts at the first partial, not at the first above-threshold
-  VAD probe. `.completed` emits `SpeechEnd`; multiple endpointing finals reuse
-  the same connection.
+- **Acoustic onset runs in the client.** `crates/asr/src/gate.rs` probes the
+  captured audio with the shared `SpeechDetector` (`SileroDetector`, loaded
+  once per session with `load_vad(VAD_MODEL, None)` on CPU) on `VAD_PROBE_MS`
+  windows, using `VAD_START_THRESHOLD` / `VAD_END_THRESHOLD`. The first
+  above-threshold probe emits `SpeechStart` (LISTENING + barge-in) **before**
+  the stream reset, the WebSocket transport and the first `.delta`. The first
+  non-empty `.delta` for the same acoustic segment reuses that sequence; it can
+  never emit a second start. This is the Nemotron equivalent of contract P1:
+  the ASR endpoint has no speech-start event, so the local detector supplies
+  it.
+- If `VAD_MODEL` is missing/unloadable (or `STT_GATE_ENABLED=0`), the provider
+  logs a warning and uses the explicit amplitude fallback
+  (`STT_ONSET_PEAK` / `STT_ONSET_END_PEAK` on 100 ms chunks). A silent fallback
+  is forbidden: a missing model must not look like a fixed onset.
+- The hold window is also detector-driven: while a turn is open, probes below
+  the end threshold accumulate silence and `STT_HOLD_MS` stops the feed so the
+  service can endpoint. Low-level noise below the start threshold never opens
+  a stream, so the old clear/reset storm cannot recur.
+- A resumed onset during the hold window emits one new `SpeechStart`
+  immediately but **does not reset the old transport**. Its audio is buffered
+  (bounded) while the previous final is in flight. When that final arrives it
+  is emitted with the *old* transport sequence (the pipeline drops it as stale
+  against the new active segment), and only then is the stream reset, the
+  pending sequence promoted and its real audio replayed (pre-roll + onset).
+  `STT_FINAL_TIMEOUT_MS` bounds the wait; on timeout the old transport is
+  aborted with an empty end, the pending onset is promoted and late
+  old-epoch transcripts are rejected until `input_audio_buffer.cleared`.
 - The local `NoSpeechGate` still rejects empty finals. Nemotron does not
   expose Whisper's `no_speech_prob`/`avg_logprob`, so those metrics are
   neutral.
@@ -53,13 +76,26 @@ The transport must therefore reset the session for every utterance
 onset-preservation rule P4 applies to the segmenters. Audio outside an
 utterance is withheld: while idle only the pre-roll ring is kept, and after
 `STT_HOLD_MS` of trailing silence the client stops feeding so the server can
-endpoint on the audio it already has. A resumed onset inside the hold window
-opens a fresh stream. The sequence is superseded with an empty final so the
-pipeline leaves LISTENING and the next `.delta` opens the next `segment_seq`.
+endpoint on the audio it already has.
 
-*Locked by `gate::tests` (pure state machine), `provider::tests`
-(reset/seq pairing) and the live `onset_survives_repeated_turns_after_long_silences`
-audit: three turns preceded by 20 s of silence must each contain the onset.*
+A resumed onset inside the hold window is the delicate case: the previous
+final may still be in flight, so the client must **not** reset the transport
+yet (a `clear` would discard the audio being endpointed, and assigning the new
+acoustic segment as the decoder's turn could stamp old text with the new
+sequence). The new `SpeechStart` is emitted immediately with its own
+`event_seq`; the audio is buffered with bounded capacity; the old final is
+emitted with the old `transport_seq` and dropped by the pipeline as stale;
+then the stream resets, the pending `event_seq` becomes the new
+`transport_seq`, and the buffered audio is replayed. `STT_FINAL_TIMEOUT_MS`
+bounds the wait and the same rule applies on timeout/reconnect: late finals
+from the abandoned epoch are discarded until the clear acknowledgement.
+
+*Locked by `gate::tests` (pure state machine, scripted detectors and
+low-level noise), the `crates/asr/tests/realtime.rs` fake-server tests
+(onset-before-clear ordering, duplicate-start prevention, hold/resume pending
+final, replay integrity, late-final rejection, timeout recovery) and the live
+`onset_survives_repeated_turns_after_long_silences` audit: three turns
+preceded by 20 s of silence must each contain the onset.*
 
 ## Provider landscape
 
@@ -207,9 +243,14 @@ properties. *Locked by the shared unit tests plus the audits running through
 | `STT_GATE_ENABLED` | 1 | Nemotron transport: per-utterance stream reset + speech gating (N1). `0` streams continuously and loses onsets after ~20 s. |
 | `STT_PREROLL_MS` | 300 | Nemotron transport: real audio replayed after each stream reset. |
 | `STT_HOLD_MS` | 800 | Nemotron transport: trailing silence still fed after the last speech (`VAD_SILENCE_MS + 300` minimum). |
-| `STT_ONSET_PEAK` | 0.02 | Nemotron transport: chunk peak that opens an utterance. |
-| `STT_ONSET_END_PEAK` | 0.01 | Nemotron transport: chunk peak that keeps an utterance open. |
+| `STT_FINAL_TIMEOUT_MS` | 2500 | Nemotron transport: how long a held turn waits for its endpointing final before the stream is reset and a pending onset promoted. Also bounds the pending replay buffer. |
+| `STT_ONSET_PEAK` | 0.02 | Amplitude **fallback only** (`VAD_MODEL` missing or gate disabled): chunk peak that opens an utterance. The provider warns when it uses it. |
+| `STT_ONSET_END_PEAK` | 0.01 | Amplitude fallback only: chunk peak that keeps an utterance open. |
 | `STT_KEEPALIVE_SECS` | 15 | Nemotron transport: idle `clear` keepalive so the socket is not dropped. |
+| `VAD_MODEL` | `models/ggml-silero-vad.bin` | Nemotron onset: Silero model loaded once on CPU. Missing/unloadable ⇒ explicit amplitude fallback with a warning. |
+| `VAD_PROBE_MS` | 200 | Nemotron onset: detector probe window (100 ms oscillates on Silero). |
+| `VAD_START_THRESHOLD` | 0.65 | Nemotron onset: speech probability that emits `SpeechStart`. |
+| `VAD_END_THRESHOLD` | 0.45 | Nemotron onset: probability floor that keeps the turn open. |
 
 ## Running the test layers
 

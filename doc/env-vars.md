@@ -21,8 +21,8 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (Nemotron 3.5 realtime in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). |
 | `WHISPER_MODEL` | `models/ggml-large-v3-turbo.bin` | Whisper GGML model path |
 | `VAD_SILENCE_MS` | `300` | Trailing silence that closes a Nemotron turn: forwarded as `endpointing_ms` to the server's VAD-driven endpointer. For legacy providers it keeps the old in-process SpeechEnd behavior. |
-| `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech). |
-| `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. |
+| `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech). The Nemotron transport also uses it for the local acoustic onset (`SpeechStart` + barge-in) before any transcription delta. |
+| `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. The Nemotron transport also uses it to accumulate the hold silence. |
 | `VAD_CONFIRM_PROBES` | `2` | Speech probes required before the VAD *confirms* a segment (live decoding + close): N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated while an isolated burst (cough/click) fails to confirm and is aborted. **`SpeechStart` (LISTENING + barge-in) fires earlier — on the first speech probe (acoustic onset)**, so the assistant stops as soon as the user speaks. Confirmed/unconfirmed text is filtered by `NoSpeechGate`. |
 | `VAD_PROBE_MS` | `200` | VAD probe window. 100 ms windows make Silero's probability oscillate (calibration audit `vad_probe_calibration`); keep 200 ms unless measuring. |
 | `VAD_PREROLL_MS` | `300` | Real-audio pre-roll prepended to confirmed segments: preserves the utterance onset the VAD threshold crossed late (first words are no longer lost). |
@@ -30,7 +30,7 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_ENABLED` | `1` | Live transcription while the user speaks (contract P3, `doc/stt-contract.md`): the open segment is re-decoded every `STT_LIVE_INTERVAL_MS` and partials are emitted as `SpeechEvent::Speech`; the close reuses a decode that already covered all speech. `0` restores the historical batch-at-close behavior. |
 | `STT_LIVE_INTERVAL_MS` | `1000` | Minimum new speech audio (ms) between live partial decodes. Raise on CPU-only hosts. |
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per partial decode; longer segments decode their tail. |
-| `VAD_MODEL` | `models/ggml-silero-vad.bin` | Path to Silero VAD model (`.bin`) used by whisper-cpp-plus. |
+| `VAD_MODEL` | `models/ggml-silero-vad.bin` | Path to Silero VAD model (`.bin`) used by whisper-cpp-plus. The Nemotron transport loads it once on CPU for the local acoustic onset; if it is missing/unloadable the provider logs a warning and uses the amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
 | `GPU_AUTO` | `1` | Auto-assign the local ONNX models (Silero VAD, Parakeet, Kokoro TTS) round-robin over the GPUs with the most free VRAM (CUDA builds, issue #14). `0` = manual only. |
 | `VAD_GPU` | — | Pin Silero VAD to a GPU index (`0`, `1`, ...) or `cpu`. Wins over `GPU_AUTO`. |
@@ -42,10 +42,11 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_MODEL` | `nemotron-3.5` | Model id from the service's `GET /v1/models`. |
 | `STT_TIMEOUT_MS` | `15000` | HTTP timeout for startup verification and the one-shot REST transcription; the streaming WebSocket itself reconnects with backoff. |
 | `STT_GATE_ENABLED` | `1` | Client-side utterance gating for the Nemotron transport. `1` streams only speech (plus pre-roll/hold) and resets the session (`input_audio_buffer.clear`) per utterance; `0` streams the raw microphone continuously, which is what loses the first words after ~20 s of audio (see `doc/stt-contract.md`, P4/N1). |
-| `STT_PREROLL_MS` | `300` | Real audio replayed after the per-utterance stream reset, so the onset that the amplitude gate crossed late is not lost. |
+| `STT_PREROLL_MS` | `300` | Real audio replayed after the per-utterance stream reset, so the onset that the detector crossed late is not lost. |
 | `STT_HOLD_MS` | `800` | Trailing silence still streamed after the last speech probe; never shorter than `VAD_SILENCE_MS + 300`. The service's own `endpointing_ms` fires the final on this audio; after it, the client stops feeding until the next onset. |
-| `STT_ONSET_PEAK` | `0.02` | Peak amplitude that starts an utterance while idle. Raise it if background noise opens turns, lower it for a quiet capture (USB/Bluetooth headsets often deliver 20–40 dB below full scale). |
-| `STT_ONSET_END_PEAK` | `0.01` | Peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
+| `STT_ONSET_PEAK` | `0.02` | **Explicit fallback only** (`VAD_MODEL` missing/unloadable, or `STT_GATE_ENABLED=0`): peak amplitude that starts an utterance while idle. Production uses the Silero probability (`VAD_START_THRESHOLD`); the provider warns whenever it falls back. |
+| `STT_ONSET_END_PEAK` | `0.01` | Amplitude fallback only: peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
+| `STT_FINAL_TIMEOUT_MS` | `2500` | How long a held Nemotron turn waits for its endpointing final before the stream is reset. A pending acoustic onset (speech resumed during the hold) is promoted and replayed; late transcripts from the old epoch are rejected until the clear acknowledgement. Also bounds the pending replay buffer. |
 | `STT_KEEPALIVE_SECS` | `15` | While no turn is being streamed, send `input_audio_buffer.clear` at this interval so the server's socket read timeout cannot drop the session. Minimum 5 s. |
 | `LLM_URL` | `http://127.0.0.1:8000` | LLM server URL (mlx-lm default; oMLX is 8001) |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>`; leave unset for local servers with no auth. Settings can write it to TOML, but never returns it in snapshots; an env override remains read-only. |

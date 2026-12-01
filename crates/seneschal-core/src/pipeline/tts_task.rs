@@ -313,7 +313,11 @@ async fn handle_barge_in(
     tui_tx: &Option<TuiEventTx>,
     announcement_window: &Arc<Mutex<crate::pipeline::announcement_window::AnnouncementWindow>>,
 ) {
-    // Single ownership of play_cancel in this task avoids cross-writer races.
+    // The speech-event path may already have requested cancellation directly
+    // (`AudioEvents` sets the flag so a producer blocked inside
+    // `StreamSession::push` stops without waiting for this actor). This task
+    // remains the only writer that clears it: it owns the queue/playback
+    // cleanup below, and the flag is reset only once that cleanup finished.
     play_cancel.store(true, Ordering::SeqCst);
     announcement_window.lock().unwrap().finish_playback();
 

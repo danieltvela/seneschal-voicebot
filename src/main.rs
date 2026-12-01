@@ -2864,6 +2864,7 @@ async fn async_main() -> Result<()> {
                             transcript_tx: transcript_tx.clone(),
                             identity_analyzer: identity_analyzer.clone(),
                             filler_controller: Some(Arc::clone(&filler_controller)),
+                            play_cancel: Arc::clone(&play_cancel),
     #[cfg(feature = "tui")]
                             tui_tx: tui_tx.clone(),
                         };

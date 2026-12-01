@@ -644,21 +644,7 @@ impl StreamSession {
 
     /// Enqueue interleaved samples into the bounded ring, blocking while full.
     fn enqueue(&self, interleaved: &[f32]) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap();
-        let mut offset = 0;
-        loop {
-            offset += enqueue_interleaved(&mut guard, &interleaved[offset..]);
-            if offset >= interleaved.len() {
-                return;
-            }
-            if guard.cancelled || self.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            cvar.notify_all();
-            let (g, _) = cvar.wait_timeout(guard, Duration::from_millis(20)).unwrap();
-            guard = g;
-        }
+        enqueue_blocking(&self.shared, &self.cancel, interleaved);
     }
 
     /// Signal that no more samples will be pushed.
@@ -820,6 +806,49 @@ fn enqueue_interleaved(state: &mut PlaybackState, interleaved: &[f32]) -> usize 
     take
 }
 
+/// Enqueue interleaved samples into the bounded ring, blocking while full.
+///
+/// This is the producer's backpressure loop. It must return as soon as
+/// `cancel` is set — even when the ring is completely full and the device is
+/// draining slowly — so a barge-in is never delayed by a blocked TTS actor.
+/// Extracted from [`StreamSession`] so the behavior is testable without an
+/// audio device.
+fn enqueue_blocking(
+    shared: &Arc<(Mutex<PlaybackState>, Condvar)>,
+    cancel: &AtomicBool,
+    interleaved: &[f32],
+) {
+    let (lock, cvar) = &**shared;
+    let mut guard = lock.lock().unwrap();
+    let mut offset = 0;
+    loop {
+        offset += enqueue_interleaved(&mut guard, &interleaved[offset..]);
+        if offset >= interleaved.len() {
+            return;
+        }
+        if guard.cancelled || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        cvar.notify_all();
+        let (g, _) = cvar.wait_timeout(guard, Duration::from_millis(20)).unwrap();
+        guard = g;
+    }
+}
+
+/// Mark the session cancelled and drop any PCM still buffered.
+///
+/// Clearing the ring matters: the TTS task resets `cancel` to false after the
+/// cleanup of the *old* response. If stale samples stayed in the ring they
+/// could resume playing (a "zombie tail") once the flag is cleared. The
+/// session is dropped right after the cancel, but the guarantee is cheap.
+fn cancel_playback(shared: &Arc<(Mutex<PlaybackState>, Condvar)>) {
+    let (lock, cvar) = &**shared;
+    let mut st = lock.lock().unwrap();
+    st.cancelled = true;
+    st.ring.clear();
+    cvar.notify_all();
+}
+
 /// Whether playback is complete (ring drained to the device or cancelled).
 /// Deliberately independent of `playback_started`, so an utterance with no
 /// device output still terminates.
@@ -888,10 +917,7 @@ where
                     for s in data.iter_mut() {
                         *s = T::EQUILIBRIUM;
                     }
-                    let (lock, cvar) = &*shared;
-                    let mut st = lock.lock().unwrap();
-                    st.cancelled = true;
-                    cvar.notify_all();
+                    cancel_playback(&shared);
                     return;
                 }
                 drain_callback(&shared, data);
@@ -1076,6 +1102,70 @@ mod tests {
         let mut st = state();
         st.ring.extend([1.0, 2.0]);
         st.cancelled = true;
+        assert!(playback_complete(&st));
+    }
+
+    /// Issue #barge-in: `StreamSession::push` used to block until the output
+    /// ring drained while a cancellation request was only observed through the
+    /// TTS actor — which was the blocked producer itself. A full ring and a
+    /// pending push must still stop within the poll interval once the flag is
+    /// set, or a barge-in delays until the queued audio finishes.
+    #[test]
+    fn barge_in_interrupts_audio_even_when_output_ring_is_full() {
+        let shared = Arc::new((Mutex::new(state()), Condvar::new()));
+        {
+            let mut st = shared.0.lock().unwrap();
+            st.ring
+                .extend(std::iter::repeat_n(0.5f32, RING_CAP_SAMPLES));
+            st.input_finished = true;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_shared = Arc::clone(&shared);
+        let thread_cancel = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            enqueue_blocking(
+                &thread_shared,
+                &thread_cancel,
+                &vec![0.1f32; RING_CAP_SAMPLES],
+            );
+            done_tx.send(()).unwrap();
+        });
+
+        // The producer is blocked on the full ring with no consumer.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the producer must be blocked while the ring is full and not cancelled"
+        );
+
+        cancel.store(true, Ordering::SeqCst);
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("push must observe the barge-in while the ring is full");
+
+        let st = shared.0.lock().unwrap();
+        assert_eq!(
+            st.ring.len(),
+            RING_CAP_SAMPLES,
+            "the cancelled push must not add audio"
+        );
+        assert!(!st.cancelled, "only the device callback marks the session");
+    }
+
+    /// A cancelled session drops its buffered PCM: the TTS task resets the
+    /// flag after cleanup, and stale samples must not resume as a zombie tail.
+    #[test]
+    fn cancelled_playback_drops_buffered_samples() {
+        let shared = Arc::new((Mutex::new(state()), Condvar::new()));
+        {
+            let mut st = shared.0.lock().unwrap();
+            st.ring.extend([0.3f32; 4_800]);
+        }
+        cancel_playback(&shared);
+        let st = shared.0.lock().unwrap();
+        assert!(st.cancelled);
+        assert!(st.ring.is_empty(), "stale PCM must not survive a barge-in");
         assert!(playback_complete(&st));
     }
 

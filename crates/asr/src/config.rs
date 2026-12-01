@@ -13,6 +13,13 @@ use seneschal_common::config::Config;
 /// Wire sample rate accepted by the shipped Nemotron models.
 pub const SAMPLE_RATE: usize = 16_000;
 
+/// How long a held turn may wait for its endpointing final before the
+/// transport is reset (`STT_FINAL_TIMEOUT_MS`).
+///
+/// It bounds the pending acoustic onset's replay: a slow final must never keep
+/// buffering the next utterance past this window.
+pub const DEFAULT_FINAL_TIMEOUT_MS: usize = 2_500;
+
 #[derive(Debug, Clone)]
 pub struct AsrConfig {
     /// Service base URL, e.g. `http://localhost:8026`. Converted to
@@ -37,10 +44,28 @@ pub struct AsrConfig {
     /// Trailing silence fed before the session stops streaming a turn
     /// (`STT_HOLD_MS`); never shorter than `endpointing_ms + 300`.
     pub hold_ms: usize,
-    /// Peak that starts an utterance while idle (`STT_ONSET_PEAK`).
+    /// Peak that starts an utterance while idle (`STT_ONSET_PEAK`) — only the
+    /// explicit amplitude fallback uses this.
     pub onset_peak: f32,
-    /// Peak that keeps an open utterance alive (`STT_ONSET_END_PEAK`).
+    /// Peak that keeps an open utterance alive (`STT_ONSET_END_PEAK`) — only
+    /// the explicit amplitude fallback uses this.
     pub onset_end_peak: f32,
+
+    // ── Local acoustic onset (shared VAD settings) ────────────────────────
+    /// Silero model path (`VAD_MODEL`). Loaded once per transport session on
+    /// CPU; empty or unavailable falls back to the amplitude gate with a
+    /// warning.
+    pub vad_model: String,
+    /// Detector probe window (`VAD_PROBE_MS`, default 200).
+    pub probe_ms: usize,
+    /// Speech probability that opens an utterance (`VAD_START_THRESHOLD`).
+    pub vad_start_threshold: f32,
+    /// Speech probability that keeps an open utterance alive
+    /// (`VAD_END_THRESHOLD`).
+    pub vad_end_threshold: f32,
+    /// Service-recovery timeout: how long a held turn may wait for its
+    /// endpointing final before the transport is reset (`STT_FINAL_TIMEOUT_MS`).
+    pub final_timeout_ms: usize,
     /// Idle keepalive interval for the WebSocket (`STT_KEEPALIVE_SECS`).
     pub keepalive_secs: u64,
     /// `STT_GATE_ENABLED=0` disables the gate (audio streams continuously,
@@ -77,6 +102,11 @@ impl AsrConfig {
                 .max(config.vad_silence_ms as usize + 300),
             onset_peak: env_f32("STT_ONSET_PEAK", crate::gate::DEFAULT_ONSET_PEAK),
             onset_end_peak: env_f32("STT_ONSET_END_PEAK", crate::gate::DEFAULT_ONSET_END_PEAK),
+            vad_model: config.vad_model.trim().to_string(),
+            probe_ms: config.vad_probe_ms.max(1),
+            vad_start_threshold: config.vad_start_threshold.clamp(0.0, 1.0),
+            vad_end_threshold: config.vad_end_threshold.clamp(0.0, 1.0),
+            final_timeout_ms: env_usize("STT_FINAL_TIMEOUT_MS", DEFAULT_FINAL_TIMEOUT_MS).max(200),
             keepalive_secs: env_usize("STT_KEEPALIVE_SECS", 15).max(5) as u64,
             gate_enabled: env_flag("STT_GATE_ENABLED", true),
         })
