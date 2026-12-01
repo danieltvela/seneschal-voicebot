@@ -27,6 +27,21 @@ permissions:
   - action: shell
     resource: "git status*"
     effect: allow
+  - action: shell
+    resource: "git rev-parse*"
+    effect: allow
+  - action: shell
+    resource: "cd desktop*"
+    effect: allow
+  - action: shell
+    resource: "npm run check*"
+    effect: allow
+  - action: shell
+    resource: "npm test*"
+    effect: allow
+  - action: shell
+    resource: "make qa*"
+    effect: allow
   - action: read
     resource: "*.env"
     effect: deny
