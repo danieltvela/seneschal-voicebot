@@ -374,8 +374,11 @@ mod tests {
         let mut saw_partial = false;
         loop {
             match next_event(&mut rx).await {
-                SpeechEvent::Speech(text) => {
-                    assert_eq!(text, "hola", "live partial");
+                SpeechEvent::Speech(p) => {
+                    assert_eq!(p.text, "hola", "live partial");
+                    assert_eq!(p.segment_seq, 1);
+                    assert_eq!(p.revision, 1);
+                    assert!(!p.legacy_delta);
                     saw_partial = true;
                 }
                 SpeechEvent::SpeechEnd {

@@ -105,6 +105,17 @@ pub enum ClientControlEvent {
         #[serde(default)]
         source: Option<String>,
     },
+    /// Diagnostics-only live STT partial (issue #28).
+    SttPartial {
+        segment_seq: u64,
+        revision: u64,
+        text: String,
+        legacy_delta: bool,
+    },
+    /// Diagnostics-only per-segment shadow metrics (issue #28).
+    SttShadowReport {
+        report: seneschal_common::PartialShadowReport,
+    },
     LlmToken {
         utterance_id: u64,
         token: String,
@@ -737,6 +748,41 @@ mod tests {
         let current = r#"{"state":"idle","utterance_id":null,"tts_muted":false,"conversation_mode":"ambient"}"#;
         let state: StateResponse = serde_json::from_str(current).expect("current state");
         assert_eq!(state.conversation_mode.as_deref(), Some("ambient"));
+    }
+
+    #[test]
+    fn test_parse_sse_stt_partial() {
+        let event_text = "data: {\"type\":\"stt_partial\",\"segment_seq\":4,\"revision\":2,\"text\":\"Hola, señor.\",\"legacy_delta\":false}";
+        let event = ControlClient::parse_sse_event(event_text).expect("parse");
+        match event {
+            ClientControlEvent::SttPartial {
+                segment_seq,
+                revision,
+                text,
+                legacy_delta,
+            } => {
+                assert_eq!(segment_seq, 4);
+                assert_eq!(revision, 2);
+                assert_eq!(text, "Hola, señor.");
+                assert!(!legacy_delta);
+            }
+            _ => panic!("wrong event type"),
+        }
+    }
+
+    #[test]
+    fn test_parse_sse_stt_shadow_report() {
+        let event_text = "data: {\"type\":\"stt_shadow_report\",\"report\":{\"segment_seq\":4,\"last_revision\":2,\"partial_count\":2,\"legacy_delta_count\":0,\"changed_partial_count\":1,\"max_revision_depth_chars\":3,\"total_changed_prefix_chars\":1}}";
+        let event = ControlClient::parse_sse_event(event_text).expect("parse");
+        match event {
+            ClientControlEvent::SttShadowReport { report } => {
+                assert_eq!(report.segment_seq, 4);
+                assert_eq!(report.last_revision, 2);
+                assert_eq!(report.partial_count, 2);
+                assert_eq!(report.first_partial_latency_ms, None);
+            }
+            _ => panic!("wrong event type"),
+        }
     }
 
     #[test]

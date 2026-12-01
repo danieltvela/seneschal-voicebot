@@ -162,9 +162,14 @@ pub trait SttProvider: Send {
 }
 
 pub enum SpeechEvent {
-    SpeechStart,
-    Speech(String),
-    SpeechEnd(String),
+    SpeechStart { segment_seq: u64 },
+    /// Diagnostics-only live hypothesis: segment/revision identity + current
+    /// accumulated text. Never gates generation/tools/TTS/turn commits.
+    Speech(PartialTranscript),
+    /// Diagnostics-only per-segment shadow metrics (issue #28).
+    Shadow(PartialShadowReport),
+    /// Authoritative final; its quality metadata is unchanged.
+    SpeechEnd { segment_seq: u64, quality: TranscriptionQuality },
 }
 ```
 

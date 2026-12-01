@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use whisper_cpp_plus::enhanced::fallback::calculate_compression_ratio;
 
@@ -136,6 +136,9 @@ struct LiveRemote {
     /// Segment samples already dispatched (cadence is measured against this).
     covered_upto: usize,
     pending: Vec<PendingLive>,
+    /// Serializes revision assignment + send so detached responses can never
+    /// emit decreasing revisions for the same segment.
+    revision: Arc<AsyncMutex<u64>>,
 }
 
 impl OpenAiSttProvider<SileroDetector> {
@@ -290,6 +293,7 @@ impl<D: SpeechDetector + 'static> OpenAiSttProvider<D> {
                         seq: segment_seq,
                         covered_upto: 0,
                         pending: Vec::new(),
+                        revision: Arc::new(AsyncMutex::new(0)),
                     });
                     let _ = tx.send(SpeechEvent::SpeechStart { segment_seq }).await;
                 }
@@ -378,14 +382,17 @@ impl<D: SpeechDetector + 'static> OpenAiSttProvider<D> {
                 live.pending.push(PendingLive {
                     token: token.clone(),
                 });
+                let revision = Arc::clone(&live.revision);
                 self.inflight.fetch_add(1, Ordering::SeqCst);
                 let client = self.client.clone();
                 let cfg = self.cfg.clone();
                 let tx = tx.clone();
                 let inflight = Arc::clone(&self.inflight);
                 tokio::spawn(async move {
-                    dispatch_live_transcription(client, cfg, snapshot, seq, token, tx, inflight)
-                        .await;
+                    dispatch_live_transcription(
+                        client, cfg, snapshot, seq, token, revision, tx, inflight,
+                    )
+                    .await;
                 });
             }
         }
@@ -516,23 +523,40 @@ async fn dispatch_transcription(
 
 /// Run a live prefix transcription and forward the partial text through `tx`
 /// (contract P3). Results are cosmetic: superseded requests simply vanish.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_live_transcription(
     client: reqwest::Client,
     cfg: OpenAiSttConfig,
     segment: Vec<f32>,
     segment_seq: u64,
     token: CancellationToken,
+    revision: Arc<AsyncMutex<u64>>,
     tx: mpsc::Sender<SpeechEvent>,
     inflight: Arc<AtomicUsize>,
 ) {
     let _guard = InflightGuard(inflight);
     match transcribe_remote(&client, &cfg, &segment, &token).await {
         Ok(quality) => {
-            if token.is_cancelled() || quality.text.trim().is_empty() {
+            if quality.text.trim().is_empty() {
                 return;
             }
-            tracing::debug!(target: "stt", "Partial (live remote, seq {segment_seq}): {}", quality.text);
-            let _ = tx.send(SpeechEvent::Speech(quality.text)).await;
+            // Assignment and send share the per-segment lock: out-of-order
+            // responses cannot publish decreasing revisions.
+            let mut revision = revision.lock().await;
+            if token.is_cancelled() {
+                return;
+            }
+            *revision = revision.saturating_add(1);
+            tracing::debug!(target: "stt", "Partial (live remote, seq {segment_seq}, rev {}): {}", *revision, quality.text);
+            let _ = tx
+                .send(SpeechEvent::Speech(seneschal_common::PartialTranscript {
+                    segment_seq,
+                    revision: *revision,
+                    text: quality.text,
+                    // The remote re-decode returns a complete snapshot.
+                    legacy_delta: false,
+                }))
+                .await;
         }
         Err(e) => {
             if !token.is_cancelled() {

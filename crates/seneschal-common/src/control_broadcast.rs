@@ -1,4 +1,5 @@
 use crate::permission::PermissionOptionWire;
+use crate::stt_telemetry::PartialShadowReport;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -20,6 +21,19 @@ pub enum ControlEvent {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+    },
+    /// Diagnostics-only live STT partial (issue #28). Never an accepted turn:
+    /// no generation, tool, TTS or turn commit follows from this event.
+    SttPartial {
+        segment_seq: u64,
+        revision: u64,
+        text: String,
+        legacy_delta: bool,
+    },
+    /// Diagnostics-only per-segment shadow metrics, emitted immediately before
+    /// the active authoritative final (issue #28).
+    SttShadowReport {
+        report: PartialShadowReport,
     },
     LlmToken {
         utterance_id: u64,
@@ -250,6 +264,60 @@ mod tests {
             legacy,
             ControlEvent::Transcript { source: None, .. }
         ));
+    }
+
+    #[test]
+    fn stt_partial_uses_a_stable_wire_shape() {
+        let event = ControlEvent::SttPartial {
+            segment_seq: 4,
+            revision: 2,
+            text: "Hola, señor.".into(),
+            legacy_delta: false,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"stt_partial","segment_seq":4,"revision":2,"text":"Hola, señor.","legacy_delta":false}"#
+        );
+        assert!(matches!(
+            roundtrip(&event),
+            ControlEvent::SttPartial {
+                segment_seq: 4,
+                revision: 2,
+                legacy_delta: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stt_shadow_report_uses_a_stable_wire_shape() {
+        let report = PartialShadowReport {
+            segment_seq: 4,
+            last_revision: 2,
+            partial_count: 2,
+            legacy_delta_count: 0,
+            first_partial_latency_ms: Some(100),
+            mean_partial_cadence_ms: Some(150.0),
+            max_partial_cadence_ms: Some(150),
+            changed_partial_count: 1,
+            revision_frequency_hz: Some(10.0),
+            max_revision_depth_chars: 1,
+            total_changed_prefix_chars: 1,
+            last_partial_to_final_ms: Some(150),
+            final_changed: Some(true),
+            final_revision_depth_chars: Some(1),
+            final_changed_prefix_chars: Some(0),
+        };
+        let event = ControlEvent::SttShadowReport {
+            report: report.clone(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.starts_with(r#"{"type":"stt_shadow_report","report":{"segment_seq":4"#));
+        match roundtrip(&event) {
+            ControlEvent::SttShadowReport { report: back } => assert_eq!(back, report),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

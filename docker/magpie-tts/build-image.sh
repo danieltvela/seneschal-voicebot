@@ -15,6 +15,7 @@
 #   BUILD_DIR       directorio donde clonar el proyecto (def. ${XDG_CACHE_HOME:-$HOME/.cache}/nemo-speech-cpp)
 #   IMAGE           nombre:tag de la imagen runtime (def. magpie-tts:latest)
 #   BUILDER_IMAGE   imagen builder para binarios/pesos (def. magpie-tts-builder:latest)
+#   PATCH_DIR       parches locales aplicados tras clonar (def. docker/nemotron-asr/patches)
 #   CONVERTER_IMAGE imagen con dependencias de conversion de modelos
 #   PYTHON_IMAGE    base de la imagen converter     (def. python:3.12-slim)
 #   REGISTRY        registro local si PUSH=1     (def. localhost:5000)
@@ -31,6 +32,7 @@ CUDA_VERSION="${CUDA_VERSION:-13.0.3}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-24.04}"
 CUDA_ARCH="${CUDA_ARCH:-120}"       # RTX PRO 6000 Blackwell => sm_120 (SASS nativo)
 REGISTRY="${REGISTRY:-localhost:5000}"
+PATCH_DIR="${PATCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../nemotron-asr/patches" 2>/dev/null && pwd)}"
 
 echo ">> Clonando/cargando ${REPO_URL} (${REF}) en ${BUILD_DIR}"
 mkdir -p "$(dirname "$BUILD_DIR")"
@@ -45,6 +47,22 @@ git -C "$BUILD_DIR" submodule update --init --depth 1 llama.cpp third_party/cpp-
 # forma incondicional (aunque ENABLE_FLASHLIGHT=OFF): inicializa los submodulos
 # para que existan esos LICENSE/COPYING.
 git -C "$BUILD_DIR" submodule update --init --depth 1 third_party/flashlight-text third_party/kenlm
+
+# Snapshot de parciales (issue #28): anade `transcript` a cada delta no final
+# sin tocar `delta`, endpointing ni inferencia. Sin este campo un delta que no
+# extiende la hipotesis anterior es indistinguible de un sufijo y el texto
+# acumulado se corrompe en las reescrituras.
+PARTIAL_PATCH="${PATCH_DIR}/realtime-delta-transcript.patch"
+if git -C "$BUILD_DIR" apply --check "$PARTIAL_PATCH" 2>/dev/null; then
+  git -C "$BUILD_DIR" apply "$PARTIAL_PATCH"
+  echo ">> Aplicado ${PARTIAL_PATCH}"
+elif git -C "$BUILD_DIR" apply --reverse --check "$PARTIAL_PATCH" 2>/dev/null; then
+  echo ">> ${PARTIAL_PATCH} ya estaba aplicado"
+else
+  echo "ERROR: ${PARTIAL_PATCH} no aplica a ${REF}." >&2
+  echo "El protocolo upstream cambio: actualiza el parche o fija REF." >&2
+  exit 1
+fi
 
 echo ">> Base CUDA desde Docker Hub (sin nvcr.io)"
 sed -i 's#nvcr.io/nvidia/cuda#nvidia/cuda#g' "$BUILD_DIR/docker/Dockerfile"

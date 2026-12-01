@@ -192,6 +192,8 @@ Script overrides:
 
 - `BUILD_DIR` (default `${XDG_CACHE_HOME:-$HOME/.cache}/nemo-speech-cpp`),
   `IMAGE`, `REGISTRY`, `CUDA_ARCH` for the image build.
+- `PATCH_DIR` (default `docker/nemotron-asr/patches`) with the local
+  NeMo-Speech.cpp patches applied after the source checkout.
 - `BUILDER_IMAGE` (binary/weight builder) and `CONVERTER_IMAGE` (Python model
   converter) for the additional images created by `build-image.sh`;
   `PYTHON_IMAGE` (default `python:3.12-slim`) is the converter base.
@@ -202,6 +204,20 @@ Script overrides:
 - `NEMOTRON_ASR_RNNT_RIGHT_CONTEXT` to change the Nemotron streaming chunk:
   `1` is the 160 ms default; `0`, `3`, `6` and `13` map to 80, 320, 560 and
   1120 ms respectively.
+
+`build-image.sh` applies
+`nemotron-asr/patches/realtime-delta-transcript.patch` to the NeMo-Speech.cpp
+checkout. The patch adds an additive `transcript` snapshot to every non-final
+realtime ASR delta and leaves `delta` unchanged. Upstream sends a rewrite (a
+hypothesis that no longer extends the previous one) as the complete replacement
+inside `delta` with no marker, so without the snapshot clients can only append
+and the diagnostic partial text is corrupted. The build fails clearly if
+upstream drift makes the patch inapplicable: update the patch or pin `REF`
+instead of silently building a degraded server. After rebuilding and restarting
+`nemotron-asr`, the ignored conformance test
+(`ASR_INTEGRATION_WAV=... cargo test -p asr --test service -- --ignored`) fails
+if any partial lacks the snapshot; in normal operation
+`stt_shadow_report.legacy_delta_count` must be `0`.
 
 `asr.yaml` enables the provider VAD and VAD-driven endpointing, so
 `nemotron-asr` loads `/models/asr/silero-v6.2.0.gguf` at startup and refuses to

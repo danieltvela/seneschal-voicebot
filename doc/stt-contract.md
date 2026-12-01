@@ -24,8 +24,29 @@ events to the same `SpeechEvent` stream:
   `NEMO_SPEECH_ASR_STREAMING_RNNT_RIGHT_CONTEXT` (`1` = the 160 ms default).
 - Punctuation and capitalization are native to Nemotron 3.5; the client sends
   `automatic_punctuation: true`.
-- Partials are accumulated and logged as `debug` traces under target `asr`;
-  every `.completed` is logged as the endpointing trace.
+- Partials are typed diagnostics: every accepted `.delta` becomes
+  `Speech(PartialTranscript { segment_seq, revision, text, legacy_delta })`.
+  `revision` is 1-based and increases once per emitted partial within the
+  transport; the next transport starts again at 1. Partials are logged under
+  `asr`/`stt_shadow`, published on Control for diagnostics only, and never reach
+  the LLM, tools, TTS or a turn commit. Every `.completed` remains the
+  authoritative `SpeechEnd` and is logged as the endpointing trace.
+- The local image recipe (`docker/magpie-tts/build-image.sh` applies
+  `docker/nemotron-asr/patches/realtime-delta-transcript.patch`) adds a complete
+  `transcript` snapshot to each non-final delta while leaving `delta`
+  byte-identical. The provider prefers the snapshot, so
+  punctuation/capitalization and earlier-text rewrites replace the accumulated
+  hypothesis instead of being appended. The build fails if upstream drift makes
+  the patch inapplicable. Older/unpatched images without the snapshot keep the
+  suffix-append fallback and mark those partials `legacy_delta = true`; rewrite
+  telemetry is then explicitly degraded (`legacy_delta_count > 0`) and must not
+  be treated as faithful. No prefix heuristic is used.
+- Immediately before the active `SpeechEnd`, the provider emits a
+  diagnostics-only `Shadow(PartialShadowReport)` with cadence/latency, revision
+  frequency/depth, changed-prefix length and last-partial-to-final distances
+  (Unicode scalar-value counts). Reports are produced at actual provider
+  receipt, so a lagging SSE subscriber cannot distort them. Stale old-transport
+  finals (hold/resume, clear-ack recovery) publish no report.
 - **Acoustic onset runs in the client.** `crates/asr/src/gate.rs` probes the
   captured audio with the shared `SpeechDetector` (`SileroDetector`, loaded
   once per session with `load_vad(VAD_MODEL, None)` on CPU) on `VAD_PROBE_MS`
@@ -90,12 +111,47 @@ then the stream resets, the pending `event_seq` becomes the new
 bounds the wait and the same rule applies on timeout/reconnect: late finals
 from the abandoned epoch are discarded until the clear acknowledgement.
 
+A pending old final now also arms the clear-ack guard for the normal
+hold/resume clear+replay path: a late old delta is rejected until
+`input_audio_buffer.cleared`, so it can never be attributed to the promoted
+transport.
+
 *Locked by `gate::tests` (pure state machine, scripted detectors and
 low-level noise), the `crates/asr/tests/realtime.rs` fake-server tests
 (onset-before-clear ordering, duplicate-start prevention, hold/resume pending
-final, replay integrity, late-final rejection, timeout recovery) and the live
-`onset_survives_repeated_turns_after_long_silences` audit: three turns
+final, clear-ack before new-transport deltas, replay integrity, late-final
+rejection, timeout recovery, snapshot rewrites and typed revision identity) and
+the live `onset_survives_repeated_turns_after_long_silences` audit: three turns
 preceded by 20 s of silence must each contain the onset.*
+
+### Partial shadow diagnostics
+
+`PartialShadowTracker` (`crates/seneschal-core/src/stt/shadow.rs`) is owned by
+the Nemotron `TurnState` for the lifetime of one transport. It keeps only the
+previous snapshot, the running observed common prefix, timestamps and scalar
+aggregates — no revision history and no model work. All distances use
+Unicode scalar values (`chars()`), never UTF-8 bytes or tokens; case,
+punctuation and whitespace changes are real revisions.
+
+The emitted report (`PartialShadowReport`) contains segment identity and
+`partial_count`, `legacy_delta_count`, first-partial latency, mean/max partial
+cadence, changed-partial count and revision frequency, maximum revision depth,
+total changed-prefix length, last-partial-to-final latency and the final-vs-last
+distances. It is a measurement, not a stable-prefix contract: the running
+common prefix is reported only as how much of it was invalidated.
+
+`AudioEvents` keeps a small persistent `PartialDiagnosticGate` (active segment,
+last revision, finalized marker). It drops stale-segment, duplicate/decreasing
+revision and post-final partials, publishes accepted ones as Control
+`stt_partial`, and forwards active-segment `stt_shadow_report` events without
+pushing audio or mutating generation state. `PartialDiagnosticGate` stores no
+metrics; timing remains provider-owned.
+
+*Locked by `stt::shadow` injected-clock tests (cadence/latency, duplicates,
+append/rewrite depth, punctuation/capitalization/Unicode, final-only segments,
+reset, stale/post-final gate), `audio_events` diagnostics tests, the Control
+wire/SSE tests, and `e2e_partial_transcript_is_diagnostic_only` (no LLM
+request, tool activity, TTS, DB row or turn commit from a partial).*
 
 ## Provider landscape
 
@@ -178,6 +234,8 @@ partial re-decodes of the buffered speech every `STT_LIVE_INTERVAL_MS`
 emitted as `SpeechEvent::Speech`. The full-buffer-transcribed-only-after-close
 pattern is forbidden for all providers (the remote provider dispatches prefix
 POSTs). `STT_LIVE_ENABLED=0` restores the historical batch-at-close behavior.
+Every producer emits the typed `PartialTranscript` identity (segment/revision);
+legacy providers synthesize their own 1-based revision per segment.
 Barge-in **never disturbs STT**, so the segment just opened keeps its live
 state and its prefix requests (the remote provider would otherwise never send
 prefix requests for the new utterance). A superseded segment's live requests are

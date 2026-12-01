@@ -2,6 +2,7 @@ pub mod local;
 pub mod no_speech_gate;
 pub mod provider;
 pub mod segmenter;
+pub mod shadow;
 pub mod streaming;
 pub mod wav;
 pub mod whisper;
@@ -19,6 +20,8 @@ pub mod speech_recognizer;
 pub use no_speech_gate::{NoSpeechGate, TranscriptionQuality};
 pub use provider::{SttProvider, create_provider, supported_providers};
 pub use segmenter::{SegmenterConfig, SegmenterEvent, SpeechDetector, VadSegmenter};
+pub use seneschal_common::{PartialShadowReport, PartialTranscript};
+pub use shadow::{PartialDiagnosticGate, PartialShadowTracker, common_prefix_chars};
 pub use streaming::{LiveDecoder, LiveStreamConfig, LiveStreamer};
 #[allow(unused_imports)]
 pub use whisper::{WhisperSTTVAD, WhisperSTTVADConfig, WhisperSttProvider};
@@ -38,7 +41,15 @@ pub enum SpeechEvent {
         segment_seq: u64,
     },
     /// Live partial transcript (contract P3): emitted while the user speaks.
-    Speech(String),
+    ///
+    /// Carries `(segment_seq, revision)` identity and the complete current
+    /// hypothesis. It is tentative diagnostics: it never gates the LLM, tools,
+    /// TTS or a turn commit, and `NoSpeechGate` applies only to the final.
+    Speech(PartialTranscript),
+    /// Diagnostics-only shadow metrics for one transport segment. Produced by
+    /// the production Nemotron provider immediately before the active
+    /// authoritative `SpeechEnd`; legacy providers need not synthesize it.
+    Shadow(PartialShadowReport),
     SpeechEnd {
         segment_seq: u64,
         quality: TranscriptionQuality,

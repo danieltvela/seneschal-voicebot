@@ -14,7 +14,9 @@ use std::time::Duration;
 use asr::config::{AsrConfig, SAMPLE_RATE};
 use asr::provider::NemotronAsrProvider;
 use futures_util::{SinkExt, StreamExt};
-use seneschal_core::stt::{SpeechDetector, SpeechEvent, SttProvider};
+use seneschal_core::stt::{
+    PartialShadowReport, PartialTranscript, SpeechDetector, SpeechEvent, SttProvider,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
@@ -138,10 +140,17 @@ async fn event(rx: &mut mpsc::Receiver<SpeechEvent>) -> SpeechEvent {
         .expect("event channel stays open")
 }
 
-async fn expect_speech(rx: &mut mpsc::Receiver<SpeechEvent>) -> String {
+async fn expect_speech(rx: &mut mpsc::Receiver<SpeechEvent>) -> PartialTranscript {
     match event(rx).await {
-        SpeechEvent::Speech(text) => text,
+        SpeechEvent::Speech(partial) => partial,
         other => panic!("expected Speech, got {other:?}"),
+    }
+}
+
+async fn expect_shadow(rx: &mut mpsc::Receiver<SpeechEvent>) -> PartialShadowReport {
+    match event(rx).await {
+        SpeechEvent::Shadow(report) => report,
+        other => panic!("expected Shadow, got {other:?}"),
     }
 }
 
@@ -213,7 +222,12 @@ async fn idle_acoustic_onset_emits_start_before_clear_and_first_delta() {
     let (event_tx, mut event_rx) = mpsc::channel(1);
     // Pre-fill the channel so the provider's SpeechStart send blocks.
     event_tx
-        .send(SpeechEvent::Speech("warmup".into()))
+        .send(SpeechEvent::Speech(PartialTranscript {
+            segment_seq: 0,
+            revision: 0,
+            text: "warmup".into(),
+            legacy_delta: false,
+        }))
         .await
         .unwrap();
 
@@ -229,13 +243,13 @@ async fn idle_acoustic_onset_emits_start_before_clear_and_first_delta() {
         .expect("the server checked the blocked start");
 
     assert!(
-        matches!(event(&mut event_rx).await, SpeechEvent::Speech(text) if text == "warmup"),
+        matches!(event(&mut event_rx).await, SpeechEvent::Speech(p) if p.text == "warmup"),
         "the warmup event unblocks the start emission"
     );
     expect_start(&mut event_rx, 1).await;
     // The delta sent by the server has not been received yet; the start above
     // was acoustic. The partial arrives after it.
-    assert_eq!(expect_speech(&mut event_rx).await, "Hola");
+    assert_eq!(expect_speech(&mut event_rx).await.text, "Hola");
 
     drop(provider);
     tokio::time::timeout(Duration::from_secs(3), server)
@@ -288,13 +302,89 @@ async fn delta_after_acoustic_onset_does_not_duplicate_start() {
         .unwrap();
 
     expect_start(&mut event_rx, 1).await;
-    assert_eq!(expect_speech(&mut event_rx).await, "Hola");
-    assert_eq!(expect_speech(&mut event_rx).await, "Hola señor.");
+    assert_eq!(expect_speech(&mut event_rx).await.text, "Hola");
+    assert_eq!(expect_speech(&mut event_rx).await.text, "Hola señor.");
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.segment_seq, 1);
+    assert_eq!(report.partial_count, 2);
+    assert_eq!(report.last_revision, 2);
     expect_end(&mut event_rx, 1, "Hola señor.").await;
     assert!(
         event_rx.try_recv().is_err(),
         "exactly one start is emitted per acoustic segment"
     );
+
+    drop(provider);
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("the fake server must finish")
+        .unwrap();
+}
+
+/// The updated local NeMo image adds a complete `transcript` snapshot to each
+/// non-final delta. Seneschal must prefer it so punctuation/capitalization
+/// rewrites replace earlier text instead of being appended.
+#[tokio::test]
+async fn snapshot_deltas_rewrite_earlier_text() {
+    let (listener, port) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        expect_session_update(&mut ws).await;
+        expect_clear(&mut ws).await;
+        expect_binary(&mut ws).await;
+
+        for (delta, snapshot) in [
+            ("hola", "hola"),
+            (" que tal", "hola que tal"),
+            // Upstream sends the complete replacement in `delta` when the
+            // hypothesis no longer extends the previous one.
+            ("Hola, ¿qué tal?", "Hola, ¿qué tal?"),
+        ] {
+            send_event(
+                &mut ws,
+                serde_json::json!({
+                    "type": "conversation.item.input_audio_transcription.delta",
+                    "delta": delta,
+                    "transcript": snapshot,
+                    "audio_processed": 0.32,
+                }),
+            )
+            .await;
+        }
+        send_event(
+            &mut ws,
+            serde_json::json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "Hola, ¿qué tal?.",
+                "audio_processed": 1.2,
+            }),
+        )
+        .await;
+        drain(&mut ws).await;
+    });
+
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let mut provider = NemotronAsrProvider::new(cfg(port)).unwrap();
+    provider
+        .process_audio(&[0.5; CHUNK], &event_tx)
+        .await
+        .unwrap();
+
+    expect_start(&mut event_rx, 1).await;
+    for (revision, text) in [(1, "hola"), (2, "hola que tal"), (3, "Hola, ¿qué tal?")] {
+        let partial = expect_speech(&mut event_rx).await;
+        assert_eq!(partial.segment_seq, 1);
+        assert_eq!(partial.revision, revision);
+        assert_eq!(partial.text, text);
+        assert!(!partial.legacy_delta);
+    }
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.partial_count, 3);
+    assert_eq!(report.last_revision, 3);
+    assert_eq!(report.legacy_delta_count, 0);
+    assert!(report.changed_partial_count >= 1);
+    expect_end(&mut event_rx, 1, "Hola, ¿qué tal?.").await;
 
     drop(provider);
     tokio::time::timeout(Duration::from_secs(3), server)
@@ -333,6 +423,9 @@ async fn completed_without_delta_reuses_the_onset_segment_seq() {
         .unwrap();
 
     expect_start(&mut event_rx, 1).await;
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.segment_seq, 1);
+    assert_eq!(report.partial_count, 0);
     expect_end(&mut event_rx, 1, "Directo.").await;
 
     drop(provider);
@@ -373,6 +466,9 @@ async fn unconfirmed_onset_aborts_with_empty_end() {
         .unwrap();
 
     expect_start(&mut event_rx, 1).await;
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.segment_seq, 1);
+    assert_eq!(report.partial_count, 0);
     expect_end(&mut event_rx, 1, "").await;
 
     drop(provider);
@@ -504,6 +600,13 @@ async fn resume_during_hold_does_not_clear_before_previous_final() {
         // Only now may the old stream be reset and the pending onset replayed.
         expect_clear(&mut ws).await;
         expect_binary(&mut ws).await;
+        // The pending final arms the clear acknowledgement guard; new-transport
+        // deltas only become valid after the server confirms the reset.
+        send_event(
+            &mut ws,
+            serde_json::json!({ "type": "input_audio_buffer.cleared" }),
+        )
+        .await;
 
         send_event(
             &mut ws,
@@ -560,10 +663,20 @@ async fn resume_during_hold_does_not_clear_before_previous_final() {
     expect_start(&mut event_rx, 2).await;
     resume_seen_tx.send(()).unwrap();
 
-    // The old final keeps its own sequence; the pipeline drops it as stale.
+    // The old final keeps its own sequence; the pipeline drops it as stale and
+    // it must not publish a shadow report for the active segment.
     expect_end(&mut event_rx, 1, "uno.").await;
 
-    assert_eq!(expect_speech(&mut event_rx).await, "dos");
+    let partial = expect_speech(&mut event_rx).await;
+    assert_eq!(partial.text, "dos");
+    assert_eq!(partial.segment_seq, 2);
+    assert_eq!(
+        partial.revision, 1,
+        "revision resets for the promoted transport"
+    );
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.segment_seq, 2);
+    assert_eq!(report.partial_count, 1);
     expect_end(&mut event_rx, 2, "dos.").await;
 
     drop(provider);
@@ -759,7 +872,9 @@ async fn final_timeout_recovers_without_late_final_contamination() {
     expect_end(&mut event_rx, 1, "").await;
 
     // The new transport is the pending one; its partial and final use seq 2.
-    assert_eq!(expect_speech(&mut event_rx).await, "nuevo");
+    assert_eq!(expect_speech(&mut event_rx).await.text, "nuevo");
+    let report = expect_shadow(&mut event_rx).await;
+    assert_eq!(report.segment_seq, 2);
     expect_end(&mut event_rx, 2, "nuevo.").await;
     assert!(
         event_rx.try_recv().is_err(),

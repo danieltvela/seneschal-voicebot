@@ -148,6 +148,18 @@ async fn main() -> anyhow::Result<()> {
                     ClientControlEvent::ConversationModeChanged { mode } => {
                         println!("[Mode] {}", mode);
                     }
+                    // Diagnostics-only STT partials/reports (issue #28): never
+                    // accepted chat turns, never part of this demo's flow.
+                    ClientControlEvent::SttPartial {
+                        segment_seq,
+                        revision,
+                        ..
+                    } => {
+                        println!("[STT partial] seq {} rev {}", segment_seq, revision);
+                    }
+                    ClientControlEvent::SttShadowReport { report } => {
+                        println!("[STT shadow] seq {}", report.segment_seq);
+                    }
                 }
 
                 if !complete_response.is_empty() && !search_results.is_empty() {

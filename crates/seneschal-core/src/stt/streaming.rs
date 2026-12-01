@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use super::SpeechEvent;
 use super::no_speech_gate::TranscriptionQuality;
 use super::segmenter::SAMPLE_RATE;
+use seneschal_common::PartialTranscript;
 
 /// Tunables of the live transcription cadence.
 #[derive(Debug, Clone)]
@@ -85,6 +86,8 @@ pub struct LiveStreamer {
     decoded_upto: usize,
     /// Seq of the segment the streamer is attached to (0 = none yet).
     seq: u64,
+    /// 1-based partial revision for the attached segment.
+    partial_revision: u64,
     in_flight: Option<Flight>,
     /// Number of decode tasks currently running (any segment).
     inflight: Arc<AtomicUsize>,
@@ -98,6 +101,7 @@ impl LiveStreamer {
             cfg,
             decoded_upto: 0,
             seq: 0,
+            partial_revision: 0,
             in_flight: None,
             inflight: Arc::new(AtomicUsize::new(0)),
         }
@@ -116,6 +120,7 @@ impl LiveStreamer {
     pub fn on_segment_start(&mut self, seq: u64) {
         self.seq = seq;
         self.decoded_upto = 0;
+        self.partial_revision = 0;
     }
 
     /// True when a partial decode should start now: live enabled, a segment is
@@ -205,7 +210,16 @@ impl LiveStreamer {
             return false;
         }
         tracing::debug!(target: "stt", "Partial (live): {}", quality.text);
-        let _ = tx.send(SpeechEvent::Speech(quality.text)).await;
+        self.partial_revision = self.partial_revision.saturating_add(1);
+        let _ = tx
+            .send(SpeechEvent::Speech(PartialTranscript {
+                segment_seq: flight.segment_seq,
+                revision: self.partial_revision,
+                text: quality.text,
+                // The re-decode returns a complete snapshot, not a suffix.
+                legacy_delta: false,
+            }))
+            .await;
         true
     }
 
@@ -379,7 +393,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(s.poll(&tx).await);
         let partial = rx.recv().await.unwrap();
-        assert!(matches!(partial, SpeechEvent::Speech(ref t) if t == "uno"));
+        assert!(matches!(
+            partial,
+            SpeechEvent::Speech(ref p)
+                if p.text == "uno" && p.segment_seq == 1 && p.revision == 1
+        ));
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         // After the emit (decoded_upto = 20 probes), a new spawn needs a full
@@ -480,6 +498,49 @@ mod tests {
             2,
             "final full decode must run"
         );
+    }
+
+    #[tokio::test]
+    async fn partial_revisions_are_per_segment() {
+        let mut s = streamer(10);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        s.on_segment_start(1);
+        let d1 = FakeDecoder {
+            count: Arc::new(AtomicUsize::new(0)),
+            delay_ms: 0,
+            text: "uno".into(),
+        };
+        assert!(s.maybe_spawn(1, true, false, &probe_buf(10), d1));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(s.poll(&tx).await);
+        match rx.recv().await.unwrap() {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.segment_seq, 1);
+                assert_eq!(p.revision, 1);
+                assert_eq!(p.text, "uno");
+                assert!(!p.legacy_delta);
+            }
+            other => panic!("expected partial, got {other:?}"),
+        }
+
+        s.on_segment_start(2);
+        let d2 = FakeDecoder {
+            count: Arc::new(AtomicUsize::new(0)),
+            delay_ms: 0,
+            text: "dos".into(),
+        };
+        assert!(s.maybe_spawn(2, true, false, &probe_buf(10), d2));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(s.poll(&tx).await);
+        match rx.recv().await.unwrap() {
+            SpeechEvent::Speech(p) => {
+                assert_eq!(p.segment_seq, 2, "no event leaks into the new segment");
+                assert_eq!(p.revision, 1, "revision resets for the next segment");
+                assert_eq!(p.text, "dos");
+            }
+            other => panic!("expected partial, got {other:?}"),
+        }
     }
 
     #[tokio::test]

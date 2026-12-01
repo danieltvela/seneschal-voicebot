@@ -133,7 +133,12 @@ Mic (CPAL, 100 ms chunks) → resample 16 kHz mono
           → SpeechStart { segment_seq }   → barge-in at onset (cancels the LLM
                                             request + TTS queue/playback; STT/VAD
                                             keep running)
-          → Speech(partial)               → live re-decode every 1 s (P3)
+          → Speech(PartialTranscript)     → typed diagnostics (seq/revision;
+                                             P3 live re-decode every 1 s or the
+                                             Nemotron delta stream); Control
+                                             `stt_partial` only
+          → Shadow(PartialShadowReport)   → diagnostics-only metrics, emitted
+                                             immediately before the active final
           → SegmentReady { seq, audio, trailing_silence }
               → live decode reuse or final full decode (detached; P4)
               → SpeechEnd { segment_seq, quality } → NoSpeechGate → LLM

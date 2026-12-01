@@ -4,6 +4,12 @@
 //! / `session.updated`, `conversation.item.input_audio_transcription.delta`
 //! (partials), the same event with `.completed` (endpointing finals), and
 //! `error`. Binary frames are little-endian PCM16.
+//!
+//! The locally built NeMo-Speech.cpp image adds an additive `transcript` field
+//! (the complete current hypothesis) to non-final deltas. Seneschal prefers it
+//! because a bare `delta` can be either an appended suffix or a whole
+//! replacement and is therefore insufficient for rewrite telemetry; `delta`
+//! remains supported as the explicit legacy fallback.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -123,6 +129,36 @@ mod tests {
         .unwrap();
         assert!(event_type(&event).ends_with(".completed"));
         assert_eq!(string_field(&event, "transcript"), Some("Hola, señor."));
+    }
+
+    #[test]
+    fn delta_snapshot_field_is_additive() {
+        let append = parse_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta",
+                "delta":" que tal","transcript":"hola que tal","audio_processed":0.4}"#,
+        )
+        .unwrap();
+        assert_eq!(string_field(&append, "delta"), Some(" que tal"));
+        assert_eq!(string_field(&append, "transcript"), Some("hola que tal"));
+
+        let replacement = parse_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta",
+                "delta":"","transcript":"Hola, ¿qué tal?","audio_processed":0.6}"#,
+        )
+        .unwrap();
+        assert_eq!(string_field(&replacement, "delta"), Some(""));
+        assert_eq!(
+            string_field(&replacement, "transcript"),
+            Some("Hola, ¿qué tal?")
+        );
+
+        // Older images omit the snapshot: the delta remains the fallback.
+        let legacy = parse_event(
+            r#"{"type":"conversation.item.input_audio_transcription.delta",
+                "delta":"Hola","audio_processed":0.2}"#,
+        )
+        .unwrap();
+        assert_eq!(string_field(&legacy, "transcript"), None);
     }
 
     #[test]

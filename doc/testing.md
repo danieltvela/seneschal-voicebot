@@ -36,6 +36,19 @@ The local acoustic onset adds two deterministic layers (no model, no service):
   cases prove the old final keeps its old `transport_seq`, the pending audio is
   replayed intact (PCM16 decoded and checked), no `clear` is sent before that
   final, and the recovery timeout rejects late old-epoch finals.
+- Partial diagnostics (issue #28) are deterministic at four layers:
+  `seneschal_core::stt::shadow` uses injected `Instant`s for cadence/latency,
+  revision depth/prefix and Unicode-safe text distances; `crates/asr` unit and
+  fake-server tests script snapshot rewrites, transport revision reset,
+  delta/final ordering and post-final drops; `audio_events`/Control tests prove
+  stale/duplicate/post-final partials are not published and the new wire shapes
+  roundtrip; `e2e_partial_transcript_is_diagnostic_only` (wiremock + mock TTS +
+  temp SQLite) proves no partial triggers an LLM request, tool, TTS, DB write or
+  turn commit. None need models, services, audio hardware or credentials.
+  The ignored `crates/asr/tests/service.rs` live conformance test additionally
+  fails if the running image omits the non-final `transcript` snapshot
+  (`legacy_delta == true`), so an unpatched server cannot silently pass a
+  rewrite check.
 
 Playback cancellation is locked by
 `seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`
