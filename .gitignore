@@ -32,6 +32,11 @@ data/*.emb
 
 # Project-owned opencode skills (ship with the repo for AI agents)
 !.opencode/
+!.opencode/opencode.json
+!.opencode/agents/
+!.opencode/agents/**
+!.opencode/commands/
+!.opencode/commands/**
 !.opencode/skill/
 !.opencode/skill/**
 

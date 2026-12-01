@@ -52,6 +52,25 @@ QA_SKIP=audit,coverage make qa
 
 ---
 
+## Autonomous issue workflow (OpenCode)
+
+Ready issues from the GitHub project are implemented **one issue = one commit**
+by `scripts/ready-issues.sh`; see [`doc/autopilot.md`](doc/autopilot.md).
+
+```bash
+scripts/ready-issues.sh --dry-run        # list the Ready queue (no model calls)
+scripts/ready-issues.sh --only 40        # pilot one issue
+scripts/ready-issues.sh --resume         # resume after a BLOCKED/failure
+```
+
+- Implementation: `opencode-go/deepseek-v4.1-flash#high`.
+- Plan/review/escalation: `opencode-go/kimi-k3.1-pro#max`.
+- The script never pushes, merges, rebases or resets `--hard`; the branch stays
+  local for review. An agent that lacks human input must print
+  `BLOCKED: <reason>` and leave its card In progress.
+
+---
+
 ## Architecture
 
 Mono-user voice AI chatbot in Rust. Streaming STT→LLM→TTS pipeline, single process, tokio channels.
