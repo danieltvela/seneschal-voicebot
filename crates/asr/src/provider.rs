@@ -58,8 +58,8 @@ use seneschal_core::stt::segmenter::SileroDetector;
 use seneschal_core::stt::wav::encode_pcm16_mono_16k;
 use seneschal_core::stt::whisper::load_vad;
 use seneschal_core::stt::{
-    PartialShadowTracker, PartialTranscript, SpeechDetector, SpeechEvent, SttProvider,
-    TranscriptionQuality,
+    PartialShadowTracker, PartialTranscript, SpeechAbortReason, SpeechDetector, SpeechEvent,
+    SttProvider, TranscriptionQuality,
 };
 use seneschal_eot::replay::EotDetector;
 use seneschal_eot::shadow::{ProbeObservation, ShadowConfig, ShadowRuntime, ShadowRuntimeConfig};
@@ -225,9 +225,9 @@ impl TurnState {
         if let Some(seq) = self.event.take() {
             debug!(
                 target: "asr",
-                "Closing the open turn with an empty end after a transport failure"
+                "Closing the open turn with a typed abort after a transport failure"
             );
-            empty_end(event_tx, seq).await;
+            abort_end(event_tx, seq, SpeechAbortReason::TransportFailure).await;
         }
         self.event_started_at = None;
         self.end_transport();
@@ -272,14 +272,15 @@ fn promote_pending(state: &mut TurnState, gate: &UtteranceGate, event_seq: u64, 
     }
 }
 
-/// Emit an empty `SpeechEnd` for `seq` (NoSpeechGate rejects it, the pipeline
-/// only leaves LISTENING and drops stale sequences).
-async fn empty_end(event_tx: &mpsc::Sender<SpeechEvent>, seq: u64) {
+/// Emit a typed abort for `seq`. Unlike an empty `SpeechEnd`, this says the
+/// transcript content is unknown/unconfirmed; the pipeline resets only that
+/// segment and never treats it as an authoritative empty final.
+async fn abort_end(event_tx: &mpsc::Sender<SpeechEvent>, seq: u64, reason: SpeechAbortReason) {
     emit(
         event_tx,
-        SpeechEvent::SpeechEnd {
+        SpeechEvent::SpeechAborted {
             segment_seq: seq,
-            quality: TranscriptionQuality::empty(),
+            reason,
         },
     )
     .await;
@@ -1057,15 +1058,21 @@ async fn send_gated(
             trace_speech_start(state, onset_sample, seq);
             if let Some(stale) = state.pending.take() {
                 // A second resumed onset before the old final: the previous
-                // pending identity never reached the service. Close it with an
-                // empty end; the pipeline drops it as stale.
+                // pending identity never reached the service. Close it with a
+                // typed supersession abort; the pipeline faults its unresolved
+                // content instead of treating it as an empty final.
                 debug!(
                     target: "asr",
                     seq,
                     stale_seq = stale.event_seq,
                     "Resumed onset superseded a still-pending acoustic segment"
                 );
-                empty_end(event_tx, stale.event_seq).await;
+                abort_end(
+                    event_tx,
+                    stale.event_seq,
+                    SpeechAbortReason::PendingSuperseded,
+                )
+                .await;
             }
             debug!(
                 target: "asr",
@@ -1127,8 +1134,9 @@ async fn recover_awaiting_final(
 
     if let Some(seq) = state.transport.take() {
         // Abandon the old transport. If a newer acoustic onset already opened
-        // its own segment, this empty end is stale and the pipeline drops it.
-        empty_end(event_tx, seq).await;
+        // its own segment, this typed abort tells the pipeline the old segment's
+        // content is unresolved (not an authoritative empty final).
+        abort_end(event_tx, seq, SpeechAbortReason::FinalTimeout).await;
     }
     state.end_transport();
     state.awaiting_clear_ack = true;
@@ -2025,7 +2033,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_failure_closes_the_open_turn_with_an_empty_end() {
+    async fn transport_failure_aborts_the_open_turn_with_typed_provenance() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut state = state(true);
         onset(&mut state, &tx).await;
@@ -2036,14 +2044,14 @@ mod tests {
             SpeechEvent::SpeechStart { segment_seq: 1 }
         ));
         match recv_event(&mut rx).await {
-            SpeechEvent::SpeechEnd {
+            SpeechEvent::SpeechAborted {
                 segment_seq,
-                quality,
+                reason,
             } => {
                 assert_eq!(segment_seq, 1);
-                assert!(quality.text.is_empty());
+                assert_eq!(reason, SpeechAbortReason::TransportFailure);
             }
-            other => panic!("expected empty SpeechEnd, got {other:?}"),
+            other => panic!("expected typed SpeechAborted, got {other:?}"),
         }
         assert_eq!(state.event, None);
         assert_eq!(state.transport, None);

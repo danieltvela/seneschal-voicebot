@@ -17,6 +17,7 @@ pub mod openai;
 #[cfg(feature = "speech")]
 pub mod speech_recognizer;
 
+pub use crate::pipeline::turn_assembler::SpeechAbortReason;
 pub use no_speech_gate::{NoSpeechGate, TranscriptionQuality};
 pub use provider::{SttProvider, create_provider, supported_providers};
 pub use segmenter::{SegmenterConfig, SegmenterEvent, SpeechDetector, VadSegmenter};
@@ -50,8 +51,20 @@ pub enum SpeechEvent {
     /// the production Nemotron provider immediately before the active
     /// authoritative `SpeechEnd`; legacy providers need not synthesize it.
     Shadow(PartialShadowReport),
+    /// Authoritative provider final for one acoustic segment (a `.completed`,
+    /// including a genuine empty one). This is a transcript snapshot, not an
+    /// instruction to answer: the pipeline may merge it with other segments of
+    /// the same logical turn before dispatching.
     SpeechEnd {
         segment_seq: u64,
         quality: TranscriptionQuality,
+    },
+    /// An acoustic segment ended without an authoritative transcript. It is
+    /// distinct from an empty `SpeechEnd`: the transcript content is unknown
+    /// (timeout, transport failure, pending supersession) or the onset never
+    /// confirmed.
+    SpeechAborted {
+        segment_seq: u64,
+        reason: SpeechAbortReason,
     },
 }

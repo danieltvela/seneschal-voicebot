@@ -35,6 +35,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use whisper_cpp_plus::enhanced::fallback::calculate_compression_ratio;
 
+use super::SpeechAbortReason;
 use super::SpeechEvent;
 use super::no_speech_gate::TranscriptionQuality;
 use super::provider::SttProvider;
@@ -309,9 +310,9 @@ impl<D: SpeechDetector + 'static> OpenAiSttProvider<D> {
                         }
                     }
                     let _ = tx
-                        .send(SpeechEvent::SpeechEnd {
+                        .send(SpeechEvent::SpeechAborted {
                             segment_seq,
-                            quality: TranscriptionQuality::empty(),
+                            reason: SpeechAbortReason::UnconfirmedOnset,
                         })
                         .await;
                 }

@@ -68,15 +68,77 @@ events to the same `SpeechEvent` stream:
 - A resumed onset during the hold window emits one new `SpeechStart`
   immediately but **does not reset the old transport**. Its audio is buffered
   (bounded) while the previous final is in flight. When that final arrives it
-  is emitted with the *old* transport sequence (the pipeline drops it as stale
-  against the new active segment), and only then is the stream reset, the
-  pending sequence promoted and its real audio replayed (pre-roll + onset).
-  `STT_FINAL_TIMEOUT_MS` bounds the wait; on timeout the old transport is
-  aborted with an empty end, the pending onset is promoted and late
-  old-epoch transcripts are rejected until `input_audio_buffer.cleared`.
+  is emitted with the *old* transport sequence (legacy assembly drops it as
+  stale; a registered agent-owned continuation may accept it), and only then is
+  the stream reset, the pending sequence promoted and its real audio replayed
+  (pre-roll + onset). `STT_FINAL_TIMEOUT_MS` bounds the wait; on timeout the old
+  transport is aborted with typed `SpeechAborted { reason: FinalTimeout }`, the
+  pending onset is promoted and late old-epoch transcripts are rejected until
+  `input_audio_buffer.cleared`.
 - The local `NoSpeechGate` still rejects empty finals. Nemotron does not
   expose Whisper's `no_speech_prob`/`avg_logprob`, so those metrics are
   neutral.
+
+### Segment, logical turn and onset epoch identities (issue #43)
+
+Three identities are intentionally distinct:
+
+- **`segment_seq`** is provider-owned acoustic identity. An ASR `.completed`
+  becomes an authoritative `SpeechEnd` for that acoustic segment; it is a
+  transcript snapshot, not automatically an instruction to answer.
+- **`logical_turn_id`** is agent-owned. One logical user turn may contain one or
+  more acoustic segments. Only `TurnAssembler`
+  (`crates/seneschal-core/src/pipeline/turn_assembler.rs`) allocates it; the
+  upstream LLM actor still mints its own Control IDs.
+- **`utterance_epoch`** is the barge-in/onset generation. It advances on every
+  `SpeechStart`, including a continuation onset, and is never reused as a turn
+  ID.
+
+`SpeechEnd` is now reserved for authoritative provider finals, including a real
+empty `.completed`. A segment that ends without an authoritative transcript
+emits the typed `SpeechAborted { segment_seq, reason }`:
+`UnconfirmedOnset` (skippable empty segment), `FinalTimeout`,
+`TransportFailure`, `PendingSuperseded` or `AudioUnavailable` (unresolved
+content that must fault the logical assembly rather than silently truncate it).
+`AudioUnavailable` is raised when an authoritative final's audio snapshot was
+evicted, so speaker verification and safe merging are impossible; the assembly
+is faulted instead of waiting forever on a missing final.
+
+Assembly modes:
+
+- **Legacy** is the production default. Every onset starts a new logical turn
+  and invalidates an undispatched previous turn; each accepted active final
+  dispatches immediately. This reproduces the historical one-segment behavior.
+- **AgentOwned** was introduced in #43 but is not activated by a user-facing
+  flag; #44 owns detector-driven activation. A renewed onset while the turn is
+  open continues the same logical turn. Dispatch requires an explicit
+  `Complete` decision and authoritative finals for every registered segment;
+  `Hold` retains text without sending it. Only the newest registered segment may
+  decide the turn, so a delayed `Hold`/`Complete` for an earlier pause cannot
+  reopen or close a later segment, and a reordered `Hold` cannot undo a
+  `Complete`. Finals are joined in acoustic-start
+  order with one space, never in final-arrival order. Duplicate, unknown,
+  superseded and late post-dispatch finals are rejected. An unresolved abort
+  invalidates buffered text; a later already-announced segment is re-homed under
+  a fresh logical ID so its own clean speech remains usable.
+
+`PipelineFrame::TranscriptReady.utterance_id` carries the logical turn ID at
+this boundary. `DispatchOrigin::{Legacy,AgentOwned}` is internal Rust
+provenance: only legacy frames may extend a cancelled pending user message;
+agent-owned frames always start a distinct user message/row. The public
+Control/Desktop wire schema is unchanged.
+
+A held logical turn sets `AnnouncementWindow::assembling`, which blocks
+announcement delivery across intra-turn pauses. Dispatch transitions atomically
+from assembling to the existing in-flight turn; invalidation, fault or gate-out
+releases the flag. Barge-in still cancels active output/announcements but does
+not silently discard assembly state.
+
+*Locked by `turn_assembler` unit tests (legacy equivalence, continuation,
+ordered joining, duplicate/stale rejection, abort faulting, dispatch-once),
+`agent_owned_*` and `legacy_trace_*` `audio_events` tests, the
+`announcement_window` assembling tests, and the migrated `asr` typed-abort
+transport tests.*
 
 The legacy sections below document the providers retained in
 `seneschal-core` and their locked contract; they are not initialized by the
@@ -105,11 +167,14 @@ yet (a `clear` would discard the audio being endpointed, and assigning the new
 acoustic segment as the decoder's turn could stamp old text with the new
 sequence). The new `SpeechStart` is emitted immediately with its own
 `event_seq`; the audio is buffered with bounded capacity; the old final is
-emitted with the old `transport_seq` and dropped by the pipeline as stale;
-then the stream resets, the pending `event_seq` becomes the new
-`transport_seq`, and the buffered audio is replayed. `STT_FINAL_TIMEOUT_MS`
-bounds the wait and the same rule applies on timeout/reconnect: late finals
-from the abandoned epoch are discarded until the clear acknowledgement.
+emitted with the old `transport_seq`. In legacy assembly it is dropped as
+stale; a registered agent-owned continuation may accept it because segment
+ownership (not the active seq) authorizes it. Then the stream resets, the
+pending `event_seq` becomes the new `transport_seq`, and the buffered audio is
+replayed. `STT_FINAL_TIMEOUT_MS` bounds the wait and the same rule applies on
+timeout/reconnect: late finals from the abandoned epoch are discarded until the
+clear acknowledgement, and the timeout emits `SpeechAborted
+{ reason: FinalTimeout }` rather than a synthetic authoritative empty final.
 
 A pending old final now also arms the clear-ack guard for the normal
 hold/resume clear+replay path: a late old delta is rejected until
@@ -120,9 +185,11 @@ transport.
 low-level noise), the `crates/asr/tests/realtime.rs` fake-server tests
 (onset-before-clear ordering, duplicate-start prevention, hold/resume pending
 final, clear-ack before new-transport deltas, replay integrity, late-final
-rejection, timeout recovery, snapshot rewrites and typed revision identity) and
-the live `onset_survives_repeated_turns_after_long_silences` audit: three turns
-preceded by 20 s of silence must each contain the onset.*
+rejection, timeout recovery with `expect_abort`, snapshot rewrites and typed
+revision identity), the provider unit tests
+(`transport_failure_aborts_the_open_turn_with_typed_provenance`) and the live
+`onset_survives_repeated_turns_after_long_silences` audit: three turns preceded
+by 20 s of silence must each contain the onset.*
 
 ### Partial shadow diagnostics
 
@@ -192,11 +259,12 @@ as the detector allows (worst case one probe window plus Silero's own reaction
 lag). Confirmation (`vad_confirm_probes` decisions inside a sliding window of
 `vad_confirm_probes + 1` probes, one natural inter-word gap tolerated) still
 governs the **segment** — live decoding and the close — not the barge-in. An
-onset that never confirms (a cough/click blip) is aborted: `SpeechAborted` →
-an empty `SpeechEnd`, dropped by `NoSpeechGate`, no transcript. *Locked by
-`speech_start_within_commit_budget` (unit: budget = one probe),
-`single_probe_fires_onset_then_aborts` and `isolated_burst_fires_onset_then_aborts`
-(unit).*
+onset that never confirms (a cough/click blip) is aborted: typed
+`SpeechAborted { reason: UnconfirmedOnset }` closes only that segment, with no
+transcript. *Locked by `speech_start_within_commit_budget` (unit: budget = one
+probe), `single_probe_fires_onset_then_aborts`,
+`isolated_burst_fires_onset_then_aborts` and
+`aborted_onset_emits_typed_abort_without_decode` (unit).*
 
 ### P2 — Barge-in on speech onset; STT/VAD keep running
 When `SpeechStart` fires (the onset), BARGE_IN is broadcast on `barge_in_tx`.
@@ -205,10 +273,14 @@ already streaming), the **SentenceSplitter**, and **TTS — both the queued
 sentences and the audio currently playing**; the background filler tone is
 stopped too. The **STT/VAD pipeline is never cancelled**: the utterance that
 just started keeps accumulating and its live transcription keeps running. A
-`SpeechEnd` whose `segment_seq` differs from the last committed segment is
+`SpeechEnd` whose `segment_seq` is not registered to the current logical turn is
 **stale** and is dropped: a transcript from a superseded utterance never reaches
-the LLM. Consequence: if the user chains phrases faster than the final decode,
-the previous phrase is cancelled — by design, uniform across providers.
+the LLM. In legacy mode a newer onset invalidates the previous undispatched
+turn, so the old final is rejected. In agent-owned mode a final for a segment
+registered to the still-open logical turn is accepted even after a renewed
+onset; the final that belongs to a genuinely new turn still cannot inherit it.
+Consequence (legacy default): if the user chains phrases faster than the final
+decode, the previous phrase is cancelled — by design, uniform across providers.
 
 **Deep-worker carve-out:** once a `run_deep_task` delegation has been dispatched
 it is detached by design and keeps running across the interruption (the worker
@@ -247,18 +319,23 @@ check. *Locked by
 `stt_audit_live_partial_es` (real model: ≥1 partial before SpeechEnd).*
 
 ### P4 — Complete final text, gated launch
-The text handed to the LLM is the transcription of the **complete utterance**:
-the real-audio pre-roll keeps the onset that the VAD threshold crossed late
-(the old system discarded it — first words were mistranscribed or lost), and
-the segment includes the trailing silence tail. If the final decode is not
-ready when end-of-speech is detected, the pipeline waits for it (the
-`TranscriptReady` hand-off only happens in the `SpeechEnd` handler); when a
-live decode already covered every spoken sample, it is **reused** as the
-final text and the LLM launches immediately. `NoSpeechGate` applies only to
-the final text (partials are ungated). *Locked by `onset_preserved_via_preroll`,
+The text handed to the LLM is the transcription of the **complete utterance**
+or, in agent-owned mode, of every authoritative acoustic segment in the
+logical turn joined in acoustic-start order. The real-audio pre-roll keeps the
+onset that the VAD threshold crossed late (the old system discarded it — first
+words were mistranscribed or lost), and the segment includes the trailing
+silence tail. If the final decode is not ready when end-of-speech is detected,
+the pipeline waits for it (the `TranscriptReady` hand-off only happens from an
+authoritative final disposition); when a live decode already covered every
+spoken sample, it is **reused** as the final text and legacy mode launches
+immediately. Agent-owned mode launches only after an explicit `Complete` and
+all required finals; a missing final is never filled from partials.
+`NoSpeechGate` applies only to final text (partials are ungated). *Locked by
+`onset_preserved_via_preroll`,
 `finish_reuses_flight_that_covered_all_speech`,
 `finish_decodes_full_when_flight_misses_the_tail` (unit),
 `speechend_launches_transcript_for_active_segment`,
+`agent_owned_continuation_dispatches_one_assembled_turn`,
 `no_speech_transcription_is_rejected` (unit),
 `stt_audit_onset_es` (first words present through a soft ramp),
 `stt_audit_tail_es` (last words present, fading tail).*

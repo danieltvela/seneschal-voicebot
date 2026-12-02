@@ -162,6 +162,12 @@ async fn shutdown_signal() {
     }
 }
 
+/// Active→Ambient inactivity decay is suppressed while a logical user turn is
+/// being assembled; dispatch/fault clears the flag and decay resumes.
+fn should_decay_to_ambient(elapsed_secs: u64, clear_secs: u64, assembling: bool) -> bool {
+    elapsed_secs >= clear_secs && !assembling
+}
+
 async fn async_main() -> Result<()> {
     dotenvy::dotenv().ok();
 
@@ -1328,6 +1334,11 @@ async fn async_main() -> Result<()> {
     // Persists across per-batch `AudioEvents` values: filters stale,
     // duplicate-revision and post-final partial diagnostics (issue #28).
     let mut partial_diagnostic_gate = seneschal_core::stt::PartialDiagnosticGate::new();
+    // Owns logical user turns across one or more acoustic segments (issue #43).
+    // Legacy is the production default; #44 owns detector-driven activation.
+    let mut turn_assembler = seneschal_core::pipeline::TurnAssembler::legacy();
+    // Per-segment onset/audio ownership for late authoritative finals.
+    let mut segment_audio = audio_events::SegmentAudioStore::new();
 
     let turn_commit_counter = Arc::new(AtomicU64::new(0));
     let mut last_cleared_commit: u64 = 0;
@@ -1422,12 +1433,19 @@ async fn async_main() -> Result<()> {
         reset_generation: None,
     }));
 
+    // Shared announcement gate. Created before the inactivity task because a
+    // held logical turn must suppress Active→Ambient decay.
+    let announcement_window = Arc::new(std::sync::Mutex::new(
+        seneschal_core::pipeline::AnnouncementWindow::new(),
+    ));
+
     // Periodic Ambient timeout checker — replaces dead SpeechEvent::Silence handler
     {
         let conv_mode_clone = conv_mode.clone();
         let last_speech_at_clone = last_speech_at.clone();
         let non_user_streak_clone = non_user_streak.clone();
         let shutdown_clone = shutdown.clone();
+        let announcement_window_clone = Arc::clone(&announcement_window);
         let clear_secs = config.ambient_clear_secs;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
@@ -1437,10 +1455,16 @@ async fn async_main() -> Result<()> {
                     break;
                 }
                 let elapsed = last_speech_at_clone.lock().unwrap().elapsed().as_secs();
-                if elapsed >= clear_secs
-                    && conv_mode_clone
-                        .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
-                {
+                // Hold the announcement-window lock across the assembly check
+                // and the mode CAS: a final/decision installing `assembling`
+                // must be ordered before or after this decay, never between.
+                let decayed = {
+                    let window = announcement_window_clone.lock().unwrap();
+                    should_decay_to_ambient(elapsed, clear_secs, window.is_assembling())
+                        && conv_mode_clone
+                            .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
+                };
+                if decayed {
                     *non_user_streak_clone.lock().unwrap() = 0;
                     info!(
                         target: "pipeline",
@@ -1822,9 +1846,6 @@ async fn async_main() -> Result<()> {
         });
     }
 
-    let announcement_window = Arc::new(std::sync::Mutex::new(
-        seneschal_core::pipeline::AnnouncementWindow::new(),
-    ));
     // `permission_gate` is created earlier (right after Config::from_env) so
     // it can be shared with the tool/agent setup that runs before this point.
 
@@ -2899,6 +2920,8 @@ async fn async_main() -> Result<()> {
                             #[cfg(not(feature = "control"))]
                             control_broadcast: None,
                             partial_gate: &mut partial_diagnostic_gate,
+                            turn_assembler: &mut turn_assembler,
+                            segment_audio: &mut segment_audio,
     #[cfg(feature = "tui")]
                             tui_tx: tui_tx.clone(),
                         };
@@ -3172,5 +3195,25 @@ mod tests {
         let mut session = seneschal_core::llm::LlmSession::new(system_prompt);
 
         println!("\n✓ kv_cache test setup complete (extend as needed)");
+    }
+
+    /// A held logical turn must suppress Active→Ambient inactivity decay; once
+    /// the assembly is dispatched/faulted (flag cleared), decay resumes.
+    #[test]
+    fn assembly_suppresses_ambient_decay() {
+        let mut window = seneschal_core::pipeline::AnnouncementWindow::new();
+        window.set_assembling(true);
+        assert!(!super::should_decay_to_ambient(
+            60,
+            30,
+            window.is_assembling()
+        ));
+        window.set_assembling(false);
+        assert!(super::should_decay_to_ambient(
+            60,
+            30,
+            window.is_assembling()
+        ));
+        assert!(!super::should_decay_to_ambient(10, 30, false));
     }
 }

@@ -95,7 +95,11 @@ contract proof (see `doc/e2e.md`).
 2. **L2 — pipeline contract tests** (no models): `src/audio_events.rs` drives
    the extracted SpeechEvent handler with mock events (barge-in at onset, and
    that STT/VAD are *not* touched, `TranscriptReady` gating, stale drop,
-   NoSpeechGate, ambient gating).
+   NoSpeechGate, ambient gating). The pure `turn_assembler` unit tests plus the
+   `agent_owned_*` / `legacy_trace_*` audio-event tests lock multi-segment
+   logical turns, held-turn announcement blocking, late-final ownership,
+   typed-abort faulting and dispatch-once with scripted `Hold`/`Complete`
+   decisions. No detector, model, service, audio device or credential is read.
 3. **L3 — real-model audits** (`make test-stt`, `#[ignore]`, espeak fixtures
    under `target/stt-fixtures/`): `tests/stt_audit_contract.rs` (onset/tail/
    live), `stt_audit_continuous.rs` (silence-only close on >25 s of unbroken

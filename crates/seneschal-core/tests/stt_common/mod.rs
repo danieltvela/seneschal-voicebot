@@ -525,6 +525,13 @@ fn record_event(
         SpeechEvent::Shadow(report) => {
             println!("[shadow] {report:?}");
         }
+        SpeechEvent::SpeechAborted {
+            segment_seq,
+            reason,
+        } => {
+            println!("[aborted seq={segment_seq} reason={}]", reason.label());
+            starts.pop_front();
+        }
     }
 }
 

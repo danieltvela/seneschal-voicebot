@@ -371,6 +371,7 @@ impl E2eHarness {
             .send(seneschal_core::pipeline::PipelineFrame::TranscriptReady {
                 utterance_id: 0,
                 text: transcript.to_string(),
+                origin: seneschal_core::pipeline::DispatchOrigin::Legacy,
             })
             .await
             .ok();
@@ -1038,6 +1039,29 @@ impl RunningPipeline {
     async fn open_turn(&mut self, segment_seq: u64) -> anyhow::Result<()> {
         self.speech_start(segment_seq).await;
         self.wait_for_play_cancel(false).await
+    }
+
+    /// Issue #43: use the agent-owned assembler with scripted decisions.
+    fn enable_agent_owned(&mut self) {
+        self.audio.set_agent_owned();
+    }
+
+    fn active_logical_turn(&self) -> Option<seneschal_core::pipeline::LogicalTurnId> {
+        self.audio.active_logical_turn()
+    }
+
+    async fn decide_complete(
+        &mut self,
+        id: seneschal_core::pipeline::LogicalTurnId,
+        segment_seq: u64,
+    ) {
+        self.audio
+            .decide(
+                id,
+                segment_seq,
+                seneschal_core::pipeline::TurnDecision::Complete,
+            )
+            .await;
     }
 
     async fn speech_end(&mut self, segment_seq: u64, text: &str) {
@@ -2508,6 +2532,255 @@ async fn e2e_partial_transcript_is_diagnostic_only() {
             "a stale partial must never be published"
         );
     }
+
+    pipe.shutdown().await;
+}
+
+/// Issue #43: a held acoustic segment plus a continuation and an explicit
+/// completion produce exactly one LLM request with the combined authoritative
+/// text. Nothing is sent while the turn is held.
+#[tokio::test]
+#[ignore]
+async fn e2e_multi_segment_logical_turn_dispatches_one_final_transcript() {
+    let h = E2eHarness::new().await;
+    h.mock_llm_response("Vamos.").await;
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
+    pipe.enable_agent_owned();
+
+    pipe.open_turn(1).await.expect("open turn 1");
+    pipe.speech_end(1, "vamos a").await;
+    let logical = pipe.active_logical_turn().expect("held logical turn");
+
+    // Barrier: give a wrongly-dispatched final time to reach the server, TTS,
+    // sentences-channel or DB. None of them may move while held.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.server.received_requests().await.unwrap_or_default().len(),
+        0,
+        "a held final must not trigger an LLM request"
+    );
+    assert!(
+        pipe.captured().is_empty(),
+        "a held final must not reach TTS"
+    );
+    assert_eq!(
+        pipe.queued_sentences(),
+        0,
+        "a held final must not queue TTS"
+    );
+    assert_eq!(
+        pipe.turn_commits(),
+        0,
+        "a held final must not commit a turn"
+    );
+
+    // Continuation: barge-in still fires, but the logical turn is unchanged.
+    pipe.open_turn(2).await.expect("continuation onset");
+    assert_eq!(pipe.active_logical_turn(), Some(logical));
+    pipe.speech_end(2, "empezar").await;
+    assert_eq!(
+        h.server.received_requests().await.unwrap_or_default().len(),
+        0,
+        "completion has not been requested yet"
+    );
+
+    pipe.decide_complete(logical, 2).await;
+    pipe.wait_for_first_synthesis()
+        .await
+        .expect("the assembled turn reaches TTS");
+    let messages = pipe
+        .wait_for_db("assembled user turn", |rows| {
+            rows.iter().any(|(role, _)| role == "User")
+        })
+        .await
+        .expect("assembled turn persists");
+    pipe.wait_for_idle().await.expect("turn completes");
+
+    let requests = h.server.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1, "exactly one assembled request");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("vamos a empezar"),
+        "the request must carry the combined authoritative text: {body}"
+    );
+    let user_rows: Vec<&str> = messages
+        .iter()
+        .filter(|(role, _)| role == "User")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(
+        user_rows,
+        vec!["vamos a empezar"],
+        "one assembled user row, no partial/old text"
+    );
+    assert_eq!(pipe.turn_commits(), 1);
+
+    pipe.shutdown().await;
+}
+
+/// Issue #43: an agent-owned barge-in during active LLM streaming and TTS
+/// synthesis aborts the old output. The new logical turn then completes alone:
+/// the queued sentence is dropped and only its response survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_agent_owned_barge_in_interrupts_stream_and_tts() {
+    let (scripted, mut requests_rx) = ScriptedLlmProvider::new();
+    let h = E2eHarness::with_gated_tts(scripted.clone()).await;
+    let gate = h
+        .tts_gate
+        .clone()
+        .expect("gated harness must expose the synthesis gate");
+    let _gate_release = GateRelease(Arc::clone(&gate));
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
+    pipe.enable_agent_owned();
+
+    let mut turn1 = scripted.enqueue_script().await;
+
+    // Segment 1 is held until the explicit completion decision.
+    pipe.open_turn(1).await.expect("open turn 1");
+    pipe.speech_end(1, "Primera consulta.").await;
+    let first_logical = pipe.active_logical_turn().expect("held logical turn");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
+            .await
+            .is_err(),
+        "a held agent-owned final must not reach the LLM"
+    );
+    pipe.decide_complete(first_logical, 1).await;
+
+    let first_body = tokio::time::timeout(Duration::from_secs(5), requests_rx.recv())
+        .await
+        .expect("LLM request never arrived")
+        .expect("scripted request channel closed");
+    assert!(
+        request_mentions(&first_body, "Primera consulta."),
+        "the first request must carry the assembled transcript"
+    );
+
+    // "Tercera" stays buffered in the splitter: the barge-in must reset it.
+    turn1
+        .send(StreamToken::Content("Primera. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    turn1
+        .send(StreamToken::Content("Segunda. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    turn1
+        .send(StreamToken::Content("Tercera".into()))
+        .await
+        .expect("scripted token channel closed");
+
+    pipe.wait_for_control_token()
+        .await
+        .expect("stream never became active");
+    pipe.wait_for_first_synthesis()
+        .await
+        .expect("the first sentence never entered synthesis");
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string()],
+        "synthesis must be held on the first sentence"
+    );
+    pipe.wait_for_queued_sentences(1)
+        .await
+        .expect("the second sentence must really be queued in the TTS channel");
+    assert!(
+        !scripted.producer_dropped.load(Ordering::SeqCst),
+        "producer must still be alive before the barge-in"
+    );
+
+    // Barge-in while streaming and synthesis are active. The prior logical
+    // turn was dispatched, so agent-owned mode opens a fresh one.
+    pipe.speech_start(2).await;
+    assert!(
+        pipe.play_cancel(),
+        "the speech path must request playback cancellation synchronously"
+    );
+    pipe.wait_until("the old stream producer to be dropped", || {
+        scripted.producer_dropped.load(Ordering::SeqCst)
+    })
+    .await
+    .expect("barge-in must abort the active stream producer");
+
+    gate.store(true, Ordering::SeqCst);
+    pipe.wait_for_play_cancel(false)
+        .await
+        .expect("TTS cleanup must clear play_cancel after interruption");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the interruption");
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string()],
+        "the queued sentence must be dropped, not synthesized"
+    );
+    let second_logical = pipe.active_logical_turn().expect("new logical turn");
+    assert_ne!(second_logical, first_logical);
+
+    // The superseded acoustic segment's decode is not owned by the new turn.
+    pipe.speech_end(1, "vieja").await;
+    assert!(
+        requests_rx.try_recv().is_err(),
+        "a stale final must not generate an LLM request"
+    );
+
+    // Complete the new logical turn: exactly one clean request/response.
+    let mut turn2 = scripted.enqueue_script().await;
+    pipe.speech_end(2, "Segunda consulta.").await;
+    pipe.decide_complete(second_logical, 2).await;
+    let second_body = tokio::time::timeout(Duration::from_secs(5), requests_rx.recv())
+        .await
+        .expect("new turn request never arrived")
+        .expect("scripted request channel closed");
+    assert!(
+        request_mentions(&second_body, "Segunda consulta."),
+        "the new request must carry the new transcript"
+    );
+    assert!(
+        !request_mentions(&second_body, "vieja"),
+        "the stale final must never reach the LLM"
+    );
+
+    turn2
+        .send(StreamToken::Content("Nueva respuesta. ".into()))
+        .await
+        .expect("scripted token channel closed");
+    drop(turn2); // close the stream → LLMResponseDone
+
+    pipe.wait_for_captured_contains("Nueva respuesta.")
+        .await
+        .expect("the new response must be synthesized");
+    pipe.wait_for_idle()
+        .await
+        .expect("FSM must return to Idle after the new turn");
+    let messages = pipe
+        .wait_for_db("assistant response of the new turn", |rows| {
+            rows.iter()
+                .any(|(role, text)| role == "Assistant" && text.contains("Nueva respuesta."))
+        })
+        .await
+        .expect("new turn must be persisted");
+
+    assert_eq!(
+        pipe.captured(),
+        vec!["Primera.".to_string(), "Nueva respuesta.".to_string()],
+        "stale text must not contaminate the new turn"
+    );
+    assert!(
+        !pipe.play_cancel(),
+        "the clean turn must finish with play_cancel cleared"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(role, text)| role == "Assistant" && text.contains("vieja")),
+        "no response may be attributed to the stale transcript: {messages:?}"
+    );
+    assert!(
+        requests_rx.try_recv().is_err(),
+        "the stale final must not generate an additional LLM request"
+    );
 
     pipe.shutdown().await;
 }

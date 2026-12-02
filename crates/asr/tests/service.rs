@@ -125,6 +125,9 @@ async fn real_service_completes_a_fixture_turn() {
             }
             SpeechEvent::SpeechStart { .. } => {}
             SpeechEvent::Shadow(_) => {}
+            SpeechEvent::SpeechAborted { reason, .. } => {
+                eprintln!("Live Nemotron abort: {}", reason.label());
+            }
         }
     }
 

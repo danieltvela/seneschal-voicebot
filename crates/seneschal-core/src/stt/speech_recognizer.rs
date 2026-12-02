@@ -9,6 +9,7 @@ use whisper_cpp_plus::enhanced::fallback::calculate_compression_ratio;
 
 use speech::prelude::*;
 
+use super::SpeechAbortReason;
 use super::SpeechEvent;
 use super::no_speech_gate::TranscriptionQuality;
 use super::provider::SttProvider;
@@ -820,12 +821,11 @@ impl SttProvider for SpeechRecognizerSttProvider {
                         let mut st = self.state.lock().await;
                         st.speech_start_sent = false;
                     }
-                    let quality = TranscriptionQuality::empty();
-                    debug!(target: "stt", "SpeechEnd (accum discard, empty)");
+                    debug!(target: "stt", "SpeechAborted (accum discard, unconfirmed onset)");
                     let _ = tx
-                        .send(SpeechEvent::SpeechEnd {
+                        .send(SpeechEvent::SpeechAborted {
                             segment_seq: self.segment_seq,
-                            quality,
+                            reason: SpeechAbortReason::UnconfirmedOnset,
                         })
                         .await;
                 }
@@ -836,11 +836,11 @@ impl SttProvider for SpeechRecognizerSttProvider {
                         let mut st = self.state.lock().await;
                         st.speech_start_sent = false;
                     }
-                    debug!(target: "stt", "SpeechEnd (accum abort, empty)");
+                    debug!(target: "stt", "SpeechAborted (accum abort, unconfirmed onset)");
                     let _ = tx
-                        .send(SpeechEvent::SpeechEnd {
+                        .send(SpeechEvent::SpeechAborted {
                             segment_seq: self.segment_seq,
-                            quality: TranscriptionQuality::empty(),
+                            reason: SpeechAbortReason::UnconfirmedOnset,
                         })
                         .await;
                 }
@@ -861,17 +861,11 @@ impl SttProvider for SpeechRecognizerSttProvider {
             warn!(target: "stt", "Recognition task ended while in_speech — force VAD reset");
             self.reset_vad();
             if speech_start_sent {
-                let quality = TranscriptionQuality {
-                    text: String::new(),
-                    no_speech_prob: 0.0,
-                    avg_logprob: 0.0,
-                    compression_ratio: 0.0,
-                };
-                debug!(target: "stt", "SpeechEnd (mid-speech task death, empty)");
+                debug!(target: "stt", "SpeechAborted (mid-speech task death, transport failure)");
                 let _ = tx
-                    .send(SpeechEvent::SpeechEnd {
+                    .send(SpeechEvent::SpeechAborted {
                         segment_seq: self.segment_seq,
-                        quality,
+                        reason: SpeechAbortReason::TransportFailure,
                     })
                     .await;
                 let mut st = self.state.lock().await;

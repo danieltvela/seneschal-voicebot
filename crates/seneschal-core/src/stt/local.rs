@@ -20,6 +20,7 @@
 use anyhow::Result;
 use tokio::sync::mpsc;
 
+use super::SpeechAbortReason;
 use super::SpeechEvent;
 use super::no_speech_gate::TranscriptionQuality;
 use super::segmenter::{SAMPLE_RATE, SegmenterEvent, SileroDetector, SpeechDetector, VadSegmenter};
@@ -81,12 +82,13 @@ where
                 }
                 SegmenterEvent::SpeechAborted { segment_seq } => {
                     // The onset (barge-in already fired) never confirmed: emit
-                    // an empty end so the pipeline drops it and leaves
-                    // LISTENING. NoSpeechGate rejects the empty transcription.
+                    // typed provenance so the pipeline resets only that
+                    // segment and never treats it as an authoritative empty
+                    // final.
                     let _ = tx
-                        .send(SpeechEvent::SpeechEnd {
+                        .send(SpeechEvent::SpeechAborted {
                             segment_seq,
-                            quality: TranscriptionQuality::empty(),
+                            reason: SpeechAbortReason::UnconfirmedOnset,
                         })
                         .await;
                 }
@@ -279,10 +281,10 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one final decode only");
     }
 
-    /// An unconfirmed onset (cough/click) emits the paired empty `SpeechEnd`
-    /// and never runs a decode (contract P1's abort path).
+    /// An unconfirmed onset (cough/click) emits typed abort provenance and
+    /// never runs a decode (contract P1's abort path).
     #[tokio::test]
-    async fn aborted_onset_emits_empty_end_without_decode() {
+    async fn aborted_onset_emits_typed_abort_without_decode() {
         // One speech probe, then a full silence window: abort.
         let (mut p, calls) = provider(
             &[0.9, 0.0, 0.0, 0.0],
@@ -305,14 +307,14 @@ mod tests {
             "onset must fire SpeechStart, got {first:?}"
         );
         match next_event(&mut rx).await {
-            SpeechEvent::SpeechEnd {
+            SpeechEvent::SpeechAborted {
                 segment_seq,
-                quality,
+                reason,
             } => {
                 assert_eq!(segment_seq, 1);
-                assert!(quality.text.is_empty(), "abort closes with empty text");
+                assert_eq!(reason, SpeechAbortReason::UnconfirmedOnset);
             }
-            other => panic!("expected empty SpeechEnd, got {other:?}"),
+            other => panic!("expected typed SpeechAborted, got {other:?}"),
         }
         assert_eq!(
             calls.load(Ordering::SeqCst),

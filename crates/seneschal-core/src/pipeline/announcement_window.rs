@@ -20,6 +20,10 @@ pub struct PendingAnnouncement {
 pub struct AnnouncementWindow {
     /// True while the user is actively speaking (VAD SpeechStart … SpeechEnd).
     user_speaking: bool,
+    /// True while a logical user turn is held across one or more acoustic
+    /// segments (issue #43). Unlike `user_speaking`, this spans intra-turn
+    /// pauses and prevents announcements/commits from overtaking assembly.
+    assembling: bool,
     /// True while the LLM turn is in-flight (TranscriptReady → LLMResponseDone).
     turn_pending: bool,
     /// Number of audio responses that have been queued (SentenceReady received
@@ -42,6 +46,7 @@ impl AnnouncementWindow {
     pub fn new() -> Self {
         Self {
             user_speaking: false,
+            assembling: false,
             turn_pending: false,
             audio_queued_count: 0,
             playing_count: 0,
@@ -52,8 +57,23 @@ impl AnnouncementWindow {
     // ── Turn lifecycle ────────────────────────────────────────────────────────
 
     /// Mark the start of a voice turn (transcript sent to the LLM pipeline).
+    /// Dispatch atomically leaves assembly: the held logical turn becomes an
+    /// in-flight LLM turn.
     pub fn begin_turn(&mut self) {
+        self.assembling = false;
         self.turn_pending = true;
+    }
+
+    /// Mark whether a logical user turn is being assembled across acoustic
+    /// segments. While set, `is_blocked()`/`pop_announcement()` must not let an
+    /// agent/system announcement overtake the held user turn.
+    pub fn set_assembling(&mut self, assembling: bool) {
+        self.assembling = assembling;
+    }
+
+    /// True while a logical user turn is held and not yet dispatched.
+    pub fn is_assembling(&self) -> bool {
+        self.assembling
     }
 
     /// Mark the end of a voice turn (LLM response completed, pipeline back to
@@ -68,6 +88,11 @@ impl AnnouncementWindow {
     /// Called on `SpeechStart` (true) and `SpeechEnd` (false) from VAD.
     pub fn set_user_speaking(&mut self, speaking: bool) {
         self.user_speaking = speaking;
+    }
+
+    /// True while the user is actively speaking (VAD SpeechStart … SpeechEnd).
+    pub fn is_user_speaking(&self) -> bool {
+        self.user_speaking
     }
 
     // ── Audio lifecycle tracking ──────────────────────────────────────────────
@@ -112,7 +137,7 @@ impl AnnouncementWindow {
     /// Audio that is already playing does NOT block — the announcement can
     /// be delivered after playback finishes.
     pub fn is_blocked(&self) -> bool {
-        self.user_speaking || self.turn_pending || self.audio_queued_count > 0
+        self.user_speaking || self.assembling || self.turn_pending || self.audio_queued_count > 0
     }
 
     // ── Announcement queue ────────────────────────────────────────────────────
@@ -140,7 +165,8 @@ impl AnnouncementWindow {
 
     /// Interrupt: clear all pending announcements and reset audio-queued
     /// count. Does NOT affect `playing_count` (ongoing playback isn't
-    /// cancelled by us), `user_speaking`, or `turn_pending`.
+    /// cancelled by us), `user_speaking`, `assembling`, or `turn_pending`:
+    /// the turn assembler owns the continuation/new-turn decision.
     pub fn interrupt(&mut self) {
         self.pending.clear();
         self.audio_queued_count = 0;
@@ -149,6 +175,7 @@ impl AnnouncementWindow {
     /// Reset all state back to defaults. Use with care (e.g. shutdown).
     pub fn reset(&mut self) {
         self.user_speaking = false;
+        self.assembling = false;
         self.turn_pending = false;
         self.audio_queued_count = 0;
         self.playing_count = 0;
@@ -305,5 +332,44 @@ mod tests {
         assert_eq!(w.pop_announcement().unwrap().task, "b");
         assert_eq!(w.pop_announcement().unwrap().task, "c");
         assert!(w.pop_announcement().is_none());
+    }
+
+    #[test]
+    fn assembling_turn_blocks_announcements() {
+        let mut w = AnnouncementWindow::new();
+        w.queue_announcement("agent".into(), "result".into());
+        w.set_assembling(true);
+        assert!(w.is_blocked());
+        assert!(w.pop_announcement().is_none());
+
+        // Intra-turn pause: the user is momentarily silent, assembly still
+        // blocks the announcement.
+        w.set_user_speaking(false);
+        assert!(w.pop_announcement().is_none());
+
+        // Dispatch atomically transitions assembling → turn_pending.
+        w.begin_turn();
+        assert!(!w.is_assembling());
+        assert!(w.turn_pending);
+        assert!(w.pop_announcement().is_none());
+        w.end_turn();
+        assert_eq!(w.pop_announcement().unwrap().task, "agent");
+    }
+
+    #[test]
+    fn interrupt_does_not_discard_logical_assembly() {
+        let mut w = AnnouncementWindow::new();
+        w.set_assembling(true);
+        w.interrupt();
+        assert!(w.is_assembling(), "barge-in must not silently end assembly");
+    }
+
+    #[test]
+    fn reset_clears_assembly() {
+        let mut w = AnnouncementWindow::new();
+        w.set_assembling(true);
+        w.reset();
+        assert!(!w.is_assembling());
+        assert!(!w.is_blocked());
     }
 }

@@ -22,7 +22,11 @@ use seneschal_common::{ControlBroadcast, ControlEvent};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::buffer::AudioBuffer;
 use seneschal_core::audio::filler::FillerController;
-use seneschal_core::pipeline::{AnnouncementWindow, PipelineEvents, PipelineFrame};
+use seneschal_core::pipeline::{
+    AnnouncementWindow, AssembledTurn, DispatchOrigin, LogicalTurnId, PipelineEvents,
+    PipelineFrame, SegmentSpeech, SpeechAbortReason, TurnAssembler, TurnAssemblyMode,
+    TurnDecisionRequest,
+};
 use seneschal_core::stt::{NoSpeechGate, PartialDiagnosticGate, SpeechEvent};
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 
@@ -75,6 +79,129 @@ pub fn mode_gate_decision(
     }
 }
 
+/// Per-segment audio/timing ownership for late authoritative finals (issue #43).
+///
+/// The shared ring keeps receiving the active segment's audio. When a renewed
+/// onset arrives, the preceding segment's range is snapshotted before offsets
+/// or the ring change, so a late final can run speaker verification on its own
+/// audio without touching the new segment's timing.
+#[derive(Debug)]
+pub struct SegmentAudioStore {
+    active: Option<ActiveSegmentAudio>,
+    snapshots: std::collections::HashMap<u64, SegmentAudioSnapshot>,
+    order: std::collections::VecDeque<u64>,
+}
+
+#[derive(Debug)]
+struct ActiveSegmentAudio {
+    seq: u64,
+    start: Instant,
+    start_offset: usize,
+}
+
+#[derive(Debug)]
+struct SegmentAudioSnapshot {
+    start: Instant,
+    samples: Vec<f32>,
+}
+
+/// Keep at most this many superseded segment snapshots. Enough for a few
+/// in-flight finals; unbounded history is neither needed nor safe.
+const MAX_SEGMENT_SNAPSHOTS: usize = 8;
+
+impl Default for SegmentAudioStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SegmentAudioStore {
+    pub fn new() -> Self {
+        Self {
+            active: None,
+            snapshots: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Snapshot the still-open active segment before the ring/offset changes.
+    pub fn close_previous(&mut self, next_seq: u64, buffer: &AudioBuffer) {
+        let Some(previous) = self.active.take() else {
+            return;
+        };
+        if previous.seq == next_seq {
+            self.active = Some(previous);
+            return;
+        }
+        let samples = buffer.get_samples_from(previous.start_offset);
+        if samples.is_empty() {
+            return;
+        }
+        self.snapshots.insert(
+            previous.seq,
+            SegmentAudioSnapshot {
+                start: previous.start,
+                samples,
+            },
+        );
+        self.order.push_back(previous.seq);
+        while self.order.len() > MAX_SEGMENT_SNAPSHOTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.snapshots.remove(&oldest);
+            }
+        }
+    }
+
+    /// Register the new active segment at the given ring offset.
+    pub fn begin(&mut self, seq: u64, start: Instant, start_offset: usize) {
+        self.active = Some(ActiveSegmentAudio {
+            seq,
+            start,
+            start_offset,
+        });
+    }
+
+    /// Audio/onset of the currently active segment.
+    pub fn current(&self, seq: u64, buffer: &AudioBuffer) -> Option<(Instant, Vec<f32>)> {
+        let active = self.active.as_ref().filter(|a| a.seq == seq)?;
+        Some((active.start, buffer.get_samples_from(active.start_offset)))
+    }
+
+    /// Take (and remove) the snapshot of a superseded segment.
+    pub fn take_snapshot(&mut self, seq: u64) -> Option<(Instant, Vec<f32>)> {
+        let snapshot = self.snapshots.remove(&seq)?;
+        self.order.retain(|queued| *queued != seq);
+        Some((snapshot.start, snapshot.samples))
+    }
+
+    /// Drop all state for a segment (final consumed or aborted).
+    pub fn forget(&mut self, seq: u64) {
+        self.snapshots.remove(&seq);
+        self.order.retain(|queued| *queued != seq);
+        if self.active.as_ref().is_some_and(|a| a.seq == seq) {
+            self.active = None;
+        }
+    }
+
+    /// True when the segment has a retained audio snapshot.
+    pub fn has_snapshot(&self, seq: u64) -> bool {
+        self.snapshots.contains_key(&seq)
+    }
+
+    /// Number of retained samples for a superseded segment.
+    pub fn snapshot_len(&self, seq: u64) -> Option<usize> {
+        self.snapshots
+            .get(&seq)
+            .map(|snapshot| snapshot.samples.len())
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.snapshots.clear();
+        self.order.clear();
+    }
+}
+
 /// Per-batch handler context. Holds mutable references to the audio loop's
 /// locals and clones of the shared Arcs; construct one per event batch.
 pub struct AudioEvents<'a> {
@@ -112,6 +239,12 @@ pub struct AudioEvents<'a> {
     /// Persists across per-batch `AudioEvents` values: rejects stale,
     /// duplicate/decreasing-revision and post-final partial diagnostics.
     pub partial_gate: &'a mut PartialDiagnosticGate,
+    /// Persists across per-batch `AudioEvents` values: owns logical turn IDs and
+    /// decides whether contiguous acoustic segments belong to one turn.
+    pub turn_assembler: &'a mut TurnAssembler,
+    /// Persists across per-batch `AudioEvents` values: per-segment onset/audio
+    /// ownership for late finals after a renewed onset.
+    pub segment_audio: &'a mut SegmentAudioStore,
     #[cfg(feature = "tui")]
     pub tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
 }
@@ -137,7 +270,11 @@ impl<'a> AudioEvents<'a> {
 
                 *self.active_segment_seq = segment_seq;
                 self.partial_gate.on_start(segment_seq);
-                *self.t_speech_start = Some(Instant::now());
+                let onset = Instant::now();
+                *self.t_speech_start = Some(onset);
+                // Routing decision: legacy always opens a new logical turn;
+                // agent-owned continues the open turn on a renewed onset.
+                self.turn_assembler.on_start(segment_seq);
                 info!(target: "performance", "[+0ms] SpeechStart (seq {segment_seq})");
                 #[cfg(feature = "tui")]
                 self.tui_state(seneschal_tui::events::PipelineState::Listening);
@@ -161,12 +298,28 @@ impl<'a> AudioEvents<'a> {
                 self.announcement_window.lock().unwrap().interrupt();
                 info!(target: "pipeline", "SpeechStart — interrupted pending announcements");
 
+                // Snapshot the preceding segment's audio before the ring or
+                // offset changes, so a late final can still use its own PCM.
+                // Legacy always drops a stale final, so it needs no snapshots.
+                let agent_owned = self.turn_assembler.mode() == TurnAssemblyMode::AgentOwned;
+                if agent_owned {
+                    self.segment_audio
+                        .close_previous(segment_seq, self.speech_buffer);
+                }
                 let current_commits = self.turn_commit_counter.load(Ordering::SeqCst);
-                if current_commits > *self.last_cleared_commit {
+                // Agent-owned continuations do not commit between acoustic
+                // segments. Rebase the bounded ring for every new segment:
+                // otherwise a saturated buffer keeps `sample_count` at capacity
+                // and the new segment's start offset points past the end,
+                // yielding empty speaker-verification PCM. The previous
+                // segment's samples are already in `SegmentAudioStore`.
+                if agent_owned || current_commits > *self.last_cleared_commit {
                     self.speech_buffer.clear();
                     *self.last_cleared_commit = current_commits;
                 }
                 *self.speech_buffer_start_offset = self.speech_buffer.sample_count();
+                self.segment_audio
+                    .begin(segment_seq, onset, *self.speech_buffer_start_offset);
                 self.speech_buffer.push(mono);
 
                 self.utterance_epoch.fetch_add(1, Ordering::SeqCst);
@@ -222,259 +375,583 @@ impl<'a> AudioEvents<'a> {
                 quality,
             } => {
                 self.speech_buffer.push(mono);
-
-                // Stale result: a newer SpeechStart (barge-in) opened a
-                // different utterance, so this end belongs to superseded
-                // speech. Drop it — its transcript must never reach the LLM
-                // under the new utterance id.
-                if segment_seq != *self.active_segment_seq {
+                if self.turn_assembler.mode() == TurnAssemblyMode::AgentOwned {
+                    self.handle_agent_owned_final(segment_seq, quality).await;
+                } else {
+                    self.handle_legacy_final(segment_seq, quality).await;
+                }
+            }
+            SpeechEvent::SpeechAborted {
+                segment_seq,
+                reason,
+            } => {
+                // Match `SpeechEnd`: the chunk belongs to the acoustic buffer
+                // even when the abort is stale.
+                self.speech_buffer.push(mono);
+                // A late abort for a segment that was already dispatched (or
+                // never registered) must not clear the active LLM turn's TUI or
+                // announcement state. Only owned assemblies can be aborted.
+                if !self.turn_assembler.owns_segment(segment_seq) {
                     debug!(
                         target: "pipeline",
-                        "Stale SpeechEnd (seq {segment_seq}, active {}) — dropped after barge-in",
-                        *self.active_segment_seq
+                        "SpeechAborted for unowned/superseded segment (seq {segment_seq}) — ignored"
                     );
                     return;
                 }
+                self.handle_abort(segment_seq, reason).await;
+            }
+        }
+    }
 
-                // Late partials/reports for this segment must not publish, even
-                // when an existing final gate rejects the final itself.
-                self.partial_gate.on_final(segment_seq);
+    /// Legacy final path (policy disabled): one acoustic segment is one turn.
+    ///
+    /// This reproduces the historical behavior exactly, including dropping a
+    /// final whose seq is no longer active after a newer onset.
+    async fn handle_legacy_final(
+        &mut self,
+        segment_seq: u64,
+        quality: seneschal_core::stt::TranscriptionQuality,
+    ) {
+        // Stale result: a newer SpeechStart (barge-in) opened a different
+        // utterance, so this end belongs to superseded speech. Drop it — its
+        // transcript must never reach the LLM under the new utterance id.
+        if segment_seq != *self.active_segment_seq {
+            debug!(
+                target: "pipeline",
+                "Stale SpeechEnd (seq {segment_seq}, active {}) — dropped after barge-in",
+                *self.active_segment_seq
+            );
+            return;
+        }
+        // A final after the segment was already dispatched/aborted is
+        // genuinely superseded: never dispatch a duplicate turn from it.
+        if !self.turn_assembler.owns_segment(segment_seq) {
+            debug!(
+                target: "pipeline",
+                "SpeechEnd for no-longer-owned segment (seq {segment_seq}) — dropped"
+            );
+            return;
+        }
 
-                // NoSpeechGate: reject non-speech transcriptions
-                if self.no_speech_gate.should_reject(&quality) {
-                    debug!(target: "nospeechgate", "NoSpeechGate rejected transcription, skipping");
-                    *self.t_speech_start = None;
-                    #[cfg(feature = "tui")]
-                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                    return;
+        // Late partials/reports for this segment must not publish, even
+        // when an existing final gate rejects the final itself.
+        self.partial_gate.on_final(segment_seq);
+
+        // NoSpeechGate: reject non-speech transcriptions
+        if self.no_speech_gate.should_reject(&quality) {
+            debug!(target: "nospeechgate", "NoSpeechGate rejected transcription, skipping");
+            *self.t_speech_start = None;
+            self.turn_assembler
+                .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            return;
+        }
+
+        let segment_duration_ms = self
+            .t_speech_start
+            .as_ref()
+            .map(|t| t.elapsed().as_millis() as u32)
+            .unwrap_or(0);
+
+        // Wall-clock duration can be tiny on the short-utterance path
+        // (SpeechStart fires at finalize, Apple returns in ~50–200ms).
+        // NoSpeechGate already rejected empty/junk; accept non-empty gated
+        // text even if wall duration is low.
+        if segment_duration_ms < MIN_SPEECH_DURATION_MS && quality.text.trim().is_empty() {
+            debug!(target: "pipeline", "Too short ({}ms), skipping", segment_duration_ms);
+            *self.t_speech_start = None;
+            self.turn_assembler
+                .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            return;
+        }
+
+        let current_commits = self.turn_commit_counter.load(Ordering::SeqCst);
+        if current_commits > *self.last_cleared_commit {
+            *self.last_cleared_commit = current_commits;
+        }
+        let audio = self
+            .speech_buffer
+            .get_samples_from(*self.speech_buffer_start_offset);
+        let duration_ms = audio.len() as u32 * 1000 / self.source_sample_rate;
+
+        info!(target: "pipeline", "Speech: {}ms (segment {}ms)", duration_ms, segment_duration_ms);
+
+        let segment_text = quality.text;
+
+        #[cfg(feature = "tui")]
+        self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
+
+        let vad_elapsed = self
+            .t_speech_start
+            .take()
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(0);
+        info!(target: "performance", "[+{}ms] VAD end ({}ms speech)", vad_elapsed, duration_ms);
+        *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+        *self.last_speech_at.lock().unwrap() = Instant::now();
+
+        let (is_main_speaker, speaker_label) = self.verify_speaker(&audio).await;
+
+        let stt_elapsed_ms = segment_duration_ms as u128;
+        info!(
+            target: "performance",
+            "[+{}ms] STT transcription complete (audio={}samples, {}chars)",
+            stt_elapsed_ms, audio.len(), segment_text.len()
+        );
+        debug!(target: "stt", "Segment final: {}", segment_text);
+
+        if segment_text.trim().is_empty() {
+            debug!(target: "pipeline", "Empty transcription — skipping");
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            self.turn_assembler
+                .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
+            return;
+        }
+
+        // Feed the authoritative single-segment final to the assembler; legacy
+        // mode dispatches immediately and the returned ID is the logical turn.
+        let assembled = self.turn_assembler.on_final(
+            segment_seq,
+            SegmentSpeech::new(segment_text.clone(), is_main_speaker, speaker_label.clone()),
+        );
+        let logical_turn_id = assembled
+            .as_ref()
+            .map(|turn| turn.logical_turn_id)
+            .unwrap_or_else(|| LogicalTurnId(self.utterance_epoch.load(Ordering::SeqCst)));
+
+        // ── Mode-change side effects (streak, ambient buffer) ──
+        self.apply_speaker_side_effects(is_main_speaker, &speaker_label, &segment_text);
+
+        // ── Ambient/Active mode gating with wake word ─────────
+        let mode_snapshot = self.conv_mode.get();
+        let is_ambient = matches!(
+            mode_snapshot,
+            ConversationMode::Ambient | ConversationMode::AmbientLocked
+        );
+        // issue #228: WAKE_WORD may hold a comma-separated list; any entry
+        // triggers a response.
+        let has_wake_word = self.config.has_wake_word(&segment_text);
+
+        match mode_gate_decision(mode_snapshot, is_main_speaker, has_wake_word) {
+            ModeGateDecision::Respond {
+                switch_to_active: true,
+            } => {
+                self.conv_mode.set(ConversationMode::Active);
+                info!(target: "pipeline", "Main user wake word — switching to Active");
+            }
+            ModeGateDecision::Respond {
+                switch_to_active: false,
+            } => {
+                if is_ambient && !is_main_speaker {
+                    info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
                 }
-
-                let segment_duration_ms = self
-                    .t_speech_start
-                    .as_ref()
-                    .map(|t| t.elapsed().as_millis() as u32)
-                    .unwrap_or(0);
-
-                // Wall-clock duration can be tiny on the short-utterance
-                // path (SpeechStart fires at finalize, Apple returns in
-                // ~50–200ms). NoSpeechGate already rejected empty/junk;
-                // accept non-empty gated text even if wall duration is low.
-                if segment_duration_ms < MIN_SPEECH_DURATION_MS && quality.text.trim().is_empty() {
-                    debug!(target: "pipeline", "Too short ({}ms), skipping", segment_duration_ms);
-                    *self.t_speech_start = None;
-                    #[cfg(feature = "tui")]
-                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                    return;
-                }
-
-                let current_commits = self.turn_commit_counter.load(Ordering::SeqCst);
-                if current_commits > *self.last_cleared_commit {
-                    *self.last_cleared_commit = current_commits;
-                }
-                let audio = self
-                    .speech_buffer
-                    .get_samples_from(*self.speech_buffer_start_offset);
-                let duration_ms = audio.len() as u32 * 1000 / self.source_sample_rate;
-
-                info!(target: "pipeline", "Speech: {}ms (segment {}ms)", duration_ms, segment_duration_ms);
-
-                let mut segment_text = quality.text;
-
-                #[cfg(feature = "tui")]
-                self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
-
-                let vad_elapsed = self
-                    .t_speech_start
-                    .take()
-                    .map(|t| t.elapsed().as_millis())
-                    .unwrap_or(0);
-                info!(target: "performance", "[+{}ms] VAD end ({}ms speech)", vad_elapsed, duration_ms);
-                *self.t_vad_end.lock().unwrap() = Some(Instant::now());
-
-                *self.last_speech_at.lock().unwrap() = Instant::now();
-
-                // ── Speaker verification (synchronous, CPU-blocking) ──
-                // issue #220: the verification is best-effort. A failed
-                // JoinHandle used to `.unwrap()` — panicking the audio
-                // loop and killing the whole pipeline (no state events
-                // ever reach the TUI again). On failure, fall back to the
-                // default speaker identity so the utterance still flows.
-                let (is_main_speaker, speaker_label) =
-                    if let Some(ref analyzer) = self.identity_analyzer {
-                        let analyzer = Arc::clone(analyzer);
-                        let audio_c = audio.clone();
-                        let sample_rate = self.config.sample_rate;
-                        match tokio::task::spawn_blocking(move || {
-                            let mut a = analyzer.lock().unwrap();
-                            let result = a.verify(sample_rate, &audio_c);
-                            (result.is_main_speaker, result.speaker_label)
-                        })
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(e) => {
-                                warn!(
-                                    target: "pipeline",
-                                    "Speaker verification task failed ({e}) — \
-                                     defaulting to main speaker",
-                                );
-                                (true, "Usuario".to_string())
-                            }
-                        }
-                    } else {
-                        (true, "Usuario".to_string())
-                    };
-
-                // ── Mode-change side effects (streak, ambient buffer) ──
-                if !is_main_speaker {
-                    let mut streak = self.non_user_streak.lock().unwrap();
-                    *streak = streak.saturating_add(1);
-                    if *streak >= self.config.speaker_ambient_trigger
-                        && self
-                            .conv_mode
-                            .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
-                    {
-                        info!(
-                            target: "pipeline",
-                            "Ambient mode: {} consecutive non-user voices",
-                            *streak
-                        );
-                    }
-                    drop(streak);
-                    // Buffer non-main-speaker transcript regardless of mode.
+            }
+            ModeGateDecision::GatedOut => {
+                if is_ambient && is_main_speaker {
                     self.ambient_buffer
                         .lock()
                         .unwrap()
                         .push(speaker_label.clone(), segment_text.clone());
+                    debug!(target: "pipeline", "Ambient: main user without wake word — buffered");
+                }
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                return;
+            }
+        }
+
+        let final_text = self.inject_ambient_context(segment_text);
+        self.emit_transcript(logical_turn_id, final_text, DispatchOrigin::Legacy)
+            .await;
+    }
+
+    /// Agent-owned final path: hold authoritative segments until an explicit
+    /// completion decision releases exactly one assembled logical turn.
+    async fn handle_agent_owned_final(
+        &mut self,
+        segment_seq: u64,
+        quality: seneschal_core::stt::TranscriptionQuality,
+    ) {
+        // A segment is valid only while the assembler still registers it to the
+        // current logical turn. Unknown, superseded and already-dispatched
+        // segments are rejected regardless of numeric ordering.
+        if !self.turn_assembler.owns_segment(segment_seq) {
+            debug!(
+                target: "pipeline",
+                "Final for unowned/superseded segment (seq {segment_seq}) — dropped"
+            );
+            return;
+        }
+
+        // A duplicate final for an already-resolved segment is idempotent. It
+        // must not touch the consumed audio snapshot: a missing snapshot would
+        // be misread as `AudioUnavailable` and fault the whole logical turn,
+        // discarding the text that the first final already accepted.
+        if self.turn_assembler.segment_has_final(segment_seq) {
+            debug!(
+                target: "pipeline",
+                "Duplicate final for resolved segment (seq {segment_seq}) — ignored"
+            );
+            return;
+        }
+
+        self.partial_gate.on_final(segment_seq);
+
+        let is_active = segment_seq == *self.active_segment_seq;
+        let (segment_start, audio) = if is_active {
+            match self.segment_audio.current(segment_seq, self.speech_buffer) {
+                Some((start, samples)) if !samples.is_empty() => (start, samples),
+                _ => {
+                    // Never verify an active segment with missing PCM: fault
+                    // explicitly instead of accepting an empty segment.
                     debug!(
                         target: "pipeline",
-                        "Ambient buffer ← {speaker_label}: {}",
-                        segment_text
+                        "No active audio for segment (seq {segment_seq}) — \
+                         faulting logical assembly"
                     );
-                } else {
-                    *self.non_user_streak.lock().unwrap() = 0;
+                    self.handle_abort(segment_seq, SpeechAbortReason::AudioUnavailable)
+                        .await;
+                    return;
                 }
+            }
+        } else {
+            match self.segment_audio.take_snapshot(segment_seq) {
+                Some((start, samples)) => (start, samples),
+                None => {
+                    // The authoritative final arrived, but its audio snapshot
+                    // was never retained or was evicted. Without its own PCM we
+                    // cannot verify the speaker, so the segment must fault the
+                    // assembly explicitly — returning here would leave the turn
+                    // waiting forever on a `Missing` final.
+                    debug!(
+                        target: "pipeline",
+                        "No owned audio snapshot for segment (seq {segment_seq}) — \
+                         faulting logical assembly"
+                    );
+                    self.handle_abort(segment_seq, SpeechAbortReason::AudioUnavailable)
+                        .await;
+                    return;
+                }
+            }
+        };
+        let segment_duration_ms = segment_start.elapsed().as_millis() as u32;
+        let duration_ms = audio.len() as u32 * 1000 / self.source_sample_rate;
 
-                // ── Permission gate (issue #167) ────────────────────────
-                // Previously this branch re-transcribed the audio and
-                // mapped keywords (sí/no) to the ACP option. The voice
-                // path no longer intercepts permissions: the user's
-                // spoken answer flows through the normal transcript
-                // pipeline and the frontend LLM resolves the pending
-                // permission by calling `respond_agent_permission`. The
-                // gate itself is still drained by `cancel_scope` at the
-                // end of every ACP prompt and by the HTTP control API.
+        // Only the currently active acoustic segment may move the global
+        // onset/timing fields and the TUI/listening state.
+        if is_active {
+            *self.t_speech_start = None;
+            *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+            *self.last_speech_at.lock().unwrap() = Instant::now();
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
+            info!(target: "pipeline", "Speech: {}ms (segment {}ms)", duration_ms, segment_duration_ms);
+        }
 
-                let stt_elapsed_ms = segment_duration_ms as u128;
+        self.segment_audio.forget(segment_seq);
+
+        let rejected = self.no_speech_gate.should_reject(&quality)
+            || (segment_duration_ms < MIN_SPEECH_DURATION_MS && quality.text.trim().is_empty());
+        let speech = if rejected {
+            SegmentSpeech::empty()
+        } else {
+            let (is_main_speaker, speaker_label) = self.verify_speaker(&audio).await;
+            SegmentSpeech::new(quality.text, is_main_speaker, speaker_label)
+        };
+
+        if let Some(turn) = self.turn_assembler.on_final(segment_seq, speech) {
+            self.dispatch_assembled(turn).await;
+        } else if self.turn_assembler.is_assembling() {
+            // Hold: the acoustic segment is closed, but the logical turn stays
+            // open. Announcements must not overtake it. Only the active segment
+            // may clear the speaking flag / TUI: a late final for an earlier
+            // segment must not mark the renewed onset idle.
+            let mut window = self.announcement_window.lock().unwrap();
+            if is_active {
+                window.set_user_speaking(false);
+            }
+            window.set_assembling(true);
+            drop(window);
+            if is_active {
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
+        } else {
+            // The turn was faulted/gated out (or was all-empty): release the
+            // held-turn announcement block immediately. The active segment is
+            // terminal, so clear its speaking flag and TUI state too; leaving
+            // `user_speaking` set would block announcements forever.
+            let mut window = self.announcement_window.lock().unwrap();
+            window.set_assembling(false);
+            if is_active {
+                window.set_user_speaking(false);
+            }
+            drop(window);
+            if is_active {
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
+        }
+    }
+
+    /// Typed abort (timeout/transport/supersession/unconfirmed onset).
+    async fn handle_abort(&mut self, segment_seq: u64, reason: SpeechAbortReason) {
+        let is_active = segment_seq == *self.active_segment_seq;
+        if is_active {
+            *self.t_speech_start = None;
+            // The active acoustic segment is terminal even without a final;
+            // do not leave the announcement window blocked on `user_speaking`.
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_user_speaking(false);
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+        }
+        self.segment_audio.forget(segment_seq);
+        self.partial_gate.on_final(segment_seq);
+        debug!(
+            target: "pipeline",
+            "SpeechAborted (seq {segment_seq}, reason {})",
+            reason.label()
+        );
+
+        if let Some(turn) = self.turn_assembler.on_abort(segment_seq, reason) {
+            self.dispatch_assembled(turn).await;
+            return;
+        }
+        // Synchronize in both directions: an abort of the newest segment can
+        // leave an earlier segment's assembly pending (`assembling=true`), and
+        // an abort that consumes the turn must release it.
+        let assembling = self.turn_assembler.is_assembling();
+        self.announcement_window
+            .lock()
+            .unwrap()
+            .set_assembling(assembling);
+    }
+
+    /// Speaker verification (best-effort, issue #220): a failed task falls back
+    /// to the default speaker identity instead of panicking the audio loop.
+    async fn verify_speaker(&self, audio: &[f32]) -> (bool, String) {
+        if let Some(ref analyzer) = self.identity_analyzer {
+            let analyzer = Arc::clone(analyzer);
+            let audio_c = audio.to_vec();
+            let sample_rate = self.config.sample_rate;
+            match tokio::task::spawn_blocking(move || {
+                let mut a = analyzer.lock().unwrap();
+                let result = a.verify(sample_rate, &audio_c);
+                (result.is_main_speaker, result.speaker_label)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    warn!(
+                        target: "pipeline",
+                        "Speaker verification task failed ({e}) — \
+                         defaulting to main speaker",
+                    );
+                    (true, "Usuario".to_string())
+                }
+            }
+        } else {
+            (true, "Usuario".to_string())
+        }
+    }
+
+    /// Apply non-user streak and ambient-buffer side effects once per logical
+    /// turn (legacy: once for its single segment).
+    fn apply_speaker_side_effects(
+        &mut self,
+        is_main_speaker: bool,
+        speaker_label: &str,
+        text: &str,
+    ) {
+        if !is_main_speaker {
+            let mut streak = self.non_user_streak.lock().unwrap();
+            *streak = streak.saturating_add(1);
+            if *streak >= self.config.speaker_ambient_trigger
+                && self
+                    .conv_mode
+                    .compare_and_set(ConversationMode::Active, ConversationMode::Ambient)
+            {
                 info!(
-                    target: "performance",
-                    "[+{}ms] STT transcription complete (audio={}samples, {}chars)",
-                    stt_elapsed_ms, audio.len(), segment_text.len()
+                    target: "pipeline",
+                    "Ambient mode: {} consecutive non-user voices",
+                    *streak
                 );
-                debug!(target: "stt", "Segment final: {}", segment_text);
+            }
+            drop(streak);
+            self.ambient_buffer
+                .lock()
+                .unwrap()
+                .push(speaker_label.to_string(), text.to_string());
+            debug!(
+                target: "pipeline",
+                "Ambient buffer ← {speaker_label}: {}",
+                text
+            );
+        } else {
+            *self.non_user_streak.lock().unwrap() = 0;
+        }
+    }
 
-                if segment_text.trim().is_empty() {
-                    debug!(target: "pipeline", "Empty transcription — skipping");
-                    // issue #220: the TUI was set to Transcribing above;
-                    // this rejection branch must return it to Idle or the
-                    // status bar stays stuck on TRANSCRIBING.
-                    #[cfg(feature = "tui")]
-                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                    return;
+    /// Inject ambient referential context once on the assembled logical text.
+    fn inject_ambient_context(&self, final_text: String) -> String {
+        if !seneschal_core::audio::ambient_buffer::has_referential(&final_text) {
+            return final_text;
+        }
+        let buf = self.ambient_buffer.lock().unwrap();
+        match buf.format_context() {
+            Some(ctx) => format!("{ctx}\n---\n{final_text}"),
+            None => final_text,
+        }
+    }
+
+    /// Gate an assembled logical turn through mode/wake-word and emit exactly
+    /// one `TranscriptReady`.
+    async fn dispatch_assembled(&mut self, turn: AssembledTurn) {
+        let AssembledTurn {
+            logical_turn_id,
+            text,
+            is_main_speaker,
+            speaker_label,
+            ..
+        } = turn;
+
+        // A dispatched turn means the acoustic speech that fed it ended,
+        // including a closing turn whose final arrived after `Complete` and a
+        // gated-out turn that never reaches `begin_turn`. Leaving
+        // `user_speaking` set would block announcements forever.
+        self.announcement_window
+            .lock()
+            .unwrap()
+            .set_user_speaking(false);
+
+        self.apply_speaker_side_effects(is_main_speaker, &speaker_label, &text);
+
+        let mode_snapshot = self.conv_mode.get();
+        let is_ambient = matches!(
+            mode_snapshot,
+            ConversationMode::Ambient | ConversationMode::AmbientLocked
+        );
+        let has_wake_word = self.config.has_wake_word(&text);
+
+        match mode_gate_decision(mode_snapshot, is_main_speaker, has_wake_word) {
+            ModeGateDecision::Respond {
+                switch_to_active: true,
+            } => {
+                self.conv_mode.set(ConversationMode::Active);
+                info!(target: "pipeline", "Main user wake word — switching to Active");
+            }
+            ModeGateDecision::Respond {
+                switch_to_active: false,
+            } => {
+                if is_ambient && !is_main_speaker {
+                    info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
                 }
-
-                // ── Ambient/Active mode gating with wake word ─────────
-                let mode_snapshot = self.conv_mode.get();
-                let is_ambient = matches!(
-                    mode_snapshot,
-                    ConversationMode::Ambient | ConversationMode::AmbientLocked
-                );
-                // issue #228: WAKE_WORD may hold a comma-separated
-                // list; any entry triggers a response.
-                let has_wake_word = self.config.has_wake_word(&segment_text);
-
-                match mode_gate_decision(mode_snapshot, is_main_speaker, has_wake_word) {
-                    ModeGateDecision::Respond {
-                        switch_to_active: true,
-                    } => {
-                        // Main user + wake word → respond AND switch to Active
-                        self.conv_mode.set(ConversationMode::Active);
-                        info!(target: "pipeline", "Main user wake word — switching to Active");
-                        // Fall through → respond normally
-                    }
-                    ModeGateDecision::Respond {
-                        switch_to_active: false,
-                    } => {
-                        if is_ambient && !is_main_speaker {
-                            // Secondary voice + wake word → respond BUT stay Ambient
-                            info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
-                        }
-                        // Fall through → respond normally (mode unchanged)
-                    }
-                    ModeGateDecision::GatedOut => {
-                        if is_ambient && is_main_speaker {
-                            // No wake word → buffer and skip LLM pipeline.
-                            self.ambient_buffer
-                                .lock()
-                                .unwrap()
-                                .push(speaker_label.clone(), segment_text.clone());
-                            debug!(target: "pipeline", "Ambient: main user without wake word — buffered");
-                        }
-                        // issue #220: this branch leaves the LLM pipeline
-                        // cold, so Transcribing is never resolved by llm_task
-                        // — reset the TUI here.
-                        #[cfg(feature = "tui")]
-                        self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                        return;
-                    }
+            }
+            ModeGateDecision::GatedOut => {
+                if is_ambient && is_main_speaker {
+                    self.ambient_buffer
+                        .lock()
+                        .unwrap()
+                        .push(speaker_label.clone(), text.clone());
+                    debug!(target: "pipeline", "Ambient: main user without wake word — buffered");
                 }
-
-                // ── Ambient context injection ──────────────────────────
-                let mut final_text = segment_text;
-                final_text = {
-                    let buf = self.ambient_buffer.lock().unwrap();
-                    if seneschal_core::audio::ambient_buffer::has_referential(&final_text) {
-                        if let Some(ctx) = buf.format_context() {
-                            format!("{ctx}\n---\n{final_text}")
-                        } else {
-                            final_text
-                        }
-                    } else {
-                        final_text
-                    }
-                };
-
-                if final_text.trim().is_empty() {
-                    debug!(target: "pipeline", "Empty after context injection — skipping");
-                    // issue #220: last rejection branch before the LLM
-                    // hand-off — return the TUI to Idle so the bar
-                    // doesn't stay stuck on TRANSCRIBING.
-                    #[cfg(feature = "tui")]
-                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
-                    return;
-                }
-
-                if let Some(t0) = self.t_vad_end.lock().unwrap().as_ref() {
-                    info!(
-                        target: "performance",
-                        "[+{}ms] STT done → transcript channel",
-                        t0.elapsed().as_millis()
-                    );
-                }
-                let uid = self.utterance_epoch.load(Ordering::SeqCst);
                 self.announcement_window
                     .lock()
                     .unwrap()
-                    .set_user_speaking(false);
-                self.announcement_window.lock().unwrap().begin_turn();
-                self.transcript_tx
-                    .send(PipelineFrame::TranscriptReady {
-                        utterance_id: uid,
-                        text: final_text,
-                    })
-                    .await
-                    .ok();
+                    .set_assembling(false);
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                return;
             }
+        }
+
+        let final_text = self.inject_ambient_context(text);
+        self.emit_transcript(logical_turn_id, final_text, DispatchOrigin::AgentOwned)
+            .await;
+    }
+
+    async fn emit_transcript(
+        &mut self,
+        logical_turn_id: LogicalTurnId,
+        final_text: String,
+        origin: DispatchOrigin,
+    ) {
+        if final_text.trim().is_empty() {
+            debug!(target: "pipeline", "Empty after context injection — skipping");
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_assembling(false);
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            return;
+        }
+        if let Some(t0) = self.t_vad_end.lock().unwrap().as_ref() {
+            info!(
+                target: "performance",
+                "[+{}ms] STT done → transcript channel",
+                t0.elapsed().as_millis()
+            );
+        }
+        {
+            let mut window = self.announcement_window.lock().unwrap();
+            window.set_user_speaking(false);
+            window.begin_turn();
+        }
+        self.transcript_tx
+            .send(PipelineFrame::TranscriptReady {
+                utterance_id: logical_turn_id.0,
+                text: final_text,
+                origin,
+            })
+            .await
+            .ok();
+    }
+
+    /// Apply an explicit completion/hold decision (agent-owned test seam; #44
+    /// will drive this from detector observations).
+    pub async fn decide(&mut self, request: TurnDecisionRequest) {
+        // Capture whether this decision could actually target an assembly.
+        // A stale/duplicate Complete after dispatch returns `None` but must not
+        // clear the announcement block or force the TUI idle while the
+        // dispatched LLM turn is still running.
+        let was_assembling = self.turn_assembler.is_assembling();
+        let addressed_active = request.segment_seq == *self.active_segment_seq;
+        if let Some(turn) = self.turn_assembler.decide(request) {
+            self.dispatch_assembled(turn).await;
+        } else if was_assembling && !self.turn_assembler.is_assembling() {
+            // Completion consumed the pending turn without producing a frame
+            // (all-empty text or an incompatible-speaker fault). No logical
+            // turn exists any more, so release the announcement block that the
+            // preceding held final installed.
+            let mut window = self.announcement_window.lock().unwrap();
+            window.set_assembling(false);
+            if addressed_active {
+                window.set_user_speaking(false);
+            }
+            drop(window);
+            if addressed_active {
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
+        }
+
+        // A decision that leaves a logical turn open (Hold, or Complete waiting
+        // for a missing final) must keep announcements blocked by the assembly
+        // flag, even if the decision arrived before any final installed it.
+        if self.turn_assembler.is_assembling() {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_assembling(true);
         }
     }
 }
@@ -515,8 +992,12 @@ pub(crate) mod test_support {
         play_cancel: Arc<AtomicBool>,
         control_broadcast: Option<ControlBroadcast>,
         partial_gate: PartialDiagnosticGate,
+        turn_assembler: TurnAssembler,
+        segment_audio: SegmentAudioStore,
         #[cfg(feature = "tui")]
         tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
+        #[cfg(feature = "tui")]
+        tui_rx: tokio::sync::mpsc::UnboundedReceiver<seneschal_tui::events::TuiEvent>,
     }
 
     impl AudioEventsTestContext {
@@ -548,7 +1029,7 @@ pub(crate) mod test_support {
             control_broadcast: Option<ControlBroadcast>,
         ) -> Self {
             #[cfg(feature = "tui")]
-            let (tui_tx, _tui_rx) =
+            let (tui_tx, tui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<seneschal_tui::events::TuiEvent>();
             Self {
                 t_speech_start: None,
@@ -573,8 +1054,12 @@ pub(crate) mod test_support {
                 play_cancel,
                 control_broadcast,
                 partial_gate: PartialDiagnosticGate::new(),
+                turn_assembler: TurnAssembler::legacy(),
+                segment_audio: SegmentAudioStore::new(),
                 #[cfg(feature = "tui")]
                 tui_tx,
+                #[cfg(feature = "tui")]
+                tui_rx,
             }
         }
 
@@ -604,10 +1089,172 @@ pub(crate) mod test_support {
                 play_cancel: Arc::clone(&self.play_cancel),
                 control_broadcast: self.control_broadcast.clone(),
                 partial_gate: &mut self.partial_gate,
+                turn_assembler: &mut self.turn_assembler,
+                segment_audio: &mut self.segment_audio,
                 #[cfg(feature = "tui")]
                 tui_tx: self.tui_tx.clone(),
             };
             audio_events.handle(event, mono).await;
+        }
+
+        /// Switch the persistent assembler policy (test-only seam). Legacy is
+        /// the production default; agent-owned is driven by `decide` below.
+        pub(crate) fn set_agent_owned(&mut self) {
+            self.turn_assembler = TurnAssembler::agent_owned();
+        }
+
+        /// The logical turn currently being assembled, if any.
+        pub(crate) fn active_logical_turn(&self) -> Option<LogicalTurnId> {
+            self.turn_assembler.active_turn_id()
+        }
+
+        pub(crate) fn assembling(&self) -> bool {
+            self.turn_assembler.is_assembling()
+        }
+
+        /// Drive a scripted Hold/Complete decision through the productive
+        /// dispatch path (the seam #44 will feed from detector observations).
+        pub(crate) async fn decide(
+            &mut self,
+            logical_turn_id: LogicalTurnId,
+            segment_seq: u64,
+            decision: seneschal_core::pipeline::TurnDecision,
+        ) {
+            let request = TurnDecisionRequest::new(logical_turn_id, segment_seq, decision);
+            let mut audio_events = AudioEvents {
+                t_speech_start: &mut self.t_speech_start,
+                active_segment_seq: &mut self.active_segment_seq,
+                last_cleared_commit: &mut self.last_cleared_commit,
+                speech_buffer: &mut self.speech_buffer,
+                speech_buffer_start_offset: &mut self.speech_buffer_start_offset,
+                source_sample_rate: self.source_sample_rate,
+                config: config(),
+                events: Arc::clone(&self.events),
+                utterance_epoch: Arc::clone(&self.utterance_epoch),
+                turn_commit_counter: Arc::clone(&self.turn_commit_counter),
+                t_vad_end: Arc::clone(&self.t_vad_end),
+                last_speech_at: Arc::clone(&self.last_speech_at),
+                non_user_streak: Arc::clone(&self.non_user_streak),
+                conv_mode: Arc::clone(&self.conv_mode),
+                ambient_buffer: Arc::clone(&self.ambient_buffer),
+                announcement_window: Arc::clone(&self.announcement_window),
+                no_speech_gate: self.no_speech_gate.clone(),
+                transcript_tx: self.transcript_tx.clone(),
+                identity_analyzer: None,
+                filler_controller: None,
+                play_cancel: Arc::clone(&self.play_cancel),
+                control_broadcast: self.control_broadcast.clone(),
+                partial_gate: &mut self.partial_gate,
+                turn_assembler: &mut self.turn_assembler,
+                segment_audio: &mut self.segment_audio,
+                #[cfg(feature = "tui")]
+                tui_tx: self.tui_tx.clone(),
+            };
+            audio_events.decide(request).await;
+        }
+
+        /// True when the segment has a retained audio snapshot.
+        pub(crate) fn has_segment_snapshot(&self, segment_seq: u64) -> bool {
+            self.segment_audio.has_snapshot(segment_seq)
+        }
+
+        /// Number of retained samples for a superseded segment.
+        pub(crate) fn segment_snapshot_len(&self, segment_seq: u64) -> Option<usize> {
+            self.segment_audio.snapshot_len(segment_seq)
+        }
+
+        /// Number of samples currently attributable to the active segment.
+        pub(crate) fn active_audio_len(&self, segment_seq: u64) -> Option<usize> {
+            self.segment_audio
+                .current(segment_seq, &self.speech_buffer)
+                .map(|(_, samples)| samples.len())
+        }
+
+        /// True when a held logical turn blocks announcement delivery.
+        pub(crate) fn announcements_blocked(&self) -> bool {
+            self.announcement_window.lock().unwrap().is_blocked()
+        }
+
+        /// The announcement window's held-turn flag (distinct from
+        /// `turn_pending`, which a dispatched LLM turn sets).
+        pub(crate) fn announcement_assembling(&self) -> bool {
+            self.announcement_window.lock().unwrap().is_assembling()
+        }
+
+        /// The announcement window's VAD speaking flag.
+        pub(crate) fn announcement_user_speaking(&self) -> bool {
+            self.announcement_window.lock().unwrap().is_user_speaking()
+        }
+
+        /// Test-only probe: retained samples for the active segment's
+        /// speaker-verification window.
+        pub(crate) fn buffered_samples(&self) -> usize {
+            self.speech_buffer.sample_count()
+        }
+
+        /// Test-only probe: force the announcement block used by a held turn
+        /// so a duplicate decision can be proven not to clear it.
+        pub(crate) fn set_assembling_for_test(&self, assembling: bool) {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_assembling(assembling);
+        }
+
+        /// True while the user is actively speaking (VAD onset … final).
+        pub(crate) fn user_speaking(&self) -> bool {
+            self.announcement_window.lock().unwrap().is_user_speaking()
+        }
+
+        /// Queue an agent announcement for delivery tests.
+        pub(crate) fn queue_announcement(&self, task: &str, result: &str) {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .queue_announcement(task.to_string(), result.to_string());
+        }
+
+        /// Pop the next deliverable announcement, if the window allows it.
+        pub(crate) fn pop_announcement_task(&self) -> Option<String> {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .pop_announcement()
+                .map(|item| item.task)
+        }
+
+        /// Seed an authoritative final directly into the assembler. Used to
+        /// exercise speaker-fault cleanup without a real identity analyzer.
+        pub(crate) fn force_final(&mut self, segment_seq: u64, speech: SegmentSpeech) {
+            let _ = self.turn_assembler.on_final(segment_seq, speech);
+        }
+
+        /// Set the announcement window's held-turn flag directly.
+        pub(crate) fn mark_assembling(&self, assembling: bool) {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_assembling(assembling);
+        }
+
+        /// Set the announcement window's speaking flag directly.
+        pub(crate) fn mark_user_speaking(&self, speaking: bool) {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_user_speaking(speaking);
+        }
+
+        /// Drain the TUI state events emitted since the last call.
+        #[cfg(feature = "tui")]
+        pub(crate) fn drain_tui_states(&mut self) -> Vec<seneschal_tui::events::PipelineState> {
+            let mut states = Vec::new();
+            while let Ok(event) = self.tui_rx.try_recv() {
+                if let seneschal_tui::events::TuiEvent::StateChange(state) = event {
+                    states.push(state);
+                }
+            }
+            states
         }
 
         /// Close the transcript input so a consumer blocked on `recv` sees EOF.
@@ -996,6 +1643,889 @@ mod tests {
             recv_transcript(&mut f.transcript_rx).await.is_none(),
             "stale transcript must never reach the LLM"
         );
+    }
+
+    /// Legacy trace equivalence (`Start(1) → End(1) → Start(2) → late End(1)
+    /// → End(2)`): two barge-in epochs, the late old final dropped, and two
+    /// distinct logical turn IDs with exactly their own text.
+    #[tokio::test]
+    async fn legacy_trace_start_end_start_late_end() {
+        let mut f = fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        assert_eq!(f.barge_in_rx.try_recv().ok(), Some(0));
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("uno"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let first = recv_frame(&mut f.transcript_rx).await.unwrap();
+
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        assert_eq!(f.barge_in_rx.try_recv().ok(), Some(1));
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("dos"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let second = recv_frame(&mut f.transcript_rx).await.unwrap();
+
+        match (first, second) {
+            (
+                PipelineFrame::TranscriptReady {
+                    utterance_id: a,
+                    text: ta,
+                    origin: DispatchOrigin::Legacy,
+                },
+                PipelineFrame::TranscriptReady {
+                    utterance_id: b,
+                    text: tb,
+                    origin: DispatchOrigin::Legacy,
+                },
+            ) => {
+                assert_eq!(ta, "uno");
+                assert_eq!(tb, "dos");
+                assert_ne!(a, b);
+            }
+            other => panic!("expected two legacy transcripts, got {other:?}"),
+        }
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+        assert_eq!(f.ctx.utterance_epoch(), 2);
+    }
+
+    async fn recv_frame(rx: &mut mpsc::Receiver<PipelineFrame>) -> Option<PipelineFrame> {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// Issue #43: a held segment followed by a renewal and a completion emits
+    /// exactly one logical turn with both authoritative texts in acoustic order.
+    #[tokio::test]
+    async fn agent_owned_continuation_dispatches_one_assembled_turn() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vamos a"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "a held final must not reach the LLM"
+        );
+        let logical = f.ctx.active_logical_turn().expect("assembling turn");
+        assert!(f.ctx.assembling());
+        assert!(
+            f.ctx.announcements_blocked(),
+            "a held logical turn must block announcements"
+        );
+
+        // Continuation onset: barge-in fires and the epoch advances, but the
+        // logical turn does not change.
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("empezar"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .decide(logical, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+
+        let frame = recv_frame(&mut f.transcript_rx)
+            .await
+            .expect("one assembled transcript");
+        match frame {
+            PipelineFrame::TranscriptReady {
+                utterance_id,
+                text,
+                origin,
+            } => {
+                assert_eq!(utterance_id, logical.0);
+                assert_eq!(text, "vamos a empezar");
+                assert_eq!(origin, DispatchOrigin::AgentOwned);
+            }
+            other => panic!("expected TranscriptReady, got {other:?}"),
+        }
+        assert!(!f.ctx.assembling());
+        assert_eq!(
+            f.ctx.utterance_epoch(),
+            2,
+            "each onset advances barge-in epoch"
+        );
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "dispatch is exactly once"
+        );
+    }
+
+    /// Issue #43 review: a duplicate late final for a segment whose snapshot
+    /// was already consumed must be idempotent. It must not be misread as
+    /// `AudioUnavailable` and fault the text the first final accepted.
+    #[tokio::test]
+    async fn agent_owned_duplicate_late_final_keeps_accepted_text() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        let logical = f.ctx.active_logical_turn().expect("assembling turn");
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("primera"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        // Duplicate final: the audio snapshot is already consumed, so without
+        // the idempotence guard this would fault the assembly as missing PCM.
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("duplicada"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "a held final must not dispatch"
+        );
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("segunda"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .decide(logical, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+
+        let frame = recv_frame(&mut f.transcript_rx)
+            .await
+            .expect("assembled transcript");
+        match frame {
+            PipelineFrame::TranscriptReady {
+                utterance_id, text, ..
+            } => {
+                assert_eq!(utterance_id, logical.0);
+                assert_eq!(
+                    text, "primera segunda",
+                    "the duplicate final must not erase the accepted text"
+                );
+            }
+            other => panic!("expected TranscriptReady, got {other:?}"),
+        }
+    }
+
+    /// Issue #43 review: a stale typed abort still contributes its audio chunk
+    /// to the buffer, or the active continuation segment loses PCM during
+    /// speaker verification.
+    #[tokio::test]
+    async fn stale_abort_keeps_active_segment_audio() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+
+        let before = f.ctx.buffered_samples();
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechAborted {
+                    segment_seq: 1,
+                    reason: SpeechAbortReason::FinalTimeout,
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert_eq!(
+            f.ctx.buffered_samples(),
+            before + 1600,
+            "the stale abort's chunk still belongs to the active segment buffer"
+        );
+    }
+
+    /// Issue #43 review: a duplicate Complete after dispatch is a no-op; it
+    /// must not clear the announcement block or force the active LLM turn idle.
+    #[tokio::test]
+    async fn duplicate_complete_after_dispatch_does_not_clear_announcements() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("hola"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(recv_frame(&mut f.transcript_rx).await.is_some());
+        assert!(!f.ctx.assembling());
+        // Drain the legitimate state transitions from the first turn; the
+        // duplicate decision below must not add another Idle.
+        #[cfg(feature = "tui")]
+        let _ = f.ctx.drain_tui_states();
+
+        // Simulate an announcement block that a later held turn installed.
+        f.ctx.set_assembling_for_test(true);
+        assert!(f.ctx.announcement_assembling());
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(
+            f.ctx.announcement_assembling(),
+            "a duplicate Complete must not clear the held-turn flag"
+        );
+        assert!(
+            f.ctx.announcements_blocked(),
+            "a duplicate Complete must not clear the block"
+        );
+        #[cfg(feature = "tui")]
+        {
+            let states = f.ctx.drain_tui_states();
+            assert!(
+                !states
+                    .iter()
+                    .any(|state| matches!(state, seneschal_tui::events::PipelineState::Idle)),
+                "a duplicate Complete must not emit TUI Idle: {states:?}"
+            );
+        }
+    }
+
+    /// Issue #43 review: Complete before the final, then an authoritative empty
+    /// final, consumes the turn without dispatching. The active segment is
+    /// terminal, so speaking/assembling flags and TUI must be released.
+    #[tokio::test]
+    async fn complete_before_empty_final_releases_pending_state() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(f.ctx.announcement_user_speaking());
+        assert!(f.ctx.announcement_assembling());
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: TranscriptionQuality::empty(),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+
+        assert!(!f.ctx.assembling());
+        assert!(!f.ctx.announcement_assembling());
+        assert!(
+            !f.ctx.announcement_user_speaking(),
+            "an active terminal empty final must clear the speaking flag"
+        );
+        assert!(
+            !f.ctx.announcements_blocked(),
+            "no logical turn or speech may block announcements"
+        );
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+        #[cfg(feature = "tui")]
+        {
+            let states = f.ctx.drain_tui_states();
+            assert!(
+                states
+                    .iter()
+                    .any(|state| matches!(state, seneschal_tui::events::PipelineState::Idle)),
+                "the consumed turn must return the TUI to Idle: {states:?}"
+            );
+        }
+    }
+
+    /// Issue #43 review: a closing turn can dispatch directly on its final
+    /// (after Complete), bypassing the hold branch. A gate-out must still clear
+    /// the active speaking flag and the assembly block.
+    #[tokio::test]
+    async fn closing_gated_out_turn_clears_user_speaking() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .conv_mode()
+            .set(seneschal_common::tools::ConversationMode::Ambient);
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(f.ctx.announcement_user_speaking());
+
+        // No wake word in Ambient → the dispatched final is gated out.
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("sin palabra"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+
+        assert!(!f.ctx.assembling());
+        assert!(!f.ctx.announcement_assembling());
+        assert!(
+            !f.ctx.announcement_user_speaking(),
+            "a gated-out closing turn must clear the speaking flag"
+        );
+        assert!(!f.ctx.announcements_blocked());
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+
+    /// Issue #43 review: aborting the newest segment with a skippable onset
+    /// must keep an earlier pending segment's assembly blocked for
+    /// announcements/decay.
+    #[tokio::test]
+    async fn unconfirmed_abort_of_new_onset_keeps_assembly_blocked() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechAborted {
+                    segment_seq: 2,
+                    reason: SpeechAbortReason::UnconfirmedOnset,
+                },
+                &[0.1; 1600],
+            )
+            .await;
+
+        assert!(
+            f.ctx.assembling(),
+            "segment 1 is still awaiting its authoritative final"
+        );
+        assert!(
+            f.ctx.announcement_assembling(),
+            "a live assembly must keep the announcement/decay guard set"
+        );
+        assert!(f.ctx.announcements_blocked());
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+
+    /// Issue #43 review: an abort for a segment that was already dispatched
+    /// must not touch the active LLM turn's TUI/announcement state.
+    #[tokio::test]
+    async fn late_abort_after_dispatch_is_a_noop() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("hola"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(recv_frame(&mut f.transcript_rx).await.is_some());
+        #[cfg(feature = "tui")]
+        let _ = f.ctx.drain_tui_states();
+
+        // Simulate a later held-state guard; the stale abort must not clear it.
+        f.ctx.set_assembling_for_test(true);
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechAborted {
+                    segment_seq: 1,
+                    reason: SpeechAbortReason::FinalTimeout,
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(
+            f.ctx.announcement_assembling(),
+            "a late abort must not clear the announcement guard"
+        );
+        #[cfg(feature = "tui")]
+        {
+            let states = f.ctx.drain_tui_states();
+            assert!(
+                !states
+                    .iter()
+                    .any(|state| matches!(state, seneschal_tui::events::PipelineState::Idle)),
+                "a late abort must not emit TUI Idle: {states:?}"
+            );
+        }
+    }
+
+    /// Issue #43 review: a saturated ring must be rebased for each agent-owned
+    /// continuation. Otherwise the new segment's start offset points at
+    /// capacity, yielding empty speaker PCM and discarding accepted text.
+    #[tokio::test]
+    async fn saturated_ring_is_rebased_for_continuation_segments() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        // Fill the test ring (60 s / 16 kHz) exactly to capacity.
+        for revision in 1..=600 {
+            f.ctx
+                .handle(partial(1, revision, "audio"), &[0.1; 1600])
+                .await;
+        }
+
+        // A renewed onset snapshots segment 1 and rebases the ring for segment 2.
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        assert_eq!(
+            f.ctx.segment_snapshot_len(1),
+            Some(960_000),
+            "the full preceding segment must be retained"
+        );
+        assert_eq!(
+            f.ctx.active_audio_len(2),
+            Some(1600),
+            "the new segment must start from a rebased, non-empty ring"
+        );
+
+        // Late final for the saturated segment still has its own PCM.
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("primera"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        // Active final of the continuation must also see non-empty PCM.
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("segunda"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .decide(logical, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("primera segunda")
+        );
+    }
+
+    /// Issue #43: a late final for a registered continuation segment is
+    /// accepted, uses its own audio/timing, and never clears the new onset.
+    #[tokio::test]
+    async fn agent_owned_late_final_does_not_clear_new_onset() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        assert!(f.ctx.has_segment_snapshot(1));
+        // Drop the Listening event emitted by the renewed onset so the next
+        // drain only reflects the late final.
+        #[cfg(feature = "tui")]
+        let _ = f.ctx.drain_tui_states();
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(
+            f.ctx.speech_open(),
+            "a late old final must not clear the new segment's onset"
+        );
+        assert!(
+            f.ctx.user_speaking(),
+            "a late old final must not clear the renewed segment's speaking state"
+        );
+        #[cfg(feature = "tui")]
+        {
+            let states = f.ctx.drain_tui_states();
+            assert!(
+                !states.contains(&seneschal_tui::events::PipelineState::Idle),
+                "a late old final must not mark the renewed onset idle: {states:?}"
+            );
+        }
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("nueva"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .decide(logical, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("vieja nueva")
+        );
+    }
+
+    /// Issue #43: a genuine new turn cannot inherit old buffered text, and a
+    /// late/duplicate final cannot resurrect the dispatched turn.
+    #[tokio::test]
+    async fn agent_owned_new_turn_does_not_inherit_dispatched_text() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let first = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(first, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("vieja")
+        );
+
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        // Late duplicate/old final: rejected.
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("nueva"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let second = f.ctx.active_logical_turn().unwrap();
+        assert_ne!(first, second);
+        f.ctx
+            .decide(second, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        let frame = recv_frame(&mut f.transcript_rx).await.unwrap();
+        match frame {
+            PipelineFrame::TranscriptReady {
+                utterance_id, text, ..
+            } => {
+                assert_eq!(utterance_id, second.0);
+                assert_eq!(text, "nueva");
+            }
+            other => panic!("expected TranscriptReady, got {other:?}"),
+        }
+    }
+
+    /// Issue #43: an unresolved abort faults prior buffered text; a later
+    /// registered onset is re-homed and can only dispatch its own clean text.
+    #[tokio::test]
+    async fn agent_owned_unresolved_abort_never_dispatches_old_text() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let old = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 3 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechAborted {
+                    segment_seq: 2,
+                    reason: SpeechAbortReason::FinalTimeout,
+                },
+                &[0.0; 1600],
+            )
+            .await;
+
+        let fresh = f.ctx.active_logical_turn().expect("later segment re-homed");
+        assert_ne!(fresh, old);
+        f.ctx
+            .decide(old, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 3,
+                    quality: quality("limpia"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .decide(fresh, 3, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("limpia")
+        );
+    }
+
+    /// Issue #43: partial diagnostics never become assembler text, even when
+    /// completion is requested without an authoritative final.
+    #[tokio::test]
+    async fn agent_owned_partials_never_dispatch() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(partial(1, 1, "solo parcial"), &[0.1; 1600])
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+        assert!(f.ctx.assembling(), "missing final keeps the turn waiting");
+    }
+
+    /// Issue #43: an authoritative final whose audio snapshot was evicted must
+    /// fault the assembly instead of leaving a `Missing` final forever.
+    #[tokio::test]
+    async fn agent_owned_evicted_snapshot_faults_instead_of_waiting_forever() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        let old = f.ctx.active_logical_turn().unwrap();
+        // Fill the snapshot ring past its cap so segment 1's audio is evicted.
+        for seq in 2..=(MAX_SEGMENT_SNAPSHOTS as u64 + 2) {
+            f.ctx
+                .handle(SpeechEvent::SpeechStart { segment_seq: seq }, &[0.1; 1600])
+                .await;
+        }
+        assert!(
+            !f.ctx.has_segment_snapshot(1),
+            "the oldest snapshot must be evicted at the cap"
+        );
+        assert_eq!(f.ctx.active_logical_turn(), Some(old));
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("vieja"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+
+        // The unresolved segment faults the old turn; later registered
+        // segments are re-homed under a fresh logical ID so their own clean
+        // speech stays usable.
+        let fresh = f
+            .ctx
+            .active_logical_turn()
+            .expect("later segments re-homed");
+        assert_ne!(fresh, old);
+        assert!(f.ctx.assembling(), "the later segments still assemble");
+        f.ctx
+            .decide(old, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "the faulted segment's text can never dispatch"
+        );
+    }
+
+    /// Issue #43: an all-empty completion consumes the logical turn without a
+    /// frame, so it must release the announcement block the held final set.
+    #[tokio::test]
+    async fn agent_owned_empty_completion_releases_queued_announcement() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        // Queue after the onset: `SpeechStart` interrupts legacy announcements.
+        f.ctx.queue_announcement("agent", "resultado");
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: TranscriptionQuality::empty(),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        let logical = f.ctx.active_logical_turn().unwrap();
+        assert!(
+            f.ctx.announcements_blocked(),
+            "a held logical turn blocks announcements"
+        );
+
+        f.ctx
+            .decide(logical, 1, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(!f.ctx.assembling(), "all-empty turn is consumed");
+        assert!(
+            !f.ctx.announcements_blocked(),
+            "no logical turn remains, so announcements must be released"
+        );
+        assert_eq!(f.ctx.pop_announcement_task().as_deref(), Some("agent"));
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+
+    /// Issue #43: an incompatible-speaker fault also consumes the pending turn
+    /// without a frame, releasing the announcement block.
+    #[tokio::test]
+    async fn agent_owned_speaker_fault_releases_queued_announcement() {
+        let mut f = fixture();
+        f.ctx.set_agent_owned();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .force_final(1, SegmentSpeech::new("uno", true, "Usuario"));
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
+            .await;
+        // Queue after the onset: `SpeechStart` interrupts legacy announcements.
+        f.ctx.queue_announcement("agent", "resultado");
+        f.ctx
+            .force_final(2, SegmentSpeech::new("dos", false, "Otra"));
+        // Simulate the active final closing speech while the logical turn is
+        // still held (the force-seeded final bypasses the audio path).
+        f.ctx.mark_user_speaking(false);
+        f.ctx.mark_assembling(true);
+        let logical = f.ctx.active_logical_turn().unwrap();
+
+        f.ctx
+            .decide(logical, 2, seneschal_core::pipeline::TurnDecision::Complete)
+            .await;
+        assert!(!f.ctx.assembling(), "the speaker fault consumes the turn");
+        assert!(
+            !f.ctx.announcements_blocked(),
+            "no logical turn remains, so announcements must be released"
+        );
+        assert_eq!(f.ctx.pop_announcement_task().as_deref(), Some("agent"));
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
     }
 
     /// NoSpeechGate: an empty/junk transcription is rejected and nothing is

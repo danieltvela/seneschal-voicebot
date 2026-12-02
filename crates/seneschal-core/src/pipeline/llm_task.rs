@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use super::frames::PipelineFrame;
+use super::frames::{DispatchOrigin, PipelineFrame};
 use super::fsm::PipelineState;
 use super::state::PipelineEvents;
 use crate::llm::{LlmProvider, LlmSession, RequestOptions, StreamToken};
@@ -23,6 +23,16 @@ static PIPELINE_RUN_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of sequential tool calls allowed per user turn.
 pub const MAX_TOOL_ITERATIONS: usize = 5;
+
+/// Only legacy voice frames may extend a cancelled pending user message.
+///
+/// An agent-owned frame carries logical-turn text already merged by the turn
+/// assembler, so appending it to a previous cancelled user turn would let a
+/// genuine new turn inherit old text. Agent-owned turns always start a distinct
+/// user message/DB row (issue #43).
+fn appends_to_pending_user(origin: DispatchOrigin) -> bool {
+    origin == DispatchOrigin::Legacy
+}
 
 /// Decide whether a background tool call must emit the ack text as an
 /// `LLMToken` before flushing the sentence splitter (issue #218).
@@ -124,15 +134,21 @@ pub async fn llm_task(
             }
         };
 
-        // Decode the incoming frame into (text, tool_continuation, is_text_input, is_system_notification).
-        let (text, tool_continuation, is_text_input, is_system_notification) = match frame {
-            PipelineFrame::TranscriptReady { text, .. } => (text, false, false, false),
-            PipelineFrame::TextInput { text } => (text, false, true, false),
-            PipelineFrame::SystemNotification { text } => (text, false, false, true),
+        // Decode the incoming frame into
+        // (text, tool_continuation, is_text_input, is_system_notification,
+        //  origin).
+        let (text, tool_continuation, is_text_input, is_system_notification, origin) = match frame {
+            PipelineFrame::TranscriptReady { text, origin, .. } => {
+                (text, false, false, false, origin)
+            }
+            PipelineFrame::TextInput { text } => (text, false, true, false, DispatchOrigin::Legacy),
+            PipelineFrame::SystemNotification { text } => {
+                (text, false, false, true, DispatchOrigin::Legacy)
+            }
             PipelineFrame::AgentResult {
                 tool_call_id: Some(_),
                 ..
-            } => (String::new(), true, false, false),
+            } => (String::new(), true, false, false, DispatchOrigin::Legacy),
             _ => continue, // unexpected frame type — wait for next
         };
 
@@ -205,18 +221,30 @@ pub async fn llm_task(
             }
             turn_commit_counter.fetch_add(1, Ordering::SeqCst);
         } else if !tool_continuation {
+            // Agent-owned logical turns carry text already merged by the turn
+            // assembler. They must never be appended to a cancelled pending
+            // user message: a genuine new turn is a distinct user message/row.
+            let append_to_pending = appends_to_pending_user(origin);
+            if !append_to_pending {
+                pending_user_original = None;
+            }
             let appended = {
                 let mut s = llm_session.lock().unwrap();
-                // Snapshot the original user content (if a previous user turn is
-                // pending) for SQLite reconciliation on assistant-commit. We do
-                // this BEFORE mutation so we get the pre-append text.
-                if s.is_user_message_pending
-                    && let Some(last) = s.messages.last()
-                    && last["role"].as_str() == Some("user")
-                {
-                    pending_user_original = last["content"].as_str().map(str::to_string);
-                }
-                let result = s.update_last_user_turn(&text);
+                let result = if append_to_pending {
+                    // Snapshot the original user content (if a previous user
+                    // turn is pending) for SQLite reconciliation on
+                    // assistant-commit. We do this BEFORE mutation so we get
+                    // the pre-append text.
+                    if s.is_user_message_pending
+                        && let Some(last) = s.messages.last()
+                        && last["role"].as_str() == Some("user")
+                    {
+                        pending_user_original = last["content"].as_str().map(str::to_string);
+                    }
+                    s.update_last_user_turn(&text)
+                } else {
+                    false
+                };
                 if !result {
                     s.add_user_turn(&text);
                 }
@@ -759,6 +787,14 @@ mod tests {
     use crate::llm::Message;
     use async_trait::async_trait;
 
+    /// issue #43: agent-owned logical turns never use the legacy pending-user
+    /// append/reconcile heuristic, so a new turn cannot inherit old text.
+    #[test]
+    fn agent_owned_transcripts_never_append_to_a_pending_user() {
+        assert!(appends_to_pending_user(DispatchOrigin::Legacy));
+        assert!(!appends_to_pending_user(DispatchOrigin::AgentOwned));
+    }
+
     /// issue #41: the Control transcript must expose the same origin that the
     /// TUI already receives through `TuiEvent::UserMessage`.
     #[test]
@@ -870,6 +906,7 @@ mod tests {
             .send(PipelineFrame::TranscriptReady {
                 utterance_id: 100,
                 text: "primera".to_string(),
+                origin: DispatchOrigin::Legacy,
             })
             .await
             .unwrap();

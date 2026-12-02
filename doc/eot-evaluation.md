@@ -127,6 +127,12 @@ emits a `SpeechEvent`, Control command or pipeline frame. Default is off; with
 shadow on/off the fake-server tests observe the same ordered
 `SpeechStart`/partial/`SpeechEnd` stream.
 
+The `active`/`stale` trace fields and `RecordedFinal::usable()` describe the
+recorded acoustic/legacy baseline, not the logical-turn ownership decision
+introduced in #43. Shadow output remains diagnostics-only and is never read by
+`TurnAssembler`; #44 owns adapting fresh probabilities into `Hold`/`Complete`
+decisions and any activation flag.
+
 ## Commands
 
 ```bash

@@ -42,9 +42,20 @@ cargo test e2e::stt_ -- --ignored --nocapture
 
 The contract is `doc/stt-contract.md` P2: speech onset broadcasts BARGE_IN and
 the LLM request, SentenceSplitter, TTS queue and playback are cancelled; a
-`SpeechEnd` with a superseded segment sequence is stale and dropped.
+`SpeechEnd` with a segment sequence no longer owned by the current logical turn
+is stale and dropped.
 
-Two `#[ignore]` tests in `src/e2e_tests.rs` lock that end-to-end. They drive
+The strict barge-in contracts run with the turn assembler disabled (legacy
+mode), reproducing the historical one-segment/one-dispatch behavior. Issue #43
+adds deterministic audio-event coverage for agent-owned continuations
+(`agent_owned_*` in `src/audio_events.rs`) and legacy trace equivalence
+(`legacy_trace_*`); those use scripted decisions and load no EOT detector.
+`e2e_agent_owned_barge_in_interrupts_stream_and_tts` exercises the same strict
+harness with the agent-owned assembler: the held turn is completed explicitly,
+then a barge-in during streaming/synthesis must still cancel the old output and
+let only the new logical turn survive.
+
+Three `#[ignore]` tests in `src/e2e_tests.rs` lock that end-to-end. They drive
 the **real** `AudioEvents::handle(SpeechStart|SpeechEnd)` path (never
 `barge_in_tx` directly) and keep the same long-lived actors for both turns:
 
@@ -52,6 +63,7 @@ the **real** `AudioEvents::handle(SpeechStart|SpeechEnd)` path (never
 |------|----------------|
 | `e2e_barge_in_before_first_byte_cancels_llm` | The request is pending at the server (wiremock `received_requests` barrier, not just `Thinking`); a new `SpeechStart` cancels it before the first byte, nothing is synthesized, the FSM returns to `Idle`, `play_cancel` is cleared, and the next `SpeechEnd` completes with exactly the new response (one wire request per turn, no retry). |
 | `e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean` | With a scripted LLM streaming `Primera.`/`Segunda.` and a gated mock TTS holding synthesis, the second sentence is proven queued (sentences-channel occupancy). The barge-in drops the stream producer, clears `play_cancel`, drops the queued sentence, resets the splitter (a buffered `Tercera` must not prefix the next answer), rejects the stale `SpeechEnd`, and the next turn synthesizes exactly `Nueva respuesta.` with no stale DB row. |
+| `e2e_agent_owned_barge_in_interrupts_stream_and_tts` | Agent-owned mode: a held final produces no LLM request until `Complete`. After dispatch, the barge-in mid-stream/mid-synthesis drops the producer, clears `play_cancel`, drops the queued sentence, rejects the superseded segment's late final, and the new logical turn dispatches exactly one clean request/response. |
 
 Requirements: `AudioOutput::null()`, a temporary SQLite database, wiremock and
 test doubles. No model, external service, audio device or `--test-threads=1`

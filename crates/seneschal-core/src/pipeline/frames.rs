@@ -1,3 +1,18 @@
+/// How a voice transcript reached the LLM actor.
+///
+/// Internal to the Rust pipeline: it never crosses the Control/Desktop wire
+/// schema. Legacy frames keep the historical pending-user append/reconcile
+/// heuristic in `llm_task`; agent-owned frames carry text already merged by the
+/// turn assembler, so they always start a distinct user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DispatchOrigin {
+    /// One acoustic segment per turn (policy disabled / production default).
+    #[default]
+    Legacy,
+    /// A logical turn assembled across one or more acoustic segments.
+    AgentOwned,
+}
+
 /// Typed messages that flow between pipeline actors.
 ///
 /// Each variant carries an `utterance_id` so every stage of a single
@@ -5,7 +20,15 @@
 #[derive(Debug, Clone)]
 pub enum PipelineFrame {
     /// STT completed: transcript ready for the LLM actor.
-    TranscriptReady { utterance_id: u64, text: String },
+    ///
+    /// For voice frames `utterance_id` is the assembler's logical turn ID
+    /// (`crates/seneschal-core/src/pipeline/turn_assembler.rs`), distinct from
+    /// the provider's acoustic `segment_seq` and from barge-in epochs.
+    TranscriptReady {
+        utterance_id: u64,
+        text: String,
+        origin: DispatchOrigin,
+    },
 
     /// A single streamed token from the LLM.
     LLMToken { utterance_id: u64, token: String },

@@ -182,6 +182,23 @@ async fn expect_end(rx: &mut mpsc::Receiver<SpeechEvent>, seq: u64, text: &str) 
     }
 }
 
+async fn expect_abort(
+    rx: &mut mpsc::Receiver<SpeechEvent>,
+    seq: u64,
+    reason: seneschal_core::stt::SpeechAbortReason,
+) {
+    match event(rx).await {
+        SpeechEvent::SpeechAborted {
+            segment_seq,
+            reason: actual,
+        } => {
+            assert_eq!(segment_seq, seq);
+            assert_eq!(actual, reason);
+        }
+        other => panic!("expected SpeechAborted({seq}), got {other:?}"),
+    }
+}
+
 /// P1/P2: the acoustic onset opens the turn and emits `SpeechStart` *before*
 /// the stream reset and before the first delta. The channel is pre-filled so
 /// `emit` blocks: the server cannot observe the clear until the start was
@@ -875,9 +892,14 @@ async fn final_timeout_recovers_without_late_final_contamination() {
         .unwrap();
     expect_start(&mut event_rx, 2).await;
 
-    // Recovery aborts the abandoned transport with an empty end (stale for the
-    // pipeline, which is tracking sequence 2).
-    expect_end(&mut event_rx, 1, "").await;
+    // Recovery aborts the abandoned transport with typed provenance (the old
+    // segment's content is unresolved, not an authoritative empty final).
+    expect_abort(
+        &mut event_rx,
+        1,
+        seneschal_core::stt::SpeechAbortReason::FinalTimeout,
+    )
+    .await;
 
     // The new transport is the pending one; its partial and final use seq 2.
     assert_eq!(expect_speech(&mut event_rx).await.text, "nuevo");
