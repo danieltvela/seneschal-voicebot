@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use seneschal_agents::agent_session::VisibleSessionManager;
+use seneschal_agents::herdr_session::{HerdrPromptResult, HerdrSessionManager};
 use seneschal_agents::session_manager::PREWARM_DRAIN_TIMEOUT_SECS;
 use seneschal_agents::{
     AcpSessionManager, AgentConfig, HttpAgentTransport, OpenCodeHttpTransport, SessionEvent,
@@ -131,6 +132,10 @@ pub struct RunAgentTool {
     permission_gate: Option<Arc<PermissionGate>>,
     /// Manager for visible (PTY-based) agent sessions.
     visible_manager: Option<Arc<VisibleSessionManager>>,
+    /// Manager for Herdr-managed agent sessions.
+    herdr_manager: Option<Arc<HerdrSessionManager>>,
+    /// Timeout for a single Herdr prompt turn.
+    agent_timeout: std::time::Duration,
     /// Directory for visible session log files.
     session_dir: String,
     tool_name: OnceLock<&'static str>,
@@ -167,6 +172,8 @@ impl RunAgentTool {
             opencode_transport: None,
             permission_gate: None,
             visible_manager: None,
+            herdr_manager: None,
+            agent_timeout: std::time::Duration::from_secs(300),
             session_dir: "/tmp/seneschal_sessions".to_string(),
             tool_name: OnceLock::new(),
             tool_description,
@@ -198,6 +205,18 @@ impl RunAgentTool {
     /// Attach a visible session manager for PTY-based (visible) agent mode.
     pub fn with_visible_manager(mut self, mgr: Arc<VisibleSessionManager>) -> Self {
         self.visible_manager = Some(mgr);
+        self
+    }
+
+    /// Attach a Herdr session manager for pane-backed agent mode.
+    pub fn with_herdr_manager(mut self, mgr: Arc<HerdrSessionManager>) -> Self {
+        self.herdr_manager = Some(mgr);
+        self
+    }
+
+    /// Set the timeout used for a single Herdr prompt turn.
+    pub fn with_agent_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.agent_timeout = timeout;
         self
     }
 
@@ -334,6 +353,117 @@ impl RunAgentTool {
         }
     }
 
+    /// Herdr mode, awaitable (deep worker path, issue #236).
+    pub async fn run_herdr_await(&self, task: String, cancel: CancellationToken) -> String {
+        let lower = task.trim().to_lowercase();
+        if lower == "launch" || lower == "open" {
+            return self.launch_herdr().await;
+        }
+        if lower.starts_with("cancel") {
+            return self.cancel_herdr().await;
+        }
+        if lower.starts_with("status") {
+            return self.status_herdr().await;
+        }
+
+        if cancel.is_cancelled() {
+            return "[Tarea cancelada.]".to_string();
+        }
+
+        let herdr_mgr = match &self.herdr_manager {
+            Some(m) => Arc::clone(m),
+            None => return "Error: Herdr session manager not configured.".to_string(),
+        };
+        let agent_name = self.config.name.clone();
+        let launch_command = self.config.command.clone();
+        let cwd = self.herdr_cwd();
+        let timeout = self.agent_timeout;
+
+        let cancel_mgr = Arc::clone(&herdr_mgr);
+        let cancel_name = agent_name.clone();
+        let cancel_task = tokio::spawn(async move {
+            cancel.cancelled().await;
+            let _ = tokio::task::spawn_blocking(move || cancel_mgr.cancel(&cancel_name)).await;
+        });
+
+        let handle = tokio::task::spawn_blocking(move || {
+            herdr_task_core(
+                &herdr_mgr,
+                &agent_name,
+                launch_command.as_deref(),
+                &cwd,
+                &task,
+                timeout,
+            )
+        });
+        let result = handle.await;
+        cancel_task.abort();
+        match result {
+            Ok(result) => result,
+            Err(e) => format!("Herdr task error: {e}"),
+        }
+    }
+
+    fn herdr_cwd(&self) -> String {
+        if !self.config.remote_dir.is_empty() {
+            self.config.remote_dir.clone()
+        } else {
+            std::env::current_dir()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        }
+    }
+
+    async fn launch_herdr(&self) -> String {
+        let herdr_mgr = match &self.herdr_manager {
+            Some(m) => Arc::clone(m),
+            None => return "Error: Herdr session manager not configured.".to_string(),
+        };
+        let agent_name = self.config.name.clone();
+        let launch_command = self.config.command.clone();
+        let cwd = self.herdr_cwd();
+        let handle = tokio::task::spawn_blocking(move || {
+            herdr_mgr.ensure(&agent_name, launch_command.as_deref(), &cwd)
+        });
+        match handle.await {
+            Ok(Ok(session)) => format!(
+                "[Herdr agent '{}' ready in pane {} (cwd={}).]",
+                session.agent_name, session.pane_id, session.cwd
+            ),
+            Ok(Err(e)) => format!("Herdr launch error: {e}"),
+            Err(e) => format!("Herdr launch task error: {e}"),
+        }
+    }
+
+    async fn status_herdr(&self) -> String {
+        let herdr_mgr = match &self.herdr_manager {
+            Some(m) => Arc::clone(m),
+            None => return "Error: Herdr session manager not configured.".to_string(),
+        };
+        let agent_name = self.config.name.clone();
+        let display_name = self.config.name.clone();
+        let handle = tokio::task::spawn_blocking(move || herdr_mgr.status(&agent_name));
+        match handle.await {
+            Ok(Ok(status)) => format!("[Herdr agent '{}' is {}.]", display_name, status.as_str()),
+            Ok(Err(e)) => format!("Herdr status error: {e}"),
+            Err(e) => format!("Herdr status task error: {e}"),
+        }
+    }
+
+    async fn cancel_herdr(&self) -> String {
+        let herdr_mgr = match &self.herdr_manager {
+            Some(m) => Arc::clone(m),
+            None => return "Error: Herdr session manager not configured.".to_string(),
+        };
+        let agent_name = self.config.name.clone();
+        let handle = tokio::task::spawn_blocking(move || herdr_mgr.cancel(&agent_name));
+        match handle.await {
+            Ok(Ok(())) => "[Herdr cancel sent (ctrl+c).]".to_string(),
+            Ok(Err(e)) => format!("Herdr cancel error: {e}"),
+            Err(e) => format!("Herdr cancel task error: {e}"),
+        }
+    }
+
     /// Mode-dispatching awaitable delegation (deep worker path, issue #236).
     ///
     /// Unlike `run()` (voice path: fire-and-forget + proactive result) this
@@ -344,6 +474,7 @@ impl RunAgentTool {
             "remote" => self.run_remote_await(task, cancel).await,
             "acp" => self.run_acp_await(task, cancel).await,
             "visible" => self.run_visible_await(task, cancel).await,
+            "herdr" => self.run_herdr_await(task, cancel).await,
             _ => self.run_cli_await(task, cancel).await,
         }
     }
@@ -459,6 +590,53 @@ impl RunAgentTool {
         });
 
         "[Tarea delegada al agente visible. El resultado llegará en breve.]".to_string()
+    }
+
+    /// Herdr mode (voice path): fire-and-forget + proactive result.
+    async fn run_herdr(&self, task: String) -> String {
+        let herdr_mgr = match &self.herdr_manager {
+            Some(m) => Arc::clone(m),
+            None => return "Error: Herdr session manager not configured.".to_string(),
+        };
+        let agent_name = self.config.name.clone();
+        let launch_command = self.config.command.clone();
+        let cwd = self.herdr_cwd();
+        let timeout = self.agent_timeout;
+        let proactive_tx = self.proactive_tx.clone();
+        let task_for_event = task.clone();
+
+        tokio::spawn(async move {
+            info!(target: "herdr", "RunAgentTool(herdr): task started: {:?}", task);
+            let result = tokio::task::spawn_blocking(move || {
+                herdr_task_core(
+                    &herdr_mgr,
+                    &agent_name,
+                    launch_command.as_deref(),
+                    &cwd,
+                    &task,
+                    timeout,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| format!("Herdr task error: {e}"));
+
+            if proactive_tx
+                .send(ProactiveEvent::AgentResult {
+                    task: task_for_event,
+                    result,
+                    tool_call_id: None,
+                    correlation_id: String::new(),
+                })
+                .await
+                .is_err()
+            {
+                warn!(
+                    "RunAgentTool(herdr): failed to deliver agent result: main loop channel closed"
+                );
+            }
+        });
+
+        "[Tarea delegada al agente Herdr. El resultado llegará en breve.]".to_string()
     }
 
     /// CLI mode: spawn agent as one-shot subprocess, deliver result proactively.
@@ -599,17 +777,29 @@ impl Tool for RunAgentTool {
 
         // Inline commands — no subprocess needed.
         let lower = task.trim().to_lowercase();
+        if self.config.mode == "herdr" && (lower == "launch" || lower == "open") {
+            return self.launch_herdr().await;
+        }
         if lower.starts_with("cancel") {
-            return self.cancel().await;
+            return if self.config.mode == "herdr" {
+                self.cancel_herdr().await
+            } else {
+                self.cancel().await
+            };
         }
         if lower.starts_with("status") {
-            return self.status().await;
+            return if self.config.mode == "herdr" {
+                self.status_herdr().await
+            } else {
+                self.status().await
+            };
         }
 
         match self.config.mode.as_str() {
             "remote" => self.run_remote(task).await,
             "acp" => self.run_acp(task).await,
             "visible" => self.run_visible(task).await,
+            "herdr" => self.run_herdr(task).await,
             _ => self.run_cli(task).await,
         }
     }
@@ -858,6 +1048,54 @@ fn visible_task_core(
 
     info!(target: "agent", "RunAgentTool(visible): task complete ({} chars)", result.len());
     result
+}
+
+/// Herdr prompt core: ensure the pane, submit, wait and collect the delta.
+///
+/// The task is sent verbatim. Unlike one-shot agents, a persistent TUI agent
+/// already owns its system prompt, so injecting `AgentConfig.prompt` on every
+/// turn would duplicate instructions and pollute the session.
+fn herdr_task_core(
+    herdr_mgr: &Arc<HerdrSessionManager>,
+    agent_name: &str,
+    launch_command: Option<&str>,
+    cwd: &str,
+    task: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let session = match herdr_mgr.ensure(agent_name, launch_command, cwd) {
+        Ok(session) => session,
+        Err(e) => return format!("Herdr session error: {e}"),
+    };
+
+    match herdr_mgr.prompt(&session.agent_name, task, timeout) {
+        HerdrPromptResult::Completed { text } => {
+            if text.is_empty() {
+                "Herdr agent completed with no output.".to_string()
+            } else {
+                text
+            }
+        }
+        HerdrPromptResult::Blocked { text } => {
+            format!("[Herdr agent is waiting for approval. Last output:\n{text}]")
+        }
+        HerdrPromptResult::Busy { status, text } => format!(
+            "[Herdr agent is {}; no prompt was sent. Last output:\n{text}]",
+            status.as_str()
+        ),
+        HerdrPromptResult::Unknown { text } => format!(
+            "[Herdr cannot classify the agent state; no prompt was sent. Last output:\n{text}]"
+        ),
+        HerdrPromptResult::Timeout { text, uncertain } => {
+            let suffix = if uncertain {
+                " (submission may not have been delivered; do not retry blindly)"
+            } else {
+                ""
+            };
+            format!("[Herdr agent did not settle within the timeout{suffix}. Last output:\n{text}]")
+        }
+        HerdrPromptResult::Error(e) => format!("Herdr error: {e}"),
+    }
 }
 
 /// Build the prompt sent to the agent.
@@ -1397,6 +1635,19 @@ mod tests {
     fn acp_tool(tx: mpsc::Sender<ProactiveEvent>) -> RunAgentTool {
         let config = test_agent_config("hermes", "acp", None);
         RunAgentTool::new(config, Arc::new(DashMap::new()), tx)
+    }
+
+    #[tokio::test]
+    async fn herdr_without_manager_returns_error() {
+        let (tx, _rx) = mpsc::channel::<ProactiveEvent>(8);
+        let config = test_agent_config("pi", "herdr", Some("pi".to_string()));
+        let tool = RunAgentTool::new(config, Arc::new(DashMap::new()), tx);
+
+        let result = tool
+            .run_await("hello".to_string(), CancellationToken::new())
+            .await;
+
+        assert!(result.contains("not configured"), "{result:?}");
     }
 
     // ── strip_hermes_cli_noise ────────────────────────────────────────────────

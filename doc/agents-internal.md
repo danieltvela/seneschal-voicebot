@@ -201,6 +201,31 @@ pub fn is_alive(&self) -> bool;
 
 Uses `portable_pty` crate for cross-platform PTY support (macOS Terminal integration is platform-specific via `osascript`).
 
+## Herdr Agent Mode (pane-backed)
+
+When `mode = "herdr"`, the agent runs in a Herdr-managed pane and Seneschal
+drives it through the `herdr` CLI. `HerdrSessionManager` maps the configured
+agent name to a live Herdr agent/pane and reuses it across turns.
+
+```rust
+pub struct HerdrSession {
+    pub agent_name: String,
+    pub pane_id: String,
+    pub cwd: String,
+    pub kind: String,
+    pub created_by_us: bool,
+}
+
+pub fn ensure(agent_name, launch_command, cwd) -> Result<HerdrSession>;
+pub fn prompt(agent_name, text, timeout) -> HerdrPromptResult;
+pub fn status(agent_name) -> Result<HerdrStatus>;
+pub fn cancel(agent_name) -> Result<()>;
+```
+
+It uses `agent prompt --wait`, `agent read --source recent-unwrapped`,
+`agent get` and `agent send-keys`. It requires `HERDR_ENV=1`; see
+[`design/38-herdr-pi-spike.md`](design/38-herdr-pi-spike.md).
+
 ## ProactiveEvent Channel
 
 All agent results and questions flow through a single `mpsc::channel<ProactiveEvent>`.

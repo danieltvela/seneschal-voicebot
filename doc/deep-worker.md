@@ -10,7 +10,7 @@ Voz → LLM de habla (sin thinking, pocas tools: voz + run_deep_task)
         └─ run_deep_task → DEEP WORKER (async, endpoint propio, thinking,
                             loop de tool-calling propio; pool: MCP, agentes,
                             ficheros, shell, pantalla, búsqueda)
-                              └─ run_agent → Hermes vía ACP (#235: flota Herdr)
+                              └─ run_agent → Hermes/ACP o pi/Herdr (#235: flota Herdr)
 ```
 
 **Principio rector**: el modelo de habla NO se satura de tools ni

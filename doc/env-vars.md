@@ -189,6 +189,46 @@ AGENT_HERMES_MODE=visible
 AGENT_HERMES_COMMAND="hermes chat"
 ```
 
+## Herdr Agent Mode (pane-backed)
+
+When `mode = "herdr"`, Seneschal drives a persistent agent TUI running in a
+Herdr pane. It uses the `herdr` CLI (`agent prompt --wait`, `agent read`,
+`agent get`, `agent send-keys`) and reuses the existing `run_agent` /
+`ProactiveEvent::AgentResult` pipeline.
+
+**Requirement:** Seneschal must run inside a Herdr-managed pane
+(`HERDR_ENV=1`). Set `HERDR_BIN` to override the `herdr` binary path.
+
+For this spike, existing agent fields are reused:
+
+- `name` — Herdr agent name (sanitized to `[a-z][a-z0-9_-]{0,31}`).
+- `command` — launch command; its first token is passed as `--kind`.
+- `remote_dir` — working directory for the pane.
+- `prompt` — ignored for Herdr sessions (the TUI owns its system prompt).
+
+TOML example:
+```toml
+[[agents]]
+name = "pi"
+mode = "herdr"
+command = "pi"
+remote_dir = "/home/me/projects/example"
+when_to_use = "Coding and repository work in the current workspace."
+```
+
+Env var equivalent:
+```bash
+AGENTS=pi
+AGENT_PI_MODE=herdr
+AGENT_PI_COMMAND=pi
+AGENT_PI_REMOTE_DIR=/home/me/projects/example
+```
+
+Inline commands supported by the Herdr tool: `launch`/`open` (create or attach
+the pane without sending a task), `status` (Herdr lifecycle state) and
+`cancel` (`ctrl+c`). Approvals are surfaced as a blocked result; for this spike
+the user answers them in the pi pane.
+
 ## TOML Config (preferred)
 
 MCP servers can also be defined via the `[[mcp_servers]]` TOML array in your config

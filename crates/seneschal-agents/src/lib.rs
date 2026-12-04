@@ -5,6 +5,7 @@
 
 pub mod agent_session;
 pub mod config;
+pub mod herdr_session;
 pub mod hermes_events;
 pub mod opencode_events;
 pub mod opencode_transport;
@@ -14,6 +15,10 @@ pub mod session_manager;
 // Re-export commonly used types.
 pub use agent_session::{VisibleSession, VisibleSessionManager};
 pub use config::{AgentConfig, AgentRegistry, AgentTomlConfig};
+pub use herdr_session::{
+    HerdrError, HerdrPromptResult, HerdrRunner, HerdrSession, HerdrSessionManager, HerdrStatus,
+    ProcessHerdrRunner,
+};
 pub use hermes_events::{
     HermesEvent, HermesMilestone, extract_milestone as extract_hermes_milestone, parse_hermes_event,
 };

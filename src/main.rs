@@ -40,6 +40,7 @@ use crate::config::{Config, SeneschalEnv};
 use crate::db::{Database, Memory};
 use asr::create_provider;
 use seneschal_agents::agent_session::VisibleSessionManager;
+use seneschal_agents::herdr_session::HerdrSessionManager;
 use seneschal_agents::{AcpSessionManager, AgentRegistry, OpenCodeHttpTransport};
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
@@ -403,6 +404,16 @@ async fn async_main() -> Result<()> {
     session_manager_inner.set_event_tx(session_event_tx);
     let session_manager = Arc::new(session_manager_inner);
     let visible_session_manager = Arc::new(VisibleSessionManager::new());
+    let herdr_session_manager = match HerdrSessionManager::from_env() {
+        Ok(manager) => {
+            info!(target: "herdr", "Herdr session manager enabled");
+            Some(Arc::new(manager))
+        }
+        Err(e) => {
+            debug!(target: "herdr", "Herdr integration unavailable: {e}");
+            None
+        }
+    };
 
     // ── Deep Worker (native secondary LLM, issue #236) ───────────────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
@@ -561,6 +572,8 @@ async fn async_main() -> Result<()> {
         info!(target: "seneschal", "Agent '{}' enabled (mode={})", agent.name, agent.mode);
         let task_map: Arc<dashmap::DashMap<String, ActiveTask>> = Arc::new(dashmap::DashMap::new());
         let mut run_agent_tool = RunAgentTool::new(agent.clone(), task_map, proactive_tx.clone());
+        run_agent_tool = run_agent_tool
+            .with_agent_timeout(std::time::Duration::from_secs(config.agent_timeout_secs));
         // Issue #167: pass the shared gate so the agent task cancels any
         // pending permissions for its scope at the end of every ACP prompt.
         run_agent_tool = run_agent_tool.with_permission_gate(Arc::clone(&permission_gate));
@@ -588,6 +601,17 @@ async fn async_main() -> Result<()> {
                 info!(target: "seneschal", "run_{} visible mode enabled (command={})", agent.name, command);
             } else {
                 warn!(target: "seneschal", "run_{} visible mode enabled but no command set", agent.name);
+            }
+        } else if agent.mode == "herdr" {
+            if let Some(manager) = &herdr_session_manager {
+                run_agent_tool = run_agent_tool.with_herdr_manager(Arc::clone(manager));
+                info!(target: "seneschal", "run_{} herdr mode enabled", agent.name);
+            } else {
+                warn!(
+                    target: "seneschal",
+                    "run_{} herdr mode configured but HERDR_ENV=1 is not set",
+                    agent.name
+                );
             }
         }
         // Issue #236: with the deep worker enabled, agent tools live in the
