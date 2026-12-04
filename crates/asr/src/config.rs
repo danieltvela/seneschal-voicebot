@@ -31,7 +31,9 @@ pub struct AsrConfig {
     pub model: String,
     /// Language prompt: `auto`, a locale (`es-ES`) or a bare code (`es`).
     pub language: String,
-    /// Trailing silence that closes a turn (server-side endpointing).
+    /// Server-side endpointing value. Only used by the historical
+    /// continuous-stream mode (`STT_GATE_ENABLED=0`); the default commit mode
+    /// sends a large compatibility value and owns the EOU locally.
     pub endpointing_ms: u32,
     /// TCP/WebSocket connect timeout.
     pub connect_timeout: Duration,
@@ -41,8 +43,8 @@ pub struct AsrConfig {
     // ── Client-side utterance gating (see `gate.rs`) ──────────────────────
     /// Real-audio pre-roll replayed after a stream reset (`STT_PREROLL_MS`).
     pub preroll_ms: usize,
-    /// Trailing silence fed before the session stops streaming a turn
-    /// (`STT_HOLD_MS`); never shorter than `endpointing_ms + 300`.
+    /// Trailing silence before the client commits an utterance
+    /// (`STT_HOLD_MS`); never shorter than `VAD_SILENCE_MS + 300`.
     pub hold_ms: usize,
     /// Peak that starts an utterance while idle (`STT_ONSET_PEAK`) — only the
     /// explicit amplitude fallback uses this.

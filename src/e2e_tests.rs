@@ -1982,14 +1982,14 @@ async fn full_pipeline_wav_to_db() {
 /// The canonical VAD model path is `models/ggml-silero-vad.bin`.
 #[test]
 fn default_vad_model_path() {
-    let canonical = "models/ggml-silero-vad.bin";
+    let canonical = "models/ggml-silero-v5.1.2.bin";
 
     // Structural check: verify the filename part is correct
     let path = std::path::Path::new(canonical);
     assert_eq!(
         path.file_name().unwrap(),
-        "ggml-silero-vad.bin",
-        "canonical VAD model filename must be ggml-silero-vad.bin"
+        "ggml-silero-v5.1.2.bin",
+        "canonical VAD model filename must be ggml-silero-v5.1.2.bin"
     );
 
     // Verify Config default when VAD_MODEL env var is unset

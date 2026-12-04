@@ -38,10 +38,14 @@ asr:
       onset: 0.65          # equivalentes a los umbrales previos de Seneschal
       offset: 0.45
   endpointing:
-    enable: true
+    # El cliente decide el fin de turno con `input_audio_buffer.commit`.
+    # El endpointing del servidor se deja desactivado: dos VAD con relojes
+    # distintos cortaban frases a mitad y dejaban audio en un stream inerte.
+    enable: false
     vad_based: true
-    # `session.update` envía VAD_SILENCE_MS por sesión; este es el fallback.
-    stop_history_eou_ms: 300
+    # `session.update` envía un endpointing muy alto por si un cliente antiguo
+    # depende de él; este es el fallback del servidor.
+    stop_history_eou_ms: 60000
   decoder:
     kind: greedy
 

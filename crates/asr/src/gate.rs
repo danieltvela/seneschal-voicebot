@@ -27,8 +27,9 @@
 //!    when a previous final is still in flight): the provider can emit
 //!    `SpeechStart` before any transport work, then reset/replay.
 //! 3. Feeds the live audio until `hold_ms` of trailing silence; then emits
-//!    [`GateAction::Hold`] and stops feeding. The service's own VAD endpointing
-//!    (`endpointing_ms`) fires the final on the audio it already has.
+//!    [`GateAction::Hold`] and stops feeding. The provider translates it into
+//!    `input_audio_buffer.commit`: the service returns a final covering the
+//!    audio it already received, without depending on its own VAD clock.
 //! 4. Returns to idle on the server final ([`UtteranceGate::on_final`]). An
 //!    onset while still holding is a new utterance: `Resume` (Phase 3 handles
 //!    the pending final without clearing the old transport), never a text
@@ -115,7 +116,11 @@ pub enum GateAction {
     /// The provider must emit a new `SpeechStart` immediately but must **not**
     /// reset the transport: the previous final is still in flight. The audio is
     /// buffered and replayed once that final arrives (Phase 3).
-    Resume { audio: Vec<f32> },
+    ///
+    /// `pre_roll` is the length of the leading ring snapshot inside `audio`.
+    /// When a resumed onset is already buffered, the provider appends only the
+    /// new tail so the same real samples are never duplicated.
+    Resume { audio: Vec<f32>, pre_roll: usize },
     /// Stream the chunk as-is.
     Feed(Vec<f32>),
     /// Trailing silence exhausted: stop feeding until the next onset.
@@ -442,6 +447,7 @@ impl UtteranceGate {
                     // new SpeechStart but must keep the old transport alive
                     // until its final arrives (Phase 3).
                     let mut audio = self.ring_snapshot();
+                    let pre_roll = audio.len();
                     audio.extend_from_slice(&probe);
                     audio.extend_from_slice(&self.probe_carry);
                     self.probe_carry.clear();
@@ -452,10 +458,11 @@ impl UtteranceGate {
                         target: "asr",
                         level,
                         threshold = self.start_threshold,
+                        pre_roll,
                         "Speech resumed after hold — pending acoustic onset ({} ms replayed after the final)",
                         audio.len() * 1000 / self.sample_rate,
                     );
-                    return GateAction::Resume { audio };
+                    return GateAction::Resume { audio, pre_roll };
                 }
                 self.push_ring(&probe);
                 continue;
@@ -680,7 +687,10 @@ mod tests {
             g.step(&chunk(0.0));
         }
         match g.step(&chunk(0.2)) {
-            GateAction::Resume { audio } => assert!(!audio.is_empty(), "pre-roll replay"),
+            GateAction::Resume { audio, pre_roll } => {
+                assert!(!audio.is_empty(), "pre-roll replay");
+                assert!(pre_roll > 0, "the ring precedes the new onset");
+            }
             other => panic!("expected Resume after hold, got {other:?}"),
         }
         assert!(g.is_streaming());

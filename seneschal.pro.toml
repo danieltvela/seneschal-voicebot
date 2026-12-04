@@ -18,7 +18,7 @@ output_volume = 1.0
 vad_silence_ms = 300
 vad_start_threshold = 0.65
 vad_end_threshold = 0.45
-vad_model = "models/ggml-silero-vad.bin"
+vad_model = "models/ggml-silero-v5.1.2.bin"
 # Speech probes required before the VAD commits to STT: N within a sliding
 # N+1 window (one inter-word gap tolerated). Prevents coughs/clicks from
 # triggering transcription; NoSpeechGate rejects the rest.

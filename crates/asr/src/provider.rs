@@ -1,12 +1,14 @@
 //! Nemotron 3.5 ASR over the NeMo-Speech.cpp realtime WebSocket.
 //!
-//! The server owns the VAD-driven endpointing, but the **client** owns the
-//! acoustic onset: [`UtteranceGate`] probes the captured audio with the shared
-//! [`SpeechDetector`] (Silero on CPU) and emits `SpeechStart` before the first
-//! `.delta` reaches the service. A `.completed` (endpointing final) closes the
-//! turn, and multiple utterances arrive over one persistent session. Events
-//! keep the existing `SpeechEvent` / `NoSpeechGate` contract: only the final
-//! transcript ever reaches the LLM.
+//! The **client** owns both the acoustic onset and the end of utterance:
+//! [`UtteranceGate`] probes the captured audio with the shared
+//! [`SpeechDetector`] (Silero on CPU), emits `SpeechStart` before the first
+//! `.delta` reaches the service, and sends `input_audio_buffer.commit` when
+//! its silence window closes. A `.completed` (commit final) closes the turn.
+//! The server-side VAD endpointer is disabled; two independent VADs used to
+//! disagree on the speech offset and cut sentences. Events keep the existing
+//! `SpeechEvent` / `NoSpeechGate` contract: only the final transcript ever
+//! reaches the LLM.
 //!
 //! ## Why the client resets the stream per utterance
 //!
@@ -21,8 +23,9 @@
 //! The gate withholds audio that is not part of an utterance and keeps a
 //! real-audio pre-roll (contract P4). On onset the worker emits `SpeechStart`
 //! and then resets the session and replays the ring; after `hold_ms` of
-//! trailing silence it stops feeding and lets the service endpoint on the audio
-//! it already has.
+//! trailing silence it sends `input_audio_buffer.commit` and stops feeding
+//! until the authoritative final. The server final therefore covers every
+//! sample the client intended as part of the utterance.
 //!
 //! ## Event identity vs transport identity
 //!
@@ -30,11 +33,12 @@
 //! still in flight. [`TurnState`] keeps them apart: `event` is the segment the
 //! pipeline follows (`SpeechStart` already emitted), `transport` is the stream
 //! the service is decoding. The old final is emitted with the *old* transport
-//! sequence (the pipeline drops it as stale); only then is the stream reset,
-//! the pending onset promoted and its audio replayed. A bounded recovery
-//! timeout (`STT_FINAL_TIMEOUT_MS`) forces the promotion if the final never
-//! arrives, and transcripts from the old epoch are rejected until
-//! `input_audio_buffer.cleared` is acknowledged.
+//! sequence and the pipeline delivers it under its own turn; only then is the
+//! stream reset, the pending onset promoted, its audio replayed and, if it was
+//! already silent, committed. A bounded recovery timeout
+//! (`STT_FINAL_TIMEOUT_MS`) forces the promotion if the final never arrives; a
+//! late old final that still reaches the client before the clear
+//! acknowledgement is delivered under its own sequence instead of dropped.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -72,6 +76,12 @@ use crate::pcm::encode_pcm16_le;
 use crate::protocol;
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Server-side endpointing is disabled per session: the client commits each
+/// utterance explicitly (`input_audio_buffer.commit`). Keeping a large value
+/// (instead of dropping the field) protects clients against a service that
+/// only understands the endpointing path: it never fires mid-utterance.
+const COMMIT_ENDPOINTING_MS: u32 = 60_000;
 
 /// Audio queued from the capture loop to the WebSocket worker.
 enum Command {
@@ -136,7 +146,20 @@ struct TurnState {
     /// A reset was sent while a transcript from the previous epoch could still
     /// be in flight: ignore `.delta`/`.completed` until `cleared` arrives.
     awaiting_clear_ack: bool,
-    /// When a held transport started waiting for its endpointing final.
+    /// The client sent `input_audio_buffer.commit` for the current transport:
+    /// its final is due.
+    commit_sent: bool,
+    /// A promoted pending onset already reached its silence window before the
+    /// previous final arrived. The commit must be sent right after its replay.
+    commit_after_replay: bool,
+    /// The gate reached its silence window while the new onset was still
+    /// buffered as pending; the segment must be committed once promoted.
+    pending_ready_to_commit: bool,
+    /// Segment abandoned by the recovery timeout, if any. A final for it that
+    /// arrives before the clear acknowledgement is still delivered under this
+    /// sequence instead of being silently dropped.
+    last_abandoned_seq: Option<u64>,
+    /// When a committed/held transport started waiting for its final.
     awaiting_final_since: Option<Instant>,
     /// Bound on the pending replay buffer (samples).
     pending_limit_samples: usize,
@@ -162,6 +185,10 @@ impl TurnState {
             pending: None,
             open_on_delta: !gate_enabled,
             awaiting_clear_ack: false,
+            commit_sent: false,
+            commit_after_replay: false,
+            pending_ready_to_commit: false,
+            last_abandoned_seq: None,
             awaiting_final_since: None,
             pending_limit_samples,
             fed_samples: 0,
@@ -193,6 +220,9 @@ impl TurnState {
         self.partial.clear();
         self.partial_revision = 0;
         self.shadow.start(seq, onset);
+        self.commit_sent = false;
+        self.commit_after_replay = false;
+        self.pending_ready_to_commit = false;
     }
 
     /// Clear all per-transport partial state after a final/close/recovery.
@@ -201,6 +231,8 @@ impl TurnState {
         self.partial.clear();
         self.partial_revision = 0;
         self.shadow.reset();
+        self.commit_sent = false;
+        self.commit_after_replay = false;
     }
 
     /// Append audio to the pending onset, refusing to grow past the bound.
@@ -234,6 +266,7 @@ impl TurnState {
         self.pending = None;
         self.awaiting_clear_ack = false;
         self.awaiting_final_since = None;
+        self.pending_ready_to_commit = false;
     }
 }
 
@@ -266,10 +299,15 @@ fn trace_speech_start(state: &mut TurnState, sample: u64, segment_seq: u64) {
 /// final was in flight, its endpointing final is now due: arm the recovery
 /// deadline again so a silent promoted transport cannot stall forever.
 fn promote_pending(state: &mut TurnState, gate: &UtteranceGate, event_seq: u64, onset: Instant) {
+    let ready_to_commit = state.pending_ready_to_commit;
     state.begin_transport(event_seq, onset);
-    if !gate.is_streaming() && !gate.is_idle() {
+    let gate_held = !gate.is_streaming() && !gate.is_idle();
+    if gate_held {
         state.awaiting_final_since = Some(Instant::now());
     }
+    // The buffered onset already finished its local silence window before the
+    // previous final arrived: commit it as soon as its audio is replayed.
+    state.commit_after_replay = ready_to_commit || gate_held;
 }
 
 /// Emit a typed abort for `seq`. Unlike an empty `SpeechEnd`, this says the
@@ -315,7 +353,7 @@ impl NemotronAsrProvider {
 
         info!(
             target: "asr",
-            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, endpointing_ms: {}, sample_rate: {}, gate: {}, preroll_ms: {}, hold_ms: {}, onset_peak: {:.3}, vad_model: {}, probe_ms: {}, vad_start: {:.2}, vad_end: {:.2})",
+            "NemotronAsrProvider ready (url: {}, model: {}, lang: {}, server_endpointing_fallback_ms: {}, sample_rate: {}, gate: {} (commit EOU when on), preroll_ms: {}, hold_ms: {}, onset_peak: {:.3}, vad_model: {}, probe_ms: {}, vad_start: {:.2}, vad_end: {:.2})",
             cfg.base_url,
             cfg.model,
             cfg.language,
@@ -559,7 +597,12 @@ async fn run_session_loop(
             amplitude_gate(&cfg)
         }
     };
-    let pending_limit_samples = SAMPLE_RATE * (cfg.final_timeout_ms.saturating_add(1_000)) / 1000;
+    // Bound the pending replay buffer as a memory guard, never as a correctness
+    // cutoff. It must comfortably cover a long continuation spoken while the
+    // previous committed final is still in flight; the final timeout (not this
+    // bound) is what recovers a genuinely stuck transport.
+    let pending_limit_samples =
+        SAMPLE_RATE * cfg.final_timeout_ms.saturating_add(1_000).max(30_000) / 1000;
     let mut state = TurnState::new(cfg.gate_enabled, pending_limit_samples);
     state.eot_shadow = create_shadow(&cfg, eot_detector);
     state.eot_trace = create_trace(&cfg);
@@ -597,16 +640,12 @@ async fn run_session_loop(
 
         state.close(&event_tx).await;
         gate.reset();
-        // Drop audio queued while there was no usable transport, but advance
-        // the gate clock so later trace samples still match the capture WAV.
-        let mut skipped_samples = 0usize;
-        while let Ok(command) = commands.try_recv() {
-            let Command::Audio { samples, .. } = command;
-            skipped_samples = skipped_samples.saturating_add(samples.len());
-        }
-        if skipped_samples > 0 {
-            gate.skip(skipped_samples);
-        }
+        // Audio queued while the transport was down stays queued: the next
+        // connected session consumes it and the gate opens a fresh segment from
+        // the first speech probe. It is deliberately not discarded, because the
+        // user's words must be processed even across a short disconnect. The
+        // command channel bound caps the backlog; a long outage fails visibly
+        // through the capture drop counter instead of silently losing a phrase.
         let backoff = reconnect_backoff(attempt);
         attempt = attempt.saturating_add(1);
         debug!(target: "asr", "Reconnecting Nemotron ASR in {backoff:?}");
@@ -860,7 +899,15 @@ async fn run_connected_session(
     state: &mut TurnState,
     gate: &mut UtteranceGate,
 ) -> Result<()> {
-    let update = protocol::session_update(SAMPLE_RATE, &cfg.language, cfg.endpointing_ms);
+    // The client only owns the EOU when gating is enabled. With the historical
+    // continuous-stream mode there is no commit, so keep the configured server
+    // endpointing as the final authority and document its known onset loss.
+    let endpointing_ms = if cfg.gate_enabled {
+        COMMIT_ENDPOINTING_MS
+    } else {
+        cfg.endpointing_ms
+    };
+    let update = protocol::session_update(SAMPLE_RATE, &cfg.language, endpointing_ms);
     ws.send(Message::text(update))
         .await
         .context("failed to send session.update")?;
@@ -920,6 +967,9 @@ async fn run_connected_session(
                                     .await
                                     .context("failed to replay the pending utterance onset")?;
                             }
+                            if state.commit_after_replay {
+                                send_commit(ws, state).await?;
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -936,6 +986,26 @@ async fn run_connected_session(
             }
         }
     }
+}
+
+/// Commit the streamed audio of the current transport as one utterance.
+///
+/// Idempotent: the gate may report the same hold window more than once, and a
+/// promoted pending transport commits after its replay without re-sending.
+async fn send_commit(ws: &mut WsStream, state: &mut TurnState) -> Result<()> {
+    if state.commit_sent || state.transport.is_none() {
+        return Ok(());
+    }
+    ws.send(Message::text(protocol::commit()))
+        .await
+        .context("failed to commit the realtime ASR stream")?;
+    state.commit_sent = true;
+    state.awaiting_final_since.get_or_insert_with(Instant::now);
+    debug!(
+        target: "asr",
+        "Utterance commit sent — waiting for the authoritative final"
+    );
+    Ok(())
 }
 
 /// Gate one chunk and transport what the gate decided.
@@ -1047,33 +1117,39 @@ async fn send_gated(
             );
             Ok(())
         }
-        GateAction::Resume { audio } => {
-            // Speech resumed while the previous final is still in flight. Emit
-            // the new segment identity immediately (UI/cancellation stay
-            // responsive) but keep the old transport untouched: clearing it now
-            // could discard the final that is about to arrive.
+        GateAction::Resume { audio, pre_roll } => {
+            // Speech resumed while the previous final is still in flight. If a
+            // pending onset is already buffered, this is the same unsent
+            // segment: append only the new tail and keep the original identity.
+            // Replacing it (or aborting it) would drop speech that never
+            // reached the service.
+            if state.pending.is_some() {
+                let tail = &audio[pre_roll.min(audio.len())..];
+                if !state.push_pending(tail) {
+                    warn!(
+                        target: "asr",
+                        "Pending acoustic onset reached its audio bound during resume — \
+                         forcing the transport recovery"
+                    );
+                    recover_awaiting_final(ws, event_tx, state, gate, cfg).await?;
+                    if !tail.is_empty() {
+                        ws.send(Message::binary(encode_pcm16_le(tail)))
+                            .await
+                            .context("failed to send the resumed utterance tail")?;
+                    }
+                    if !gate.is_streaming() && !gate.is_idle() {
+                        send_commit(ws, state).await?;
+                    }
+                }
+                state.pending_ready_to_commit = false;
+                return Ok(());
+            }
+
             let onset = Instant::now();
             let seq = state.open_event(event_tx).await;
             let onset_sample = state.fed_samples;
             trace_speech_start(state, onset_sample, seq);
-            if let Some(stale) = state.pending.take() {
-                // A second resumed onset before the old final: the previous
-                // pending identity never reached the service. Close it with a
-                // typed supersession abort; the pipeline faults its unresolved
-                // content instead of treating it as an empty final.
-                debug!(
-                    target: "asr",
-                    seq,
-                    stale_seq = stale.event_seq,
-                    "Resumed onset superseded a still-pending acoustic segment"
-                );
-                abort_end(
-                    event_tx,
-                    stale.event_seq,
-                    SpeechAbortReason::PendingSuperseded,
-                )
-                .await;
-            }
+            state.pending_ready_to_commit = false;
             debug!(
                 target: "asr",
                 seq,
@@ -1088,15 +1164,23 @@ async fn send_gated(
             Ok(())
         }
         GateAction::Hold => {
-            // The service has already received enough trailing silence for its
-            // endpointing to fire; stop feeding until the next onset.
-            if state.transport.is_some() {
-                state.awaiting_final_since.get_or_insert_with(Instant::now);
+            // The local detector reached its silence window. The unsent pending
+            // onset is not on the transport yet: remember it and commit after
+            // promotion. Otherwise commit the streamed utterance now; the
+            // server final is then guaranteed and cannot wait on a server VAD
+            // that disagrees with the client.
+            if state.pending.is_some() {
+                state.pending_ready_to_commit = true;
+                debug!(
+                    target: "asr",
+                    "Turn hold while an onset is pending — commit will follow its replay"
+                );
+                return Ok(());
             }
+            send_commit(ws, state).await?;
             debug!(
                 target: "asr",
-                "Turn hold: waiting for the service final (endpointing_ms={})",
-                cfg.endpointing_ms
+                "Turn hold: waiting for the committed final"
             );
             Ok(())
         }
@@ -1135,7 +1219,10 @@ async fn recover_awaiting_final(
     if let Some(seq) = state.transport.take() {
         // Abandon the old transport. If a newer acoustic onset already opened
         // its own segment, this typed abort tells the pipeline the old segment's
-        // content is unresolved (not an authoritative empty final).
+        // content is unresolved (not an authoritative empty final). A late final
+        // that still arrives before the clear acknowledgement is delivered under
+        // this sequence rather than discarded.
+        state.last_abandoned_seq = Some(seq);
         abort_end(event_tx, seq, SpeechAbortReason::FinalTimeout).await;
     }
     state.end_transport();
@@ -1156,6 +1243,9 @@ async fn recover_awaiting_final(
             ws.send(Message::binary(encode_pcm16_le(&pending.audio)))
                 .await
                 .context("failed to replay the pending utterance onset")?;
+        }
+        if state.commit_after_replay {
+            send_commit(ws, state).await?;
         }
     } else {
         // No pending onset: the acoustic turn is abandoned as well. The empty
@@ -1284,10 +1374,39 @@ async fn handle_event(
         }
         "conversation.item.input_audio_transcription.completed" => {
             if state.awaiting_clear_ack {
-                debug!(
-                    target: "asr",
-                    "Dropping an endpointing final from the superseded stream until its clear is acknowledged"
-                );
+                // A final for the abandoned epoch can still be in flight. Its
+                // identity is old but its text is real user speech: deliver it
+                // under its own sequence; the pipeline adopts it as its own
+                // turn. Duplicate empty finals are ignored.
+                if let Some(seq) = state.last_abandoned_seq.take() {
+                    let transcript =
+                        protocol::string_field(&event, "transcript").unwrap_or_default();
+                    if !transcript.trim().is_empty() {
+                        info!(
+                            target: "asr",
+                            seq,
+                            "Late final for the abandoned epoch — delivering it under its own segment"
+                        );
+                        emit(
+                            event_tx,
+                            SpeechEvent::SpeechEnd {
+                                segment_seq: seq,
+                                quality: TranscriptionQuality {
+                                    text: transcript.trim().to_string(),
+                                    no_speech_prob: 0.0,
+                                    avg_logprob: 0.0,
+                                    compression_ratio: 0.0,
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                } else {
+                    debug!(
+                        target: "asr",
+                        "Dropping a duplicate final from the superseded stream until its clear is acknowledged"
+                    );
+                }
                 return Ok(None);
             }
             let transcript = protocol::string_field(&event, "transcript").unwrap_or_default();
@@ -1380,6 +1499,7 @@ async fn handle_event(
             }
             state.event = None;
             state.event_started_at = None;
+            state.pending_ready_to_commit = false;
             gate.on_final();
         }
         "error" => {

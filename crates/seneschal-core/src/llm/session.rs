@@ -240,7 +240,19 @@ impl LlmSession {
             && last["role"].as_str() == Some("user")
         {
             let current = last["content"].as_str().unwrap_or("").to_string();
-            last["content"] = serde_json::Value::String(format!("{}{}", current, extra));
+            // Two voice fragments were previously concatenated as
+            // "hola.qué hora". Keep the fragments separated without adding a
+            // double space when one side already provides it.
+            let separator = if current.ends_with(char::is_whitespace)
+                || extra.starts_with(char::is_whitespace)
+                || current.is_empty()
+                || extra.is_empty()
+            {
+                ""
+            } else {
+                " "
+            };
+            last["content"] = serde_json::Value::String(format!("{current}{separator}{extra}"));
             self.cached_formatted_history = None;
             return true;
         }
@@ -680,6 +692,17 @@ mod tests {
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.messages[0]["content"].as_str(), Some("foo bar"));
         assert!(s.is_user_message_pending);
+    }
+
+    #[test]
+    fn update_last_user_turn_adds_a_separator_between_fragments() {
+        let mut s = LlmSession::new("sys");
+        s.add_user_turn("hola, ¿cómo estás hoy?");
+        assert!(s.update_last_user_turn("qué hora es"));
+        assert_eq!(
+            s.messages[0]["content"].as_str(),
+            Some("hola, ¿cómo estás hoy? qué hora es")
+        );
     }
 
     #[test]

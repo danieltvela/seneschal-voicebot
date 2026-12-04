@@ -20,6 +20,19 @@
 //! are diagnostics and have no representation here, so they can never become
 //! LLM, tool or TTS input.
 
+use std::collections::VecDeque;
+
+/// Bound on superseded legacy turns that are still waiting for their final.
+///
+/// A final is expected to arrive within the provider's final timeout, so this
+/// many simultaneously open turns is already pathological. The bound exists
+/// only to keep a broken provider from growing memory without limit; it is not
+/// a normal discard path.
+const MAX_SUPERSEDED_TURNS: usize = 16;
+
+/// Bound on remembered dispatched segment ids (duplicate detection).
+const MAX_DELIVERED_SEGMENTS: usize = 64;
+
 /// Assembly policy. `Legacy` is the production default in #43; `AgentOwned` is
 /// compiled production code but is only exercised by scripted decisions until
 /// #44 supplies a detector-driven policy.
@@ -199,10 +212,17 @@ struct PendingTurn {
 pub struct TurnAssembler {
     mode: TurnAssemblyMode,
     next_logical_id: u64,
-    /// Only the current turn is retained. Pending decisions are not stored; a
-    /// decision for a non-current turn is simply ignored, so a late decision
-    /// cannot resurrect an old turn.
+    /// The turn currently receiving segments.
     pending: Option<PendingTurn>,
+    /// Legacy turns superseded by a newer onset whose authoritative final has
+    /// not arrived yet. They are not invalidated: a final from any of them is
+    /// still user speech and must be delivered exactly once. Agent-owned mode
+    /// never uses this queue (continuations belong to the same pending turn).
+    superseded: VecDeque<PendingTurn>,
+    /// Recently dispatched segment ids, used to ignore duplicate finals while
+    /// still allowing a late final without a matching pending turn to be
+    /// adopted instead of silently dropped.
+    delivered: VecDeque<u64>,
 }
 
 impl Default for TurnAssembler {
@@ -217,6 +237,8 @@ impl TurnAssembler {
             mode,
             next_logical_id: 1,
             pending: None,
+            superseded: VecDeque::new(),
+            delivered: VecDeque::new(),
         }
     }
 
@@ -237,6 +259,8 @@ impl TurnAssembler {
     pub fn set_mode(&mut self, mode: TurnAssemblyMode) {
         self.mode = mode;
         self.pending = None;
+        self.superseded.clear();
+        self.delivered.clear();
     }
 
     /// Allocate a logical turn ID.
@@ -265,7 +289,23 @@ impl TurnAssembler {
     ///   dispatch, or with no pending turn starts a fresh turn.
     pub fn on_start(&mut self, segment_seq: u64) -> LogicalTurnId {
         match self.mode {
-            TurnAssemblyMode::Legacy => self.start_turn(segment_seq),
+            TurnAssemblyMode::Legacy => {
+                // A duplicate start for a segment we already track must not
+                // invalidate it or allocate a second logical turn.
+                if self.owns_segment(segment_seq) {
+                    return self
+                        .turn_id_for(segment_seq)
+                        .expect("owns_segment just found the turn");
+                }
+                // A new onset opens a new legacy turn, but the previous turn is
+                // NOT invalidated while its authoritative final is missing:
+                // user speech already delivered to the provider remains data
+                // that must reach the pipeline exactly once.
+                if let Some(previous) = self.pending.take() {
+                    self.push_superseded(previous);
+                }
+                self.start_turn(segment_seq)
+            }
             TurnAssemblyMode::AgentOwned => {
                 if let Some(pending) = self.pending.as_mut() {
                     if pending.state == TurnState::Open {
@@ -290,36 +330,89 @@ impl TurnAssembler {
     /// agent-owned mode the final is buffered until [`Self::decide`] completes
     /// the turn.
     pub fn on_final(&mut self, segment_seq: u64, speech: SegmentSpeech) -> Option<AssembledTurn> {
-        let mode = self.mode;
+        let final_state = if speech.text.trim().is_empty() {
+            SegmentFinal::Empty
+        } else {
+            SegmentFinal::Text(speech)
+        };
+
+        // The current turn owns the segment: apply and dispatch it immediately
+        // in legacy mode, or buffer it until an explicit decision in
+        // agent-owned mode.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.segments.iter().any(|s| s.seq == segment_seq))
         {
-            let pending = self.pending.as_mut()?;
-            let segment = pending.segments.iter_mut().find(|s| s.seq == segment_seq)?;
-            if segment.has_disposition() {
-                // Duplicate/late final: idempotent, never replaces the first
-                // authoritative snapshot.
-                return None;
+            {
+                let pending = self
+                    .pending
+                    .as_mut()
+                    .expect("the pending turn was just checked");
+                let segment = pending
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.seq == segment_seq)
+                    .expect("the segment was just checked");
+                if segment.has_disposition() {
+                    // Duplicate/late final: idempotent, never replaces the
+                    // first authoritative snapshot.
+                    return None;
+                }
+                segment.final_state = final_state;
             }
-            segment.final_state = if speech.text.trim().is_empty() {
-                SegmentFinal::Empty
-            } else {
-                SegmentFinal::Text(speech)
+            return match self.mode {
+                TurnAssemblyMode::Legacy => self.try_dispatch(),
+                TurnAssemblyMode::AgentOwned => {
+                    if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.state == TurnState::Closing)
+                    {
+                        self.try_dispatch()
+                    } else {
+                        None
+                    }
+                }
             };
         }
 
-        match mode {
-            TurnAssemblyMode::Legacy => self.try_dispatch(),
-            TurnAssemblyMode::AgentOwned => {
-                if self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.state == TurnState::Closing)
-                {
-                    self.try_dispatch()
-                } else {
-                    None
-                }
+        // A superseded legacy turn: the segment is old, but its authoritative
+        // final is still user speech. Deliver it exactly once instead of
+        // dropping it as stale.
+        if self.mode == TurnAssemblyMode::Legacy {
+            let index = self.superseded.iter().position(|pending| {
+                pending
+                    .segments
+                    .iter()
+                    .any(|segment| segment.seq == segment_seq)
+            });
+            let Some(index) = index else {
+                return None;
+            };
+            let mut pending = self
+                .superseded
+                .remove(index)
+                .expect("the superseded turn index was just found");
+            let segment = pending
+                .segments
+                .iter_mut()
+                .find(|segment| segment.seq == segment_seq)
+                .expect("the superseded segment was just found");
+            if segment.has_disposition() {
+                self.superseded.insert(index, pending);
+                return None;
             }
+            segment.final_state = final_state;
+            if !pending.segments.iter().all(Segment::has_disposition) {
+                self.superseded.insert(index, pending);
+                return None;
+            }
+            self.mark_delivered(&pending);
+            return assemble_pending(pending, self.mode);
         }
+
+        None
     }
 
     /// Register an abort for a segment that ended without an authoritative
@@ -334,6 +427,9 @@ impl TurnAssembler {
         segment_seq: u64,
         reason: SpeechAbortReason,
     ) -> Option<AssembledTurn> {
+        if self.mode == TurnAssemblyMode::Legacy {
+            return self.abort_legacy(segment_seq, reason);
+        }
         let mode = self.mode;
         let Some(mut pending) = self.pending.take() else {
             return None;
@@ -385,6 +481,149 @@ impl TurnAssembler {
                 } else {
                     None
                 }
+            }
+        }
+    }
+
+    /// Legacy abort: close only the addressed turn and leave every other
+    /// pending turn untouched.
+    ///
+    /// An unresolved abort (timeout, transport failure, supersession) does not
+    /// mark the segment as delivered, so a final that arrives later can still
+    /// be adopted instead of silently lost. `UnconfirmedOnset` is an empty
+    /// segment and produces no turn.
+    fn abort_legacy(
+        &mut self,
+        segment_seq: u64,
+        reason: SpeechAbortReason,
+    ) -> Option<AssembledTurn> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.segments.iter().any(|s| s.seq == segment_seq))
+        {
+            let mut pending = self.pending.take().expect("the turn was just checked");
+            let index = pending
+                .segments
+                .iter()
+                .position(|s| s.seq == segment_seq)
+                .expect("the segment was just checked");
+            if pending.segments[index].has_disposition() {
+                self.pending = Some(pending);
+                return None;
+            }
+            if reason.is_unresolved() {
+                // Drop only this turn. A later authoritative final will be
+                // adopted by `adopt_final`.
+                return None;
+            }
+            pending.segments[index].final_state = SegmentFinal::Empty;
+            self.pending = Some(pending);
+            return self.try_dispatch();
+        }
+
+        let index = self.superseded.iter().position(|pending| {
+            pending
+                .segments
+                .iter()
+                .any(|segment| segment.seq == segment_seq)
+        });
+        let Some(index) = index else {
+            return None;
+        };
+        let mut pending = self
+            .superseded
+            .remove(index)
+            .expect("the superseded turn index was just found");
+        let segment = pending
+            .segments
+            .iter_mut()
+            .find(|segment| segment.seq == segment_seq)
+            .expect("the superseded segment was just found");
+        if segment.has_disposition() {
+            self.superseded.insert(index, pending);
+            return None;
+        }
+        if reason.is_unresolved() {
+            return None;
+        }
+        segment.final_state = SegmentFinal::Empty;
+        if !pending.segments.iter().all(Segment::has_disposition) {
+            self.superseded.insert(index, pending);
+            return None;
+        }
+        self.mark_delivered(&pending);
+        assemble_pending(pending, TurnAssemblyMode::Legacy)
+    }
+
+    /// Adopt an authoritative final that no pending turn owns (for example a
+    /// late final after an abort). This is a recovery path: user text is never
+    /// dropped merely because its identity was superseded.
+    pub fn adopt_final(
+        &mut self,
+        segment_seq: u64,
+        speech: SegmentSpeech,
+    ) -> Option<AssembledTurn> {
+        if speech.text.trim().is_empty() || self.was_delivered(segment_seq) {
+            return None;
+        }
+        self.remember_delivered(segment_seq);
+        Some(AssembledTurn {
+            logical_turn_id: self.allocate(),
+            text: speech.text.trim().to_string(),
+            is_main_speaker: speech.is_main_speaker,
+            speaker_label: speech.speaker_label,
+            mode: self.mode,
+        })
+    }
+
+    /// True when this segment was already delivered to the LLM.
+    pub fn was_delivered(&self, segment_seq: u64) -> bool {
+        self.delivered.iter().any(|seq| *seq == segment_seq)
+    }
+
+    /// Logical turn that currently registers the segment, if any.
+    fn turn_id_for(&self, segment_seq: u64) -> Option<LogicalTurnId> {
+        if let Some(pending) = &self.pending
+            && pending.segments.iter().any(|s| s.seq == segment_seq)
+        {
+            return Some(pending.id);
+        }
+        self.superseded
+            .iter()
+            .find(|pending| pending.segments.iter().any(|s| s.seq == segment_seq))
+            .map(|pending| pending.id)
+    }
+
+    fn push_superseded(&mut self, pending: PendingTurn) {
+        self.superseded.push_back(pending);
+        while self.superseded.len() > MAX_SUPERSEDED_TURNS {
+            // A broken provider that never produces finals must not grow memory
+            // forever. This is an explicit last-resort fault, not a normal path.
+            if let Some(dropped) = self.superseded.pop_front() {
+                tracing::error!(
+                    target: "pipeline",
+                    turn = dropped.id.0,
+                    "Superseded-turn queue overflow: dropping an undispatched turn"
+                );
+            }
+        }
+    }
+
+    fn remember_delivered(&mut self, segment_seq: u64) {
+        if self.delivered.contains(&segment_seq) {
+            return;
+        }
+        self.delivered.push_back(segment_seq);
+        while self.delivered.len() > MAX_DELIVERED_SEGMENTS {
+            self.delivered.pop_front();
+        }
+    }
+
+    fn mark_delivered(&mut self, pending: &PendingTurn) {
+        for segment in &pending.segments {
+            if segment.has_disposition() {
+                self.remember_delivered(segment.seq);
             }
         }
     }
@@ -442,6 +681,7 @@ impl TurnAssembler {
     /// reset). Dispatched turns are already gone.
     pub fn invalidate(&mut self) {
         self.pending = None;
+        self.superseded.clear();
     }
 
     /// True while a logical turn is being assembled and not yet dispatched.
@@ -454,18 +694,29 @@ impl TurnAssembler {
         self.pending.as_ref().map(|p| p.id)
     }
 
-    /// True when the segment is registered to the current pending turn.
+    /// True when the segment is registered to the current or a superseded turn.
     pub fn owns_segment(&self, segment_seq: u64) -> bool {
         self.pending
             .as_ref()
             .is_some_and(|p| p.segments.iter().any(|s| s.seq == segment_seq))
+            || self.superseded.iter().any(|pending| {
+                pending
+                    .segments
+                    .iter()
+                    .any(|segment| segment.seq == segment_seq)
+            })
     }
 
     /// True when the segment already has an authoritative disposition.
     pub fn segment_has_final(&self, segment_seq: u64) -> bool {
-        self.pending
-            .as_ref()
-            .and_then(|p| p.segments.iter().find(|s| s.seq == segment_seq))
+        if let Some(pending) = &self.pending
+            && let Some(segment) = pending.segments.iter().find(|s| s.seq == segment_seq)
+        {
+            return segment.has_disposition();
+        }
+        self.superseded
+            .iter()
+            .find_map(|pending| pending.segments.iter().find(|s| s.seq == segment_seq))
             .is_some_and(Segment::has_disposition)
     }
 
@@ -477,49 +728,55 @@ impl TurnAssembler {
             self.pending = Some(pending);
             return None;
         }
+        self.mark_delivered(&pending);
+        assemble_pending(pending, self.mode)
+    }
+}
 
-        let mut texts: Vec<(&str, bool, &str)> = Vec::new();
-        for segment in &pending.segments {
-            if let SegmentFinal::Text(speech) = &segment.final_state {
-                let trimmed = speech.text.trim();
-                if !trimmed.is_empty() {
-                    texts.push((
-                        trimmed,
-                        speech.is_main_speaker,
-                        speech.speaker_label.as_str(),
-                    ));
-                }
+/// Build the dispatchable turn for a pending assembly, joining segment texts in
+/// acoustic-start order and refusing incompatible speaker identities.
+fn assemble_pending(pending: PendingTurn, mode: TurnAssemblyMode) -> Option<AssembledTurn> {
+    let mut texts: Vec<(&str, bool, &str)> = Vec::new();
+    for segment in &pending.segments {
+        if let SegmentFinal::Text(speech) = &segment.final_state {
+            let trimmed = speech.text.trim();
+            if !trimmed.is_empty() {
+                texts.push((
+                    trimmed,
+                    speech.is_main_speaker,
+                    speech.speaker_label.as_str(),
+                ));
             }
         }
-
-        if texts.is_empty() {
-            // An all-empty logical turn produces no frame; the turn is closed.
-            return None;
-        }
-
-        // Merge only compatible speaker identities. A speaker change faults the
-        // assembly instead of mixing voices.
-        let (_, is_main_speaker, speaker_label) = texts[0];
-        if texts
-            .iter()
-            .any(|(_, main, label)| *main != is_main_speaker || *label != speaker_label)
-        {
-            return None;
-        }
-
-        let text = texts
-            .iter()
-            .map(|(text, _, _)| *text)
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(AssembledTurn {
-            logical_turn_id: pending.id,
-            text,
-            is_main_speaker,
-            speaker_label: speaker_label.to_string(),
-            mode: self.mode,
-        })
     }
+
+    if texts.is_empty() {
+        // An all-empty logical turn produces no frame; the turn is closed.
+        return None;
+    }
+
+    // Merge only compatible speaker identities. A speaker change faults the
+    // assembly instead of mixing voices.
+    let (_, is_main_speaker, speaker_label) = texts[0];
+    if texts
+        .iter()
+        .any(|(_, main, label)| *main != is_main_speaker || *label != speaker_label)
+    {
+        return None;
+    }
+
+    let text = texts
+        .iter()
+        .map(|(text, _, _)| *text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(AssembledTurn {
+        logical_turn_id: pending.id,
+        text,
+        is_main_speaker,
+        speaker_label: speaker_label.to_string(),
+        mode,
+    })
 }
 
 #[cfg(test)]
@@ -554,20 +811,60 @@ mod tests {
     }
 
     #[test]
-    fn legacy_new_onset_invalidates_pending_previous_segment() {
+    fn legacy_new_onset_keeps_the_previous_turn_until_its_final_arrives() {
         let mut a = TurnAssembler::legacy();
         let first = a.on_start(1);
         let second = a.on_start(2);
         assert_ne!(first, second);
-        assert_eq!(
-            a.on_final(1, speech("vieja")),
-            None,
-            "stale final must be rejected"
-        );
-        let turn = a
+
+        let old = a
+            .on_final(1, speech("vieja"))
+            .expect("the superseded final is still user speech");
+        assert_eq!(old.logical_turn_id, first);
+        assert_eq!(old.text, "vieja");
+
+        let new = a
             .on_final(2, speech("nueva"))
             .expect("active final dispatches");
-        assert_eq!(turn.logical_turn_id, LogicalTurnId(2));
+        assert_eq!(new.logical_turn_id, second);
+        assert_eq!(new.text, "nueva");
+        assert!(!a.owns_segment(1));
+        assert!(!a.owns_segment(2));
+    }
+
+    #[test]
+    fn legacy_duplicate_final_is_ignored_after_dispatch() {
+        let mut a = TurnAssembler::legacy();
+        let _ = a.on_start(1);
+        let turn = a.on_final(1, speech("uno")).expect("dispatch");
+        assert_eq!(turn.text, "uno");
+        assert_eq!(a.on_final(1, speech("duplicado")), None);
+        assert!(a.was_delivered(1));
+    }
+
+    #[test]
+    fn legacy_late_final_after_unresolved_abort_can_be_adopted() {
+        let mut a = TurnAssembler::legacy();
+        let _ = a.on_start(1);
+        assert_eq!(a.on_abort(1, SpeechAbortReason::FinalTimeout), None);
+        assert!(!a.owns_segment(1));
+        let turn = a
+            .adopt_final(1, speech("tarde pero válida"))
+            .expect("a late final is never dropped");
+        assert_eq!(turn.text, "tarde pero válida");
+        assert!(a.was_delivered(1));
+        assert_eq!(a.adopt_final(1, speech("otra vez")), None);
+    }
+
+    #[test]
+    fn legacy_abort_of_old_segment_does_not_touch_the_new_turn() {
+        let mut a = TurnAssembler::legacy();
+        let _ = a.on_start(1);
+        let new = a.on_start(2);
+        assert_eq!(a.on_abort(1, SpeechAbortReason::TransportFailure), None);
+        assert!(a.owns_segment(2));
+        let turn = a.on_final(2, speech("nueva")).expect("new turn survives");
+        assert_eq!(turn.logical_turn_id, new);
         assert_eq!(turn.text, "nueva");
     }
 

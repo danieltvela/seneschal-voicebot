@@ -155,8 +155,10 @@ Key components:
   covering all speech is reused as the final text. `STT_LIVE_ENABLED=0`
   restores the historical batch-at-close behavior.
 - **`AudioEvents`** (`src/audio_events.rs`) — pipeline-side handler: barge-in
-  on SpeechStart, stale-`SpeechEnd` drop by `segment_seq`, NoSpeechGate,
-  speaker verification, ambient/wake-word gating, `TranscriptReady` hand-off.
+  on SpeechStart, durable delivery of every authoritative `SpeechEnd` by
+  `segment_seq` (a superseded final is delivered under its own turn, a
+  duplicate is ignored), NoSpeechGate, speaker verification, ambient/wake-word
+  gating, `TranscriptReady` hand-off.
 
 ## Ambient Context Buffer
 

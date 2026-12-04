@@ -77,7 +77,7 @@ Mono-user voice AI chatbot in Rust. Streaming STT→LLM→TTS pipeline, single p
 
 ```
 Microphone → AudioCapture (CPAL) → Nemotron ASR WebSocket (`crates/asr`,
-server-side VAD endpointing)
+client `commit` endpointing)
 → LLM client (OpenAI-compatible /v1/chat/completions, streaming SSE)
 → SentenceSplitter (buffer until punctuation boundary)
 → TTS (macOS AVSpeechSynthesizer or Kokoro ONNX)

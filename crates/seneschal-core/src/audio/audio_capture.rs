@@ -5,7 +5,7 @@ use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::{info, trace, warn};
+use tracing::{error, info, trace};
 
 /// Raw audio data from the microphone
 #[derive(Debug, Clone)]
@@ -458,9 +458,16 @@ impl AudioCapture {
                 channels,
             };
 
-            // Non-blocking send - drop chunk if channel is full
+            // Non-blocking send: the channel is full, so this chunk cannot be
+            // delivered. Treat it as an explicit audio loss (not a debug note):
+            // a silently dropped chunk can cut the first or last words of an
+            // utterance.
             if let Err(e) = tx.try_send(chunk) {
-                warn!(target: "audio", "Failed to send audio chunk: {}", e);
+                error!(
+                    target: "audio",
+                    samples = total_samples_needed,
+                    "Audio capture chunk dropped (channel full): {e}"
+                );
             } else {
                 trace!(target: "audio", "Sent audio chunk with {} samples", total_samples_needed);
             }

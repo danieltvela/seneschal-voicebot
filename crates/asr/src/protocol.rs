@@ -44,6 +44,16 @@ pub fn clear() -> String {
     json!({ "type": "input_audio_buffer.clear" }).to_string()
 }
 
+/// Finalize the audio streamed so far as one utterance.
+///
+/// The service returns an authoritative `.completed` covering every sample
+/// received before this frame. The client uses it as its end-of-utterance
+/// signal so the server VAD cannot cut a sentence early or starve waiting for
+/// trailing silence.
+pub fn commit() -> String {
+    json!({ "type": "input_audio_buffer.commit" }).to_string()
+}
+
 /// Parse one text frame as a JSON object.
 pub fn parse_event(text: &str) -> Result<Value> {
     let value: Value =
@@ -94,6 +104,12 @@ pub fn error_message(event: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_finalizes_the_utterance() {
+        let event: Value = serde_json::from_str(&commit()).unwrap();
+        assert_eq!(event["type"], "input_audio_buffer.commit");
+    }
 
     #[test]
     fn session_update_carries_punctuation_and_endpointing() {

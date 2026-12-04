@@ -17,9 +17,16 @@ persistent WebSocket to NeMo-Speech.cpp
 (`/v1/audio/transcriptions/realtime`), sends PCM16LE mono, and maps server
 events to the same `SpeechEvent` stream:
 
-- VAD-driven **endpointing** runs in the server. `VAD_SILENCE_MS` is sent as
-  `endpointing_ms`. A `.completed` emits `SpeechEnd`; multiple endpointing
-  finals reuse the same connection.
+- **End-of-utterance is client-owned.** The local `UtteranceGate` measures the
+  trailing silence (`STT_HOLD_MS`, never shorter than `VAD_SILENCE_MS + 300`)
+  and sends `input_audio_buffer.commit`. The server returns an authoritative
+  `.completed` covering every sample received before the commit. Server-side
+  VAD endpointing is disabled (`docker/nemotron-asr/asr.yaml`) and the session
+  update still sends a large `endpointing_ms` as a compatibility guard: two
+  independent VADs used to disagree on the speech offset and cut sentences.
+- A `.completed` emits `SpeechEnd`; after each final the client resets the
+  stream on the trailing edge (`clear`/next onset), never immediately before
+  replaying a new onset.
 - The Nemotron chunk is configured server-side with
   `NEMO_SPEECH_ASR_STREAMING_RNNT_RIGHT_CONTEXT` (`1` = the 160 ms default).
 - Punctuation and capitalization are native to Nemotron 3.5; the client sends
@@ -61,20 +68,22 @@ events to the same `SpeechEvent` stream:
   logs a warning and uses the explicit amplitude fallback
   (`STT_ONSET_PEAK` / `STT_ONSET_END_PEAK` on 100 ms chunks). A silent fallback
   is forbidden: a missing model must not look like a fixed onset.
-- The hold window is also detector-driven: while a turn is open, probes below
-  the end threshold accumulate silence and `STT_HOLD_MS` stops the feed so the
-  service can endpoint. Low-level noise below the start threshold never opens
-  a stream, so the old clear/reset storm cannot recur.
-- A resumed onset during the hold window emits one new `SpeechStart`
+- The commit window is detector-driven: while a turn is open, probes below the
+  end threshold accumulate silence; at `STT_HOLD_MS` the client sends
+  `input_audio_buffer.commit` and stops feeding until the authoritative final.
+  Low-level noise below the start threshold never opens a stream, so the old
+  clear/reset storm cannot recur.
+- A resumed onset during the commit window emits one new `SpeechStart`
   immediately but **does not reset the old transport**. Its audio is buffered
-  (bounded) while the previous final is in flight. When that final arrives it
-  is emitted with the *old* transport sequence (legacy assembly drops it as
-  stale; a registered agent-owned continuation may accept it), and only then is
-  the stream reset, the pending sequence promoted and its real audio replayed
-  (pre-roll + onset). `STT_FINAL_TIMEOUT_MS` bounds the wait; on timeout the old
-  transport is aborted with typed `SpeechAborted { reason: FinalTimeout }`, the
-  pending onset is promoted and late old-epoch transcripts are rejected until
-  `input_audio_buffer.cleared`.
+  (bounded, and accumulated across repeated resumes) while the previous final
+  is in flight. When that final arrives it is emitted with the *old* transport
+  sequence; the legacy assembler retains and delivers it under its own logical
+  turn instead of dropping it. Only then is the stream reset, the pending
+  sequence promoted, its real audio replayed (pre-roll + onset) and, if it was
+  already silent, committed. `STT_FINAL_TIMEOUT_MS` bounds the wait; on timeout
+  the old transport is aborted with typed `SpeechAborted { reason: FinalTimeout }`,
+  the pending onset is promoted, and a late old final is adopted as its own
+  turn rather than silently lost.
 - The local `NoSpeechGate` still rejects empty finals. Nemotron does not
   expose Whisper's `no_speech_prob`/`avg_logprob`, so those metrics are
   neutral.
@@ -106,9 +115,11 @@ is faulted instead of waiting forever on a missing final.
 
 Assembly modes:
 
-- **Legacy** is the production default. Every onset starts a new logical turn
-  and invalidates an undispatched previous turn; each accepted active final
-  dispatches immediately. This reproduces the historical one-segment behavior.
+- **Legacy** is the production default. Every onset starts a new logical turn;
+  a superseded turn is retained until its authoritative final arrives and then
+  dispatches immediately (or is adopted if an abort had removed it). Each
+  accepted final still represents one dispatched turn, reproducing the
+  historical one-segment behavior without discarding user text.
 - **AgentOwned** was introduced in #43 but is not activated by a user-facing
   flag; #44 owns detector-driven activation. A renewed onset while the turn is
   open continues the same logical turn. Dispatch requires an explicit
@@ -157,9 +168,11 @@ service with leading silence before a fixed phrase (0–19 s: full transcript;
 The transport must therefore reset the session for every utterance
 (`input_audio_buffer.clear`) and replay real audio (`STT_PREROLL_MS`), the same
 onset-preservation rule P4 applies to the segmenters. Audio outside an
-utterance is withheld: while idle only the pre-roll ring is kept, and after
-`STT_HOLD_MS` of trailing silence the client stops feeding so the server can
-endpoint on the audio it already has.
+utterance is withheld: while idle only the pre-roll ring is kept. When the
+local gate reaches `STT_HOLD_MS` of trailing silence it sends
+`input_audio_buffer.commit`; the server final covers every sample received
+before the commit, so the client never has to hope that a second VAD agrees on
+the speech offset.
 
 A resumed onset inside the hold window is the delicate case: the previous
 final may still be in flight, so the client must **not** reset the transport
@@ -167,14 +180,17 @@ yet (a `clear` would discard the audio being endpointed, and assigning the new
 acoustic segment as the decoder's turn could stamp old text with the new
 sequence). The new `SpeechStart` is emitted immediately with its own
 `event_seq`; the audio is buffered with bounded capacity; the old final is
-emitted with the old `transport_seq`. In legacy assembly it is dropped as
-stale; a registered agent-owned continuation may accept it because segment
-ownership (not the active seq) authorizes it. Then the stream resets, the
-pending `event_seq` becomes the new `transport_seq`, and the buffered audio is
-replayed. `STT_FINAL_TIMEOUT_MS` bounds the wait and the same rule applies on
-timeout/reconnect: late finals from the abandoned epoch are discarded until the
-clear acknowledgement, and the timeout emits `SpeechAborted
-{ reason: FinalTimeout }` rather than a synthetic authoritative empty final.
+emitted with the old `transport_seq`. Legacy assembly keeps that superseded
+turn and delivers its final under its own logical ID; a registered agent-owned
+continuation may accept it because segment ownership (not the active seq)
+authorizes it. Repeated resumes append to the same pending buffer instead of
+replacing it. Then the stream resets, the pending `event_seq` becomes the new
+`transport_seq`, the buffered audio is replayed, and the promoted segment is
+committed if it had already reached its silence window. `STT_FINAL_TIMEOUT_MS`
+bounds the wait; on timeout the timeout emits `SpeechAborted { reason:
+FinalTimeout }` rather than a synthetic authoritative empty final, and a late
+final from the abandoned epoch is still delivered under its own sequence when
+it arrives before the clear acknowledgement.
 
 A pending old final now also arms the clear-ack guard for the normal
 hold/resume clear+replay path: a late old delta is rejected until
@@ -188,8 +204,25 @@ final, clear-ack before new-transport deltas, replay integrity, late-final
 rejection, timeout recovery with `expect_abort`, snapshot rewrites and typed
 revision identity), the provider unit tests
 (`transport_failure_aborts_the_open_turn_with_typed_provenance`) and the live
-`onset_survives_repeated_turns_after_long_silences` audit: three turns preceded
+`stt_nemotron_onset_survives_repeated_turns_after_long_silences` audit: three turns preceded
 by 20 s of silence must each contain the onset.*
+
+### Final durability in legacy mode
+
+Legacy assembly still means one acoustic segment = one dispatched turn, but it
+no longer means “new onset invalidates the previous final”. `TurnAssembler`
+keeps superseded turns until their final (or typed abort) arrives, and
+`AudioEvents::handle_legacy_final` delivers every authoritative final exactly
+once, in acoustic order. A final that lost its pending turn (late after a
+timeout) is adopted as its own turn. Duplicate finals are idempotent. The LLM
+task already appends consecutive legacy user fragments while the user message is
+pending, with a separator between them.
+
+*Locked by `legacy_new_onset_keeps_the_previous_turn_until_its_final_arrives`,
+`legacy_late_final_after_unresolved_abort_can_be_adopted`,
+`late_speech_end_after_new_speechstart_is_delivered`,
+`legacy_trace_start_end_start_late_end`, and the live
+`stt_nemotron_commit_preserves_both_phrases` audit.*
 
 ### Partial shadow diagnostics
 
@@ -272,15 +305,19 @@ Subscribers cancel the **LLM request in flight** (including one just sent and on
 already streaming), the **SentenceSplitter**, and **TTS — both the queued
 sentences and the audio currently playing**; the background filler tone is
 stopped too. The **STT/VAD pipeline is never cancelled**: the utterance that
-just started keeps accumulating and its live transcription keeps running. A
-`SpeechEnd` whose `segment_seq` is not registered to the current logical turn is
-**stale** and is dropped: a transcript from a superseded utterance never reaches
-the LLM. In legacy mode a newer onset invalidates the previous undispatched
-turn, so the old final is rejected. In agent-owned mode a final for a segment
-registered to the still-open logical turn is accepted even after a renewed
-onset; the final that belongs to a genuinely new turn still cannot inherit it.
-Consequence (legacy default): if the user chains phrases faster than the final
-decode, the previous phrase is cancelled — by design, uniform across providers.
+just started keeps accumulating and its live transcription keeps running.
+
+A `SpeechEnd` whose `segment_seq` is no longer active is **not stale data**:
+only its identity is old. The text is still user speech and must be delivered
+exactly once. In legacy mode a superseded turn is retained until its final
+arrives and then dispatched under its own logical ID (or adopted if an abort
+had already removed it); a new onset never invalidates an undispatched final.
+In agent-owned mode a final for a segment registered to the still-open logical
+turn is accepted even after a renewed onset; the final that belongs to a
+genuinely new turn still cannot inherit it. A final that was already delivered
+is idempotently ignored. Consequence: if the user chains phrases faster than the
+final decode, both phrases reach the LLM (the legacy path appends the second
+pending user message; the agent-owned path merges them).
 
 **Deep-worker carve-out:** once a `run_deep_task` delegation has been dispatched
 it is detached by design and keeps running across the interruption (the worker
@@ -288,14 +325,14 @@ engine never subscribes to `barge_in_tx`); only a launch still pending at
 barge-in is skipped.
 
 *Locked by `speechstart_fires_barge_in_and_opens_epoch` and
-`stale_speech_end_is_dropped_after_new_speechstart` (unit, mock provider),
+`late_speech_end_after_new_speechstart_is_delivered` (unit, mock provider),
 `barge_in_cancels_during_synthesis_and_drops_queue` (tts unit), and two strict
 end-to-end contracts that enter through `AudioEvents::handle(SpeechStart)` with
 no models or audio device: `e2e_barge_in_before_first_byte_cancels_llm` (pending
 HTTP request cancelled, one clean new turn) and
 `e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean` (active stream
-producer dropped, queued TTS sentence discarded, splitter reset, stale
-`SpeechEnd` rejected, clean recovery). The legacy `barge_in_*` e2e scenarios
+producer dropped, queued TTS sentence discarded, splitter reset, duplicate
+`SpeechEnd` ignored, clean recovery). The legacy `barge_in_*` e2e scenarios
 inject the broadcast directly and are not contract proof.
 `e2e_deep_worker_survives_barge_in` locks the carve-out.*
 
@@ -380,18 +417,18 @@ properties. *Locked by the shared unit tests plus the audits running through
 | `VAD_CONFIRM_PROBES` | 2 | Speech decisions required within the sliding N+1 window before the segment **confirms** (live decoding + close). `SpeechStart`/barge-in fire on the first speech probe, not here. |
 | `VAD_PREROLL_MS` | 300 | Real-audio pre-roll prepended to confirmed segments. |
 | `VAD_POST_ROLL_MS` | 200 | Grace before closing after the silence timeout. |
-| `VAD_SILENCE_MS` | 300 | Silence that closes the segment. |
+| `VAD_SILENCE_MS` | 300 | Legacy in-process providers: silence that closes the segment. Nemotron uses it only as the floor of `STT_HOLD_MS`. |
 | `STT_LIVE_ENABLED` | 1 | Live partial transcription during speech. |
 | `STT_LIVE_INTERVAL_MS` | 1000 | Min new audio between partial decodes. |
 | `STT_LIVE_WINDOW_MS` | 15000 | Max audio length per partial decode (tail beyond). |
 | `STT_GATE_ENABLED` | 1 | Nemotron transport: per-utterance stream reset + speech gating (N1). `0` streams continuously and loses onsets after ~20 s. |
 | `STT_PREROLL_MS` | 300 | Nemotron transport: real audio replayed after each stream reset. |
-| `STT_HOLD_MS` | 800 | Nemotron transport: trailing silence still fed after the last speech (`VAD_SILENCE_MS + 300` minimum). |
-| `STT_FINAL_TIMEOUT_MS` | 2500 | Nemotron transport: how long a held turn waits for its endpointing final before the stream is reset and a pending onset promoted. Also bounds the pending replay buffer. |
+| `STT_HOLD_MS` | 800 | Nemotron transport: trailing silence after the last speech before `input_audio_buffer.commit` (`VAD_SILENCE_MS + 300` minimum). |
+| `STT_FINAL_TIMEOUT_MS` | 2500 | Nemotron transport: watchdog for the authoritative final after a commit. A pending onset is promoted on timeout and a late final is adopted, not silently dropped. Also bounds the pending replay buffer (30 s minimum). |
 | `STT_ONSET_PEAK` | 0.02 | Amplitude **fallback only** (`VAD_MODEL` missing or gate disabled): chunk peak that opens an utterance. The provider warns when it uses it. |
 | `STT_ONSET_END_PEAK` | 0.01 | Amplitude fallback only: chunk peak that keeps an utterance open. |
 | `STT_KEEPALIVE_SECS` | 15 | Nemotron transport: idle `clear` keepalive so the socket is not dropped. |
-| `VAD_MODEL` | `models/ggml-silero-vad.bin` | Nemotron onset: Silero model loaded once on CPU. Missing/unloadable ⇒ explicit amplitude fallback with a warning. |
+| `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` | Nemotron onset/commit: Silero model loaded once on CPU. Missing/unloadable ⇒ explicit amplitude fallback with a warning. |
 | `VAD_PROBE_MS` | 200 | Nemotron onset: detector probe window (100 ms oscillates on Silero). |
 | `VAD_START_THRESHOLD` | 0.65 | Nemotron onset: speech probability that emits `SpeechStart`. |
 | `VAD_END_THRESHOLD` | 0.45 | Nemotron onset: probability floor that keeps the turn open. |

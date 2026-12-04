@@ -412,53 +412,55 @@ impl<'a> AudioEvents<'a> {
         segment_seq: u64,
         quality: seneschal_core::stt::TranscriptionQuality,
     ) {
-        // Stale result: a newer SpeechStart (barge-in) opened a different
-        // utterance, so this end belongs to superseded speech. Drop it — its
-        // transcript must never reach the LLM under the new utterance id.
-        if segment_seq != *self.active_segment_seq {
+        // A newer SpeechStart only changes the barge-in/active identity. It does
+        // NOT make the previous segment's authoritative final disappear: that
+        // is user speech and must be delivered exactly once. The assembler
+        // retains superseded legacy turns until their final arrives.
+        let is_active = segment_seq == *self.active_segment_seq;
+        if !is_active
+            && !self.turn_assembler.owns_segment(segment_seq)
+            && !self.turn_assembler.was_delivered(segment_seq)
+        {
             debug!(
                 target: "pipeline",
-                "Stale SpeechEnd (seq {segment_seq}, active {}) — dropped after barge-in",
-                *self.active_segment_seq
+                "SpeechEnd for an unknown segment (seq {segment_seq}) — adopting it as a turn"
             );
-            return;
-        }
-        // A final after the segment was already dispatched/aborted is
-        // genuinely superseded: never dispatch a duplicate turn from it.
-        if !self.turn_assembler.owns_segment(segment_seq) {
-            debug!(
-                target: "pipeline",
-                "SpeechEnd for no-longer-owned segment (seq {segment_seq}) — dropped"
-            );
-            return;
         }
 
-        // Late partials/reports for this segment must not publish, even
-        // when an existing final gate rejects the final itself.
+        // Late partials/reports for this segment must not publish.
         self.partial_gate.on_final(segment_seq);
 
-        // NoSpeechGate: reject non-speech transcriptions
+        // NoSpeechGate: reject non-speech transcriptions. With Nemotron only
+        // empty text is rejected (its quality metrics are neutral).
         if self.no_speech_gate.should_reject(&quality) {
             debug!(target: "nospeechgate", "NoSpeechGate rejected transcription, skipping");
-            *self.t_speech_start = None;
+            if is_active {
+                *self.t_speech_start = None;
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
             self.turn_assembler
                 .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
-            #[cfg(feature = "tui")]
-            self.tui_state(seneschal_tui::events::PipelineState::Idle);
             return;
         }
 
-        let segment_duration_ms = self
-            .t_speech_start
-            .as_ref()
-            .map(|t| t.elapsed().as_millis() as u32)
-            .unwrap_or(0);
+        let segment_duration_ms = if is_active {
+            self.t_speech_start
+                .as_ref()
+                .map(|t| t.elapsed().as_millis() as u32)
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         // Wall-clock duration can be tiny on the short-utterance path
         // (SpeechStart fires at finalize, Apple returns in ~50–200ms).
         // NoSpeechGate already rejected empty/junk; accept non-empty gated
         // text even if wall duration is low.
-        if segment_duration_ms < MIN_SPEECH_DURATION_MS && quality.text.trim().is_empty() {
+        if is_active
+            && segment_duration_ms < MIN_SPEECH_DURATION_MS
+            && quality.text.trim().is_empty()
+        {
             debug!(target: "pipeline", "Too short ({}ms), skipping", segment_duration_ms);
             *self.t_speech_start = None;
             self.turn_assembler
@@ -472,28 +474,41 @@ impl<'a> AudioEvents<'a> {
         if current_commits > *self.last_cleared_commit {
             *self.last_cleared_commit = current_commits;
         }
-        let audio = self
-            .speech_buffer
-            .get_samples_from(*self.speech_buffer_start_offset);
+
+        // Only the active segment's audio belongs to the current ring. A late
+        // final for a superseded segment must not run speaker verification on
+        // the new segment's PCM; fall back to the default identity instead.
+        let audio = if is_active {
+            self.speech_buffer
+                .get_samples_from(*self.speech_buffer_start_offset)
+        } else {
+            Vec::new()
+        };
         let duration_ms = audio.len() as u32 * 1000 / self.source_sample_rate;
 
         info!(target: "pipeline", "Speech: {}ms (segment {}ms)", duration_ms, segment_duration_ms);
 
         let segment_text = quality.text;
 
-        #[cfg(feature = "tui")]
-        self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
+        if is_active {
+            #[cfg(feature = "tui")]
+            self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
 
-        let vad_elapsed = self
-            .t_speech_start
-            .take()
-            .map(|t| t.elapsed().as_millis())
-            .unwrap_or(0);
-        info!(target: "performance", "[+{}ms] VAD end ({}ms speech)", vad_elapsed, duration_ms);
-        *self.t_vad_end.lock().unwrap() = Some(Instant::now());
-        *self.last_speech_at.lock().unwrap() = Instant::now();
+            let vad_elapsed = self
+                .t_speech_start
+                .take()
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            info!(target: "performance", "[+{}ms] VAD end ({}ms speech)", vad_elapsed, duration_ms);
+            *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+            *self.last_speech_at.lock().unwrap() = Instant::now();
+        }
 
-        let (is_main_speaker, speaker_label) = self.verify_speaker(&audio).await;
+        let (is_main_speaker, speaker_label) = if is_active {
+            self.verify_speaker(&audio).await
+        } else {
+            (true, "Usuario".to_string())
+        };
 
         let stt_elapsed_ms = segment_duration_ms as u128;
         info!(
@@ -505,23 +520,40 @@ impl<'a> AudioEvents<'a> {
 
         if segment_text.trim().is_empty() {
             debug!(target: "pipeline", "Empty transcription — skipping");
-            #[cfg(feature = "tui")]
-            self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            if is_active {
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
             self.turn_assembler
                 .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
             return;
         }
 
-        // Feed the authoritative single-segment final to the assembler; legacy
-        // mode dispatches immediately and the returned ID is the logical turn.
-        let assembled = self.turn_assembler.on_final(
-            segment_seq,
-            SegmentSpeech::new(segment_text.clone(), is_main_speaker, speaker_label.clone()),
-        );
-        let logical_turn_id = assembled
-            .as_ref()
-            .map(|turn| turn.logical_turn_id)
-            .unwrap_or_else(|| LogicalTurnId(self.utterance_epoch.load(Ordering::SeqCst)));
+        // Feed the authoritative final to the assembler. Legacy mode
+        // dispatches one segment per turn immediately, including a superseded
+        // segment whose final arrived after a newer onset. If no pending turn
+        // owns the segment (for example a late final after an abort), adopt it
+        // instead of dropping user text.
+        let speech =
+            SegmentSpeech::new(segment_text.clone(), is_main_speaker, speaker_label.clone());
+        let assembled = self
+            .turn_assembler
+            .on_final(segment_seq, speech.clone())
+            .or_else(|| {
+                if self.turn_assembler.was_delivered(segment_seq) {
+                    None
+                } else {
+                    self.turn_assembler.adopt_final(segment_seq, speech)
+                }
+            });
+        let Some(assembled) = assembled else {
+            debug!(
+                target: "pipeline",
+                "Final for segment {segment_seq} was already delivered — duplicate ignored"
+            );
+            return;
+        };
+        let logical_turn_id = assembled.logical_turn_id;
 
         // ── Mode-change side effects (streak, ambient buffer) ──
         self.apply_speaker_side_effects(is_main_speaker, &speaker_label, &segment_text);
@@ -559,7 +591,9 @@ impl<'a> AudioEvents<'a> {
                     debug!(target: "pipeline", "Ambient: main user without wake word — buffered");
                 }
                 #[cfg(feature = "tui")]
-                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                if is_active {
+                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                }
                 return;
             }
         }
@@ -1612,10 +1646,11 @@ mod tests {
         assert_eq!(text, "hola");
     }
 
-    /// P2: a SpeechEnd from a superseded segment (a barge-in opened a newer
-    /// utterance) is dropped — no LLM launch, no stale text.
+    /// A SpeechEnd from a superseded segment (a barge-in opened a newer
+    /// utterance) is still user speech: it must reach the LLM exactly once,
+    /// without clearing the new utterance's timing.
     #[tokio::test]
-    async fn stale_speech_end_is_dropped_after_new_speechstart() {
+    async fn late_speech_end_after_new_speechstart_is_delivered() {
         let mut f = fixture();
         f.ctx
             .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
@@ -1637,17 +1672,69 @@ mod tests {
         // The new utterance is still open: its start time must survive.
         assert!(
             f.ctx.speech_open(),
-            "stale end must not clear the new utterance timing"
+            "a late final must not clear the new utterance timing"
         );
-        assert!(
-            recv_transcript(&mut f.transcript_rx).await.is_none(),
-            "stale transcript must never reach the LLM"
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx)
+                .await
+                .expect("the old final is still user speech"),
+            "vieja"
         );
+
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("nueva"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx)
+                .await
+                .expect("the new final dispatches"),
+            "nueva"
+        );
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn late_final_after_timeout_abort_is_adopted() {
+        let mut f = fixture();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[0.1; 1600])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechAborted {
+                    segment_seq: 1,
+                    reason: SpeechAbortReason::FinalTimeout,
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("tarde pero válida"),
+                },
+                &[0.1; 1600],
+            )
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx)
+                .await
+                .expect("a late final after an abort is still user speech"),
+            "tarde pero válida"
+        );
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
     }
 
     /// Legacy trace equivalence (`Start(1) → End(1) → Start(2) → late End(1)
-    /// → End(2)`): two barge-in epochs, the late old final dropped, and two
-    /// distinct logical turn IDs with exactly their own text.
+    /// → End(2)`): two barge-in epochs, the late old final delivered once, and
+    /// two distinct logical turn IDs with exactly their own text.
     #[tokio::test]
     async fn legacy_trace_start_end_start_late_end() {
         let mut f = fixture();

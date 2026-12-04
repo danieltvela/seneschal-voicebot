@@ -215,13 +215,16 @@ and the diagnostic partial text is corrupted. The build fails clearly if
 upstream drift makes the patch inapplicable: update the patch or pin `REF`
 instead of silently building a degraded server. After rebuilding and restarting
 `nemotron-asr`, the ignored conformance test
-(`ASR_INTEGRATION_WAV=... cargo test -p asr --test service -- --ignored`) fails
-if any partial lacks the snapshot; in normal operation
-`stt_shadow_report.legacy_delta_count` must be `0`.
+(`ASR_INTEGRATION_WAV=... cargo test -p asr --test service -- --ignored`) reports
+a warning if any partial lacks the snapshot; finals are authoritative and
+unaffected. In normal operation `stt_shadow_report.legacy_delta_count` should
+be `0`.
 
-`asr.yaml` enables the provider VAD and VAD-driven endpointing, so
-`nemotron-asr` loads `/models/asr/silero-v6.2.0.gguf` at startup and refuses to
-run without it. If the container restart-loops with
+`asr.yaml` loads the provider VAD but **does not use it for endpointing**:
+Seneschal owns the end of utterance and sends `input_audio_buffer.commit`, so
+the server never cuts a sentence on a VAD disagreement. `nemotron-asr` still
+loads `/models/asr/silero-v6.2.0.gguf` at startup and refuses to run without
+it. If the container restart-loops with
 `configuration validation failed: VAD model file does not exist:
 /models/asr/silero-v6.2.0.gguf`, the VAD GGUF is missing from
 `$NEMOTRON_ASR_MODEL_DIR`: build the converter image
@@ -393,8 +396,10 @@ OPENAI_TTS_SAMPLE_RATE=22050 # NanoCodec rate
 ```
 
 `STT_PROVIDER` remains accepted as legacy configuration but the runtime now
-always uses the Nemotron realtime provider. `VAD_SILENCE_MS` is forwarded as
-the server-side endpointing threshold.
+always uses the Nemotron realtime provider. The client commits each utterance
+(`input_audio_buffer.commit`); the session still sends a large
+`endpointing_ms` as a compatibility guard, so `VAD_SILENCE_MS` is no longer the
+server-side turn authority.
 
 ## Operations
 

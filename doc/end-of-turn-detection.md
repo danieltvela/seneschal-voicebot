@@ -19,6 +19,13 @@ With a single fixed silence threshold these goals trade off directly: lowering t
 
 ## 2. Current mechanism in Seneschal
 
+> **Update (2026-12):** the runtime Nemotron transport no longer uses the
+> server VAD as the end-of-turn authority. The local `UtteranceGate` measures
+> the trailing silence and sends `input_audio_buffer.commit`; server endpointing
+> is disabled. The tables below remain the canonical reference for the legacy
+> in-process providers and for the local commit window. See
+> [stt-contract.md](stt-contract.md) and `doc/env-vars.md`.
+
 The canonical mechanism is specified in [stt-contract.md](stt-contract.md) (P1–P6) and implemented once in the shared `VadSegmenter` (`crates/seneschal-core/src/stt/segmenter.rs`), used by the `whisper`, `parakeet` and `openai` providers alike [S14].
 
 Canonical values (compiled-in fallback defaults, `seneschal.pro.toml:14-30`; all overridable by environment):

@@ -15,12 +15,15 @@ cargo test <test_name> -- --nocapture
 
 The STT/VAD subsystem has a written contract (`doc/stt-contract.md`) and three
 test layers that lock it. The runtime Nemotron transport has deterministic
-tests under `crates/asr` (PCM16 encoding, protocol mapping, gated multi-turn
+tests under `crates/asr` (PCM16 encoding, protocol mapping, client `commit`
 endpointing, reconnect backoff and a fake realtime WebSocket server); the
 optional live-service audit is `cargo test -p asr --test service -- --ignored`
 with `ASR_INTEGRATION_WAV`. Its
-`onset_survives_repeated_turns_after_long_silences` case is the N1 regression:
-three utterances each preceded by 20 s of silence must keep their first words.
+`stt_nemotron_onset_survives_repeated_turns_after_long_silences` case is the
+N1 regression: three utterances each preceded by 20 s of silence must keep
+their first words. `stt_nemotron_commit_preserves_both_phrases` feeds two human
+recordings separated by a 600 ms pause and asserts that both phrases survive
+the commit (split finals are still delivered exactly once).
 
 The local acoustic onset adds two deterministic layers (no model, no service):
 
@@ -45,10 +48,11 @@ The local acoustic onset adds two deterministic layers (no model, no service):
   roundtrip; `e2e_partial_transcript_is_diagnostic_only` (wiremock + mock TTS +
   temp SQLite) proves no partial triggers an LLM request, tool, TTS, DB write or
   turn commit. None need models, services, audio hardware or credentials.
-  The ignored `crates/asr/tests/service.rs` live conformance test additionally
-  fails if the running image omits the non-final `transcript` snapshot
-  (`legacy_delta == true`), so an unpatched server cannot silently pass a
-  rewrite check.
+  The ignored `crates/asr/tests/service.rs` live conformance test reports the
+  non-final `transcript` snapshot as a warning when the running image is
+  unpatched (`legacy_delta == true`); finals remain authoritative, so a
+  diagnostic-only snapshot cannot mask an endpointing regression. The live
+  tests are named `stt_nemotron_*` and therefore run under `make test-stt`.
 
 Playback cancellation is locked by
 `seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`

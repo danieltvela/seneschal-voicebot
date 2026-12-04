@@ -102,7 +102,9 @@ async fn expect_session_update(ws: &mut WebSocketStream<TcpStream>) {
     assert_eq!(update["session"]["sample_rate"], SAMPLE_RATE);
     assert_eq!(update["session"]["automatic_punctuation"], true);
     assert_eq!(update["session"]["language"], "es-ES");
-    assert_eq!(update["session"]["endpointing_ms"], 300);
+    // Production commits each utterance explicitly; server-side endpointing is
+    // pushed far away so it can never cut a sentence mid-thought.
+    assert_eq!(update["session"]["endpointing_ms"], 60_000);
 }
 
 async fn expect_clear(ws: &mut WebSocketStream<TcpStream>) {
@@ -114,6 +116,26 @@ async fn expect_clear(ws: &mut WebSocketStream<TcpStream>) {
         text.contains("input_audio_buffer.clear"),
         "expected the stream reset, got {text}"
     );
+}
+
+async fn expect_commit(ws: &mut WebSocketStream<TcpStream>) {
+    // A 200 ms probe can consume one extra 100 ms chunk after the last
+    // complete probe, so trailing silence may produce a binary frame before
+    // the commit. Skip those; the first text frame must be the commit.
+    loop {
+        match next_frame(ws, Duration::from_secs(2)).await {
+            Some(Message::Binary(_)) => continue,
+            Some(Message::Text(text)) => {
+                let text = text.to_string();
+                assert!(
+                    text.contains("input_audio_buffer.commit"),
+                    "expected the utterance commit, got {text}"
+                );
+                return;
+            }
+            other => panic!("expected input_audio_buffer.commit, got {other:?}"),
+        }
+    }
 }
 
 async fn expect_binary(ws: &mut WebSocketStream<TcpStream>) -> Vec<u8> {
@@ -142,10 +164,11 @@ async fn send_event(ws: &mut WebSocketStream<TcpStream>, event: serde_json::Valu
 }
 
 async fn event(rx: &mut mpsc::Receiver<SpeechEvent>) -> SpeechEvent {
-    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("event must arrive")
-        .expect("event channel stays open")
+        .expect("event channel stays open");
+    event
 }
 
 async fn expect_speech(rx: &mut mpsc::Receiver<SpeechEvent>) -> PartialTranscript {
@@ -525,13 +548,9 @@ async fn trailing_silence_is_held_and_the_next_turn_resets_again() {
             expect_binary(&mut ws).await;
         }
 
-        // The resumed onset is pending: no reset until the old final arrives.
-        assert!(
-            next_frame(&mut ws, Duration::from_millis(250))
-                .await
-                .is_none(),
-            "the client reset the transport before the previous final"
-        );
+        // The 9th silence probe crosses the hold window: the client commits the
+        // streamed utterance instead of trusting the server VAD to endpoint.
+        expect_commit(&mut ws).await;
         send_event(
             &mut ws,
             serde_json::json!({
@@ -543,7 +562,8 @@ async fn trailing_silence_is_held_and_the_next_turn_resets_again() {
         .await;
 
         // Then the next frame must be the clear of the *next* utterance, not
-        // more silence.
+        // more silence. The resumed onset is still streaming (only one speech
+        // chunk), so its commit comes later when it actually falls silent.
         expect_clear(&mut ws).await;
         expect_binary(&mut ws).await;
     });
@@ -600,14 +620,8 @@ async fn resume_during_hold_does_not_clear_before_previous_final() {
         for _ in 0..3 {
             expect_binary(&mut ws).await;
         }
-
-        // The resumed onset must stay pending: no clear/PCM before the final.
-        assert!(
-            next_frame(&mut ws, Duration::from_millis(300))
-                .await
-                .is_none(),
-            "the client reset the transport before the previous final"
-        );
+        // The hold window commits the streamed audio.
+        expect_commit(&mut ws).await;
         resume_seen_rx
             .await
             .expect("the test observed the new onset");
@@ -625,6 +639,9 @@ async fn resume_during_hold_does_not_clear_before_previous_final() {
         // Only now may the old stream be reset and the pending onset replayed.
         expect_clear(&mut ws).await;
         expect_binary(&mut ws).await;
+        // The resumed onset had already reached its hold window before the old
+        // final arrived: the promoted transport is committed after the replay.
+        expect_commit(&mut ws).await;
         // The pending final arms the clear acknowledgement guard; new-transport
         // deltas only become valid after the server confirms the reset.
         send_event(
@@ -680,16 +697,26 @@ async fn resume_during_hold_does_not_clear_before_previous_final() {
     }
     expect_start(&mut event_rx, 1).await;
 
-    // Speech resumes while the previous final is still pending.
+    // Speech resumes while the previous final is still pending, then falls
+    // silent again: the pending segment is commit-ready when promoted.
     provider
         .process_audio(&[0.3; CHUNK], &event_tx)
         .await
         .unwrap();
     expect_start(&mut event_rx, 2).await;
+    for _ in 0..5 {
+        provider
+            .process_audio(&[0.0; CHUNK], &event_tx)
+            .await
+            .unwrap();
+    }
+    // Let the ASR worker consume the queued silence and reach its hold window
+    // before the fake server releases the old final.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     resume_seen_tx.send(()).unwrap();
 
-    // The old final keeps its own sequence; the pipeline drops it as stale and
-    // it must not publish a shadow report for the active segment.
+    // The old final keeps its own sequence; it is still user speech and must
+    // not publish a shadow report for the active segment.
     expect_end(&mut event_rx, 1, "uno.").await;
 
     let partial = expect_speech(&mut event_rx).await;
@@ -729,6 +756,7 @@ async fn pending_onset_is_replayed_after_previous_final() {
         for _ in 0..3 {
             expect_binary(&mut ws).await;
         }
+        expect_commit(&mut ws).await;
         resume_seen_rx
             .await
             .expect("the test observed the new onset");
@@ -743,6 +771,7 @@ async fn pending_onset_is_replayed_after_previous_final() {
         .await;
         expect_clear(&mut ws).await;
         *replay_sink.lock().unwrap() = expect_binary(&mut ws).await;
+        expect_commit(&mut ws).await;
         drain(&mut ws).await;
     });
 
@@ -771,12 +800,20 @@ async fn pending_onset_is_replayed_after_previous_final() {
     }
     expect_start(&mut event_rx, 1).await;
 
-    // The resumed onset chunk carries a distinct amplitude (0.3).
+    // The resumed onset chunk carries a distinct amplitude (0.3), followed by
+    // enough silence to make the pending segment commit-ready.
     provider
         .process_audio(&[0.3; CHUNK], &event_tx)
         .await
         .unwrap();
     expect_start(&mut event_rx, 2).await;
+    for _ in 0..5 {
+        provider
+            .process_audio(&[0.0; CHUNK], &event_tx)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
     resume_seen_tx.send(()).unwrap();
     expect_end(&mut event_rx, 1, "uno.").await;
 
@@ -794,11 +831,11 @@ async fn pending_onset_is_replayed_after_previous_final() {
         samples.len()
     );
     let expected = (0.3 * i16::MAX as f32).round() as i16;
+    // The replay is pre-roll + resumed onset + the silence that made the
+    // pending segment commit-ready. The 0.3 chunk is unique in the replay.
     assert!(
-        samples[samples.len() - CHUNK..]
-            .iter()
-            .all(|sample| (*sample - expected).abs() <= 2),
-        "the resumed onset chunk must be the tail of the replay"
+        samples.iter().any(|sample| (*sample - expected).abs() <= 2),
+        "the resumed onset chunk must be inside the replay"
     );
 }
 
@@ -818,8 +855,9 @@ async fn final_timeout_recovers_without_late_final_contamination() {
         for _ in 0..3 {
             expect_binary(&mut ws).await;
         }
-
-        // The client waits for the final and eventually resets on its own.
+        // The hold window commits; no final arrives, so the recovery timeout
+        // resets the transport on its own.
+        expect_commit(&mut ws).await;
         expect_clear(&mut ws).await;
         // A late final from the abandoned transport arrives before the clear
         // acknowledgement: it must be rejected.
@@ -900,6 +938,9 @@ async fn final_timeout_recovers_without_late_final_contamination() {
         seneschal_core::stt::SpeechAbortReason::FinalTimeout,
     )
     .await;
+    // A late final from the abandoned epoch that still arrives before the clear
+    // acknowledgement is user speech: it is delivered under its own sequence.
+    expect_end(&mut event_rx, 1, "viejo.").await;
 
     // The new transport is the pending one; its partial and final use seq 2.
     assert_eq!(expect_speech(&mut event_rx).await.text, "nuevo");
