@@ -127,6 +127,20 @@ AGENT_PI_REMOTE_DIR=/home/me/projects/example
 | `agent_prompt_stalled` | `Timeout { uncertain: true }`; the caller must not resend blindly. |
 | TUI alternate screen | `agent read` may return only the viewport; long final answers may be truncated. File fallback is a follow-up. |
 
+## Diagnostics
+
+Run the smoke example with `--raw` inside Herdr to print the raw JSON/text for
+`agent list`, `agent get`, `agent read` and `pane read`:
+
+```bash
+cargo run -p seneschal-agents --example herdr_smoke -- --agent pi --kind pi --raw
+```
+
+If Herdr reports `unknown`, the manager still falls back to `pane read` for
+output, but it does not send prompts in that state. This distinguishes a parser
+gap (the pane shows live output) from an agent that failed to start (the pane
+is empty or at a setup screen).
+
 ## Test plan
 
 - Unit tests in `seneschal-agents` with a mock `HerdrRunner`: launch/reuse,

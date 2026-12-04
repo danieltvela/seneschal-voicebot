@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use dashmap::DashMap;
 use serde_json::Value;
-use tracing::info;
+use tracing::{debug, info, warn};
 
 /// Result of a single `herdr` CLI invocation.
 pub type HerdrResult<T> = std::result::Result<T, HerdrError>;
@@ -75,6 +75,16 @@ impl std::error::Error for HerdrError {}
 /// Abstraction over the `herdr` binary so tests can inject a mock.
 pub trait HerdrRunner: Send + Sync {
     fn run(&self, args: &[String]) -> HerdrResult<Value>;
+
+    /// Execute a command whose primary output is text (e.g. `agent read`).
+    ///
+    /// The default implementation assumes the command returned JSON and
+    /// extracts a text field. `ProcessHerdrRunner` overrides this to tolerate
+    /// both raw text and JSON envelopes.
+    fn run_text(&self, args: &[String]) -> HerdrResult<String> {
+        let value = self.run(args)?;
+        Ok(extract_text(&value).unwrap_or_default())
+    }
 }
 
 /// Runs the real `herdr` binary.
@@ -99,10 +109,8 @@ impl ProcessHerdrRunner {
     pub fn new(bin: impl Into<String>) -> Self {
         Self { bin: bin.into() }
     }
-}
 
-impl HerdrRunner for ProcessHerdrRunner {
-    fn run(&self, args: &[String]) -> HerdrResult<Value> {
+    fn exec(&self, args: &[String]) -> HerdrResult<String> {
         let output = Command::new(&self.bin)
             .args(args)
             .output()
@@ -117,15 +125,34 @@ impl HerdrRunner for ProcessHerdrRunner {
             return Err(parse_herdr_error(stderr.trim(), output.status.code()));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.trim().is_empty() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+}
+
+impl HerdrRunner for ProcessHerdrRunner {
+    fn run(&self, args: &[String]) -> HerdrResult<Value> {
+        let stdout = self.exec(args)?;
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(stdout.trim()).map_err(|e| HerdrError {
+        serde_json::from_str(trimmed).map_err(|e| HerdrError {
             code: "invalid_json".to_string(),
             message: format!("invalid herdr JSON: {e}"),
-            raw: stdout.to_string(),
+            raw: stdout,
         })
+    }
+
+    fn run_text(&self, args: &[String]) -> HerdrResult<String> {
+        let stdout = self.exec(args)?;
+        let trimmed = stdout.trim();
+        if !trimmed.is_empty()
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+            && let Some(text) = extract_text(&value)
+        {
+            return Ok(text);
+        }
+        Ok(stdout)
     }
 }
 
@@ -264,6 +291,25 @@ impl HerdrSessionManager {
             ));
         }
 
+        // `agent start` waits for readiness, but some TUI detectors settle a
+        // little later. Give Herdr a short grace period before reporting
+        // `unknown`; pane reads remain available as a fallback.
+        let mut settled = self.status(&name).unwrap_or(HerdrStatus::Unknown);
+        for _ in 0..8 {
+            if settled != HerdrStatus::Unknown {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            settled = self.status(&name).unwrap_or(HerdrStatus::Unknown);
+        }
+        if settled == HerdrStatus::Unknown {
+            warn!(
+                target: "herdr",
+                agent = %name,
+                "Herdr reports unknown state after start; pane reads will be used as fallback"
+            );
+        }
+
         let session = HerdrSession {
             agent_name: name.clone(),
             pane_id,
@@ -291,19 +337,68 @@ impl HerdrSessionManager {
     }
 
     /// Read the most recent unwrapped output from the agent pane.
+    ///
+    /// Falls back to `pane read` when the agent surface returns no text. This
+    /// matters for agents Herdr reports as `unknown`: the pane is still
+    /// readable even when its lifecycle cannot be classified.
     pub fn read(&self, agent_name: &str, lines: usize) -> Result<String> {
         let name = sanitize_agent_name(agent_name);
         let args = vec![
             "agent".to_string(),
             "read".to_string(),
-            name,
+            name.clone(),
             "--source".to_string(),
             "recent-unwrapped".to_string(),
             "--lines".to_string(),
             lines.max(1).to_string(),
         ];
-        let value = self.run_args(&args)?;
-        Ok(extract_text(&value).unwrap_or_default())
+        let mut text = match self.runner.run_text(&args) {
+            Ok(text) => text.trim().to_string(),
+            Err(e) => {
+                debug!(target: "herdr", agent = %name, "agent read failed: {e}");
+                String::new()
+            }
+        };
+
+        if text.is_empty()
+            && let Some(session) = self.sessions.get(&name)
+            && !session.pane_id.is_empty()
+        {
+            let pane_id = session.pane_id.clone();
+            drop(session);
+            match self.read_pane(&pane_id, lines) {
+                Ok(pane_text) => {
+                    let pane_text = pane_text.trim().to_string();
+                    if !pane_text.is_empty() {
+                        debug!(
+                            target: "herdr",
+                            agent = %name,
+                            pane = %pane_id,
+                            "agent read empty; using pane read"
+                        );
+                        text = pane_text;
+                    }
+                }
+                Err(e) => debug!(target: "herdr", pane = %pane_id, "pane read failed: {e}"),
+            }
+        }
+
+        Ok(text)
+    }
+
+    /// Read a pane directly, bypassing agent classification.
+    pub fn read_pane(&self, pane_id: &str, lines: usize) -> Result<String> {
+        let args = vec![
+            "pane".to_string(),
+            "read".to_string(),
+            pane_id.to_string(),
+            "--source".to_string(),
+            "recent-unwrapped".to_string(),
+            "--lines".to_string(),
+            lines.max(1).to_string(),
+        ];
+        let text = self.runner.run_text(&args)?;
+        Ok(text.trim().to_string())
     }
 
     /// Submit `text` and wait for a settled state.
@@ -409,10 +504,17 @@ impl HerdrSessionManager {
     fn agent_info(&self, name: &str) -> Result<Option<(String, HerdrStatus)>> {
         let args = vec!["agent".to_string(), "get".to_string(), name.to_string()];
         match self.runner.run(&args) {
-            Ok(value) => Ok(Some((
-                extract_pane_id(&value).unwrap_or_default(),
-                extract_state(&value),
-            ))),
+            Ok(value) => {
+                let state = extract_state(&value);
+                if state == HerdrStatus::Unknown {
+                    debug!(
+                        target: "herdr",
+                        agent = %name,
+                        "agent get returned unknown state: {value}"
+                    );
+                }
+                Ok(Some((extract_pane_id(&value).unwrap_or_default(), state)))
+            }
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(anyhow!("herdr agent get '{name}' failed: {e}")),
         }
@@ -487,21 +589,42 @@ fn extract_state(value: &Value) -> HerdrStatus {
         root.pointer("/state"),
         root.pointer("/agent/status"),
         root.pointer("/status"),
+        root.pointer("/agent/state/kind"),
+        root.pointer("/state/kind"),
+        root.pointer("/agent/status/kind"),
+        root.pointer("/status/kind"),
+        root.pointer("/agent/lifecycle/state"),
+        root.pointer("/lifecycle/state"),
+        root.pointer("/agent/lifecycle/kind"),
+        root.pointer("/lifecycle/kind"),
+        root.pointer("/agent/lifecycle"),
+        root.pointer("/lifecycle"),
     ]
     .into_iter()
     .flatten()
     .find_map(Value::as_str)
     .map(str::to_ascii_lowercase)
     .or_else(|| {
-        find_string_by_keys(root, &["state", "status"]).map(|state| state.to_ascii_lowercase())
+        find_string_by_keys(
+            root,
+            &[
+                "state",
+                "status",
+                "lifecycle",
+                "lifecycle_state",
+                "agent_state",
+            ],
+        )
+        .map(|state| state.to_ascii_lowercase())
     });
 
     match state.as_deref() {
-        Some("idle") => HerdrStatus::Idle,
-        Some("working") => HerdrStatus::Working,
-        Some("blocked") => HerdrStatus::Blocked,
-        Some("done") => HerdrStatus::Done,
-        Some("unknown") => HerdrStatus::Unknown,
+        Some("idle") | Some("ready") => HerdrStatus::Idle,
+        Some("working") | Some("running") | Some("busy") | Some("active") => HerdrStatus::Working,
+        Some("blocked") | Some("waiting") | Some("waiting_for_input") | Some("approval") => {
+            HerdrStatus::Blocked
+        }
+        Some("done") | Some("finished") | Some("completed") => HerdrStatus::Done,
         _ => HerdrStatus::Unknown,
     }
 }
@@ -701,6 +824,7 @@ mod tests {
             Err(not_found()),
             Ok(json!({"result": {"pane": {"pane_id": "w1:p2"}}})),
             Ok(json!({"result": {"agent": {"name": "pi", "state": "idle"}}})),
+            Ok(json!({"result": {"agent": {"name": "pi", "state": "idle"}}})),
         ]);
 
         let session = manager.ensure("pi", Some("pi"), "/tmp").unwrap();
@@ -801,6 +925,33 @@ mod tests {
             }
             other => panic!("expected timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn read_falls_back_to_pane_when_agent_read_is_empty() {
+        let (runner, manager) = manager(vec![
+            Ok(Value::Null),
+            Ok(json!({"result": {"text": "pane output"}})),
+        ]);
+        manager.sessions.insert(
+            "pi".to_string(),
+            HerdrSession {
+                agent_name: "pi".to_string(),
+                pane_id: "w1:p2".to_string(),
+                cwd: "/tmp".to_string(),
+                kind: "pi".to_string(),
+                created_by_us: true,
+            },
+        );
+
+        let text = manager.read("pi", 100).unwrap();
+
+        assert_eq!(text, "pane output");
+        let calls = runner.calls();
+        assert_eq!(calls[0][0], "agent");
+        assert_eq!(calls[0][1], "read");
+        assert_eq!(calls[1][0], "pane");
+        assert_eq!(calls[1][1], "read");
     }
 
     #[test]
