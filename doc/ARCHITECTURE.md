@@ -146,61 +146,35 @@ All its public methods are marked `#[allow(dead_code)]`. It is kept for referenc
 
 ---
 
-### STT — Provider Architecture
+### STT — Queue-backed Nemotron
 
-Location: `src/stt/`
+Location: `crates/asr/`; pipeline-side event disposition in
+`src/audio_events.rs`.
 
-The STT layer uses a provider trait with two implementations. Both share the same Silero VAD
-state machine; only the transcription backend differs.
+The default runtime is one local VAD and an independent HTTP request per
+utterance:
 
-```rust
-#[async_trait]
-pub trait SttProvider: Send {
-    fn provider_name(&self) -> &'static str;
-    async fn process_audio(&mut self, audio: &[f32], tx: &mpsc::Sender<SpeechEvent>) -> Result<()>;
-    fn transcribe_complete(&self, audio: &[f32]) -> Result<String>;
-}
-
-pub enum SpeechEvent {
-    SpeechStart { segment_seq: u64 },
-    /// Diagnostics-only live hypothesis: segment/revision identity + current
-    /// accumulated text. Never gates generation/tools/TTS/turn commits.
-    Speech(PartialTranscript),
-    /// Diagnostics-only per-segment shadow metrics (issue #28).
-    Shadow(PartialShadowReport),
-    /// Authoritative final; its quality metadata is unchanged.
-    SpeechEnd { segment_seq: u64, quality: TranscriptionQuality },
-}
+```text
+PCM → VadSegmenter → SpeechStart / UtteranceReady / SpeechAborted
+                       │
+                       └── FIFO utterance queue
+                             → single REST worker
+                             → SpeechEnd / SpeechAborted
 ```
 
-**Providers:**
-- `WhisperSttProvider` (`src/stt/whisper.rs`) — whisper-cpp-plus, 99 languages
-- `ParakeetSttProvider` (`src/stt/parakeet.rs`) — ParakeetTDT ONNX, 25 languages, `--features parakeet`
+`SpeechEvent` carries the acoustic close (`UtteranceReady`, with complete
+`Arc<PCM>`) separately from the terminal ASR disposition. There are no
+server-side endpointing, partials, stream resets, `commit`/`clear`,
+keepalives or pending-final recovery in the Nemotron path.
 
-Factory: `create_provider(config: &Config) -> Result<Box<dyn SttProvider>>`
+`SttProvider::process_audio` remains the microphone hand-off for compatibility.
+The Nemotron implementation enqueues PCM without waiting for the network; its
+events are consumed by a dedicated main-loop branch. `events_are_async()`
+distinguishes this from the synchronous legacy providers.
 
-#### `WhisperSttProvider`
-
-Built on whisper-cpp-plus. Processes audio chunks via an async tokio channel.
-
-```rust
-pub struct WhisperSttProvider {
-    ctx: Arc<WhisperContext>,
-    vad: WhisperVadProcessor,       // Silero VAD from whisper-cpp-plus
-    // ... state machine fields
-}
-```
-
-`WhisperSTTVADConfig` specifies whisper model path, VAD model path (`ggml-silero-vad.bin`),
-language, and silence threshold in milliseconds. Defaults to 500ms silence.
-
-The VAD runs Silero on 200ms probe windows with a configurable probability threshold
-(0.5). A 300ms pre-roll buffer prevents clipping the first phoneme. A segment closes
-only when the VAD has heard `VAD_SILENCE_MS` of silence (plus the post-roll grace);
-there is no time-based cut, so a long utterance stays one segment until the user stops.
-
-`src/stt/whisper.rs` contains legacy `WhisperStt` based on whisper-rs. It is deprecated
-and maintained for backwards compatibility only.
+**Legacy providers:** `whisper`/`parakeet`/`openai` in `seneschal-core` keep
+the shared `VadSegmenter` + `LiveStreamer` path, and macOS `speech` keeps its
+own provider. They remain explicit `STT_PROVIDER` alternatives.
 
 ---
 
@@ -332,12 +306,14 @@ Recommended ports: `WS_PORT=9090`, `CONTROL_PORT=9001`. Control binds `0.0.0.0`.
 ### Normal turn
 
 ```
-SpeechStart  (from WhisperSTTVAD.process_audio, at the acoustic onset)
-  ├─ pre-roll flushed into speech_buffer
-  └─ barge-in: if pipeline running → broadcast cancel (LLM request + TTS
-     queue/playback + splitter + filler); STT/VAD are never cancelled
+SpeechStart  (local VAD, at the acoustic onset)
+  ├─ barge-in: if pipeline running → broadcast cancel (LLM request + TTS
+     queue/playback + splitter + filler); STT/VAD and queued utterances
+     are never cancelled
+  └─ UtteranceReady(seq, complete PCM) → FIFO ASR queue
 
 SpeechEnd(transcript)
+  ├─ wait until no newer speech is open, dispatch results in acoustic order
   ├─ spawn llm_task(transcript, ...)
   │   ├─ OpenAIClient.stream(messages, tools)
   │   ├─ sen_task buffers tokens, emits on punctuation
@@ -355,7 +331,7 @@ The moment `SpeechStart` fires (the acoustic onset, first speech probe), while a
 4. **SEN task**: drains remaining tokens from `llm_rx`, resets the `SentenceSplitter`, flushes buffered state
 5. **TTS task**: `cancel_rx` is polled on **every** loop iteration (sentences are no longer drained via an unguarded `try_recv`), so it sets `play_cancel.store(true, SeqCst)` so the CPAL callback stops writing audio, drains the whole queued response, and resets `play_cancel` back to `false`. The per-sentence synthesis subscribes to `barge_in_tx` *before* it starts, so a barge-in during synthesis is honored (a cancel already pending when synthesis ends aborts playback).
 6. **Filler**: the background "processing" tone is stopped.
-7. **STT/VAD are never cancelled**: the utterance that just started keeps accumulating and its live transcription keeps running (contract P3).
+7. **STT/VAD are never cancelled**: the utterance that just started keeps accumulating, its ASR request/queue position is preserved, and every closed segment eventually produces a final or typed abort.
 
 > Note: `play_cancel` must stay `true` until the CPAL callback has had time to see it.
 > `handle_barge_in` sets it, drains the queue, then clears it; the callback stops
@@ -368,7 +344,7 @@ The moment `SpeechStart` fires (the acoustic onset, first speech probe), while a
 | Decision | Rationale |
 |----------|-----------|
 | Single binary, tokio channels | No IPC overhead; easy to reason about cancellation |
-| Integrated VAD+STT (`WhisperSTTVAD`) | Single struct, shared Whisper context; avoids double-buffering between separate VAD and STT stages |
+| Single local VAD + per-utterance ASR queue | The acoustic boundary is independent of the network; a fresh REST request resets model state naturally and every closed segment has its own PCM/identity |
 | Apple MLX backends | mlx-lm and oMLX maintain KV-cache implicitly; substantially faster than llama.cpp on Apple Silicon |
 | Sentence-by-sentence TTS | First word heard in <1s; synthesis of sentence N overlaps playback of N-1 |
 | `TtsEngine` enum | Zero-cost dispatch; each variant owns its state; easy to add variants |

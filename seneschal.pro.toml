@@ -49,15 +49,15 @@ stt_live_window_ms = 15000
 # NOTE: SENECHAL_LANGUAGE in .env (and the launcher) overrides this.
 language = "es"
 
-# ── STT: Nemotron ASR (NeMo-Speech.cpp realtime WebSocket) ────────────────────
-# nemotron selects the realtime provider in crates/asr. whisper/parakeet/speech/
-# openai select the legacy providers in seneschal-core.
+# ── STT: Nemotron ASR (local VAD + per-utterance REST) ────────────────────────
+# nemotron selects the queue-backed provider in crates/asr. whisper/parakeet/
+# speech/openai select the legacy providers in seneschal-core.
 stt_provider = "speech"
 # Idioma del prompt ASR: "auto" activa langid/code-switching ES/EN.
 stt_language = "auto"
 whisper_model = "models/ggml-large-v3-turbo.bin"
 # Servicio NeMo-Speech.cpp (nemotron-asr). STT_MODEL debe coincidir con el id
-# de GET /v1/models. VAD_SILENCE_MS se envía como endpointing_ms por sesión.
+# de GET /v1/models. El VAD local cierra cada utterance antes del POST.
 stt_url = "http://localhost:8026"
 stt_model = "nemotron-3.5"
 stt_timeout_ms = 15000          # timeout HTTP del verify / one-shot REST

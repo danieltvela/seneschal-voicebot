@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 pub mod local;
 pub mod no_speech_gate;
 pub mod provider;
@@ -33,13 +35,24 @@ pub use openai::{OpenAiSttConfig, OpenAiSttProvider};
 /// Events emitted while processing the audio stream.
 ///
 /// `segment_seq` is the id the VAD segmenter assigned to the utterance; it
-/// lets the pipeline discard stale results after a barge-in (contract P2, see
-/// `doc/stt-contract.md`). The macOS `speech` provider starts its own seq
-/// counter; 0 marks an end without a committed segment (FSM-reset paths).
+/// lets the pipeline correlate the acoustic close with its transcript. The
+/// macOS `speech` provider starts its own seq counter; 0 marks an end without a
+/// committed segment (FSM-reset paths).
 #[derive(Debug, Clone)]
 pub enum SpeechEvent {
     SpeechStart {
         segment_seq: u64,
+    },
+    /// The local VAD closed an utterance and owns its complete PCM.
+    ///
+    /// This is an acoustic event, not a transcript. The Nemotron utterance
+    /// pipeline emits it before handing the same audio to its ASR worker. The
+    /// matching `SpeechEnd` or `SpeechAborted` carries the ASR disposition for
+    /// the same sequence. Downstream code therefore never reconstructs segment
+    /// audio from whichever chunks happened to arrive with events.
+    UtteranceReady {
+        segment_seq: u64,
+        audio: Arc<Vec<f32>>,
     },
     /// Live partial transcript (contract P3): emitted while the user speaks.
     ///

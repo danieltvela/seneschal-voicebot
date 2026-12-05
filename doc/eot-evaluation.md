@@ -25,9 +25,10 @@ The main-loop tap receives exactly the 16 kHz mono signal consumed by STT
 (after downmix/resample, before `process_audio`) and streams PCM16 to disk
 through a bounded queue and a dedicated writer thread. A full queue is counted
 as dropped input and invalidates the session; it never blocks audio capture.
-The provider writes `traces/<session>.jsonl` for the same `EOT_SESSION_ID` on
-the same fed-samples clock, so WAV samples, `SpeechStart`, probe samples and
-`.completed` receipts share one time base.
+The runtime no longer writes provider-side `traces/<session>.jsonl`: that trace
+format belonged to the retired persistent WebSocket transport. New experiments
+must attach to the `SpeechStart`/`UtteranceReady` stream and publish their own
+read-only trace.
 
 ## Bundle layout and schema
 
@@ -111,21 +112,18 @@ final) and the ASR-final p50/p95 with its sample count and missing count.
 
 ## Shadow mode
 
-`EOT_SHADOW_ENABLED=1` starts a bounded worker fed by read-only
-`UtteranceGate` observations. Observations are only active while an acoustic
-turn is open: idle silence never starts inference. The detector input starts at
-the current acoustic turn's start (not at the pause), bounded by the configured
-8 s context, so it is byte-identical to the replay adapter for the same samples.
-Every producer call is `try_send`; overflow, detector error and panic become
-explicit diagnostic gaps. `stale` and `superseded` are decided when the pause
-closes: a prediction whose inference completed after speech resumed is stale,
-and a later score that was due before completion supersedes the earlier one.
-The worker writes versioned JSONL (`eot_shadow` target) with
-session/segment/pause identity, causal sample offsets, `p_turn_complete`,
-detector/model hash, inference ms and stale/superseded/dropped status. It never
-emits a `SpeechEvent`, Control command or pipeline frame. Default is off; with
-shadow on/off the fake-server tests observe the same ordered
-`SpeechStart`/partial/`SpeechEnd` stream.
+The transport-specific shadow runtime was retired together with the persistent
+Nemotron WebSocket. `crates/seneschal-eot` remains an offline library and
+evaluation harness, but the voice runtime no longer starts a shadow worker or
+consumes `UtteranceGate` observations. `EOT_RECORDING_ENABLED` still records the
+passive capture corpus; it never changes STT policy.
+
+The old shadow design fed a bounded worker read-only probe observations and
+wrote versioned JSONL with session/segment/pause identity, causal sample
+offsets, `p_turn_complete`, detector/model hash, inference ms and
+stale/superseded/dropped status. It never emitted a `SpeechEvent`, Control
+command or pipeline frame. Any future EOT experiment must attach as a
+read-only consumer of the new `UtteranceReady`/`SpeechStart` stream.
 
 The `active`/`stale` trace fields and `RecordedFinal::usable()` describe the
 recorded acoustic/legacy baseline, not the logical-turn ownership decision

@@ -6,15 +6,11 @@ edition = "2024"
 [dependencies]
 seneschal-common = { path = "../seneschal-common" }
 seneschal-core = { path = "../seneschal-core" }
-seneschal-eot = { path = "../seneschal-eot" }
 
 tokio = { version = "1", features = ["sync", "macros", "rt", "time", "net"] }
-tokio-tungstenite = "0.28"
-futures-util = "0.3"
 async-trait = "0.1"
 anyhow = "1"
 tracing = "0.1"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json", "multipart"] }
 
@@ -23,6 +19,4 @@ tokio = { version = "1", features = ["full"] }
 temp-env = "0.3"
 tempfile = "3.27.0"
 hound = "3"
-
-[features]
-eot-smart-turn = ["seneschal-eot/smart-turn"]
+wiremock = "0.6"

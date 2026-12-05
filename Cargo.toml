@@ -189,7 +189,7 @@ openai-tts = ["seneschal-core/openai-tts", "seneschal-common/openai-tts"]
 openai-stt = ["seneschal-core/openai-stt", "seneschal-common/openai-stt"]
 # EOT evidence pipeline (issue #42): opt-in Smart Turn ONNX inference only.
 # Never part of default/full; `make qa` loads no model.
-eot-smart-turn = ["seneschal-eot/smart-turn", "asr/eot-smart-turn"]
+eot-smart-turn = ["seneschal-eot/smart-turn"]
 # STT backends
 speaker = ["dep:sherpa-rs", "seneschal-core/speaker", "seneschal-common/speaker"]
 parakeet = ["dep:parakeet-rs", "seneschal-core/parakeet", "seneschal-common/parakeet"]

@@ -19,14 +19,15 @@ With a single fixed silence threshold these goals trade off directly: lowering t
 
 ## 2. Current mechanism in Seneschal
 
-> **Update (2026-12):** the runtime Nemotron transport no longer uses the
-> server VAD as the end-of-turn authority. The local `UtteranceGate` measures
-> the trailing silence and sends `input_audio_buffer.commit`; server endpointing
-> is disabled. The tables below remain the canonical reference for the legacy
-> in-process providers and for the local commit window. See
+> **Update (2026-12):** the runtime Nemotron path uses one local
+> `VadSegmenter` for both acoustic boundaries. A closed segment carries its
+> complete PCM to a FIFO queue and one independent REST request; there is no
+> server endpointing, `commit`/`clear`, pending final or transport timeout. The
+> tables below remain the canonical reference for the legacy in-process
+> providers and the VAD knobs shared by both paths. See
 > [stt-contract.md](stt-contract.md) and `doc/env-vars.md`.
 
-The canonical mechanism is specified in [stt-contract.md](stt-contract.md) (P1–P6) and implemented once in the shared `VadSegmenter` (`crates/seneschal-core/src/stt/segmenter.rs`), used by the `whisper`, `parakeet` and `openai` providers alike [S14].
+The canonical mechanism is specified in [stt-contract.md](stt-contract.md) and implemented once in the shared `VadSegmenter` (`crates/seneschal-core/src/stt/segmenter.rs`), used by the runtime Nemotron path and the `whisper`, `parakeet` and `openai` providers alike [S14]. For Nemotron, the implemented close is `max(800 ms, VAD_SILENCE_MS + 300 ms)` and no server/post-roll stage is involved.
 
 Canonical values (compiled-in fallback defaults, `seneschal.pro.toml:14-30`; all overridable by environment):
 

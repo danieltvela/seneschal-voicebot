@@ -14,45 +14,32 @@ cargo test <test_name> -- --nocapture
 ## STT/VAD contract tests (regression guard)
 
 The STT/VAD subsystem has a written contract (`doc/stt-contract.md`) and three
-test layers that lock it. The runtime Nemotron transport has deterministic
-tests under `crates/asr` (PCM16 encoding, protocol mapping, client `commit`
-endpointing, reconnect backoff and a fake realtime WebSocket server); the
-optional live-service audit is `cargo test -p asr --test service -- --ignored`
-with `ASR_INTEGRATION_WAV`. Its
-`stt_nemotron_onset_survives_repeated_turns_after_long_silences` case is the
-N1 regression: three utterances each preceded by 20 s of silence must keep
-their first words. `stt_nemotron_commit_preserves_both_phrases` feeds two human
-recordings separated by a 600 ms pause and asserts that both phrases survive
-the commit (split finals are still delivered exactly once).
+test layers that lock it. The runtime Nemotron path has deterministic tests
+under `crates/asr`:
 
-The local acoustic onset adds two deterministic layers (no model, no service):
+- `runtime` unit tests exercise VAD → `UtteranceReady` → FIFO worker → ordered
+  terminal results, including that the acoustic close is emitted before the
+  transcript.
+- `client` tests use wiremock to prove the one-shot multipart request, text
+  trimming, empty-audio short-circuit and HTTP error propagation.
+- `config` tests cover shared VAD/STT settings and the explicit fallback
+  thresholds.
 
-- `crates/asr/src/gate.rs` unit tests with a scripted `SpeechDetector`:
-  onset on the first speech probe, quiet speech via detector normalization,
-  low-level noise never opening a stream (no reset storm), probe windows
-  preserving every real sample, and `Resume` only on a start-threshold
-  crossing during hold.
-- `crates/asr/tests/realtime.rs` fake-server tests: `SpeechStart` is emitted
-  before the `clear` and before the first delta (a full event channel blocks
-  the send, so the ordering is deterministic), duplicate starts are impossible,
-  a final without partials reuses the onset sequence, and the hold/resume
-  cases prove the old final keeps its old `transport_seq`, the pending audio is
-  replayed intact (PCM16 decoded and checked), no `clear` is sent before that
-  final, and the recovery timeout rejects late old-epoch finals.
-- Partial diagnostics (issue #28) are deterministic at four layers:
-  `seneschal_core::stt::shadow` uses injected `Instant`s for cadence/latency,
-  revision depth/prefix and Unicode-safe text distances; `crates/asr` unit and
-  fake-server tests script snapshot rewrites, transport revision reset,
-  delta/final ordering and post-final drops; `audio_events`/Control tests prove
-  stale/duplicate/post-final partials are not published and the new wire shapes
-  roundtrip; `e2e_partial_transcript_is_diagnostic_only` (wiremock + mock TTS +
-  temp SQLite) proves no partial triggers an LLM request, tool, TTS, DB write or
-  turn commit. None need models, services, audio hardware or credentials.
-  The ignored `crates/asr/tests/service.rs` live conformance test reports the
-  non-final `transcript` snapshot as a warning when the running image is
-  unpatched (`legacy_delta == true`); finals remain authoritative, so a
-  diagnostic-only snapshot cannot mask an endpointing regression. The live
-  tests are named `stt_nemotron_*` and therefore run under `make test-stt`.
+The optional live-service audit is `make test-stt-nemotron` (or
+`cargo test -p asr --test service -- --ignored --nocapture`). It skips when
+`ASR_INTEGRATION_WAV`/the service is absent. The long-silence case feeds three
+utterances separated by 20 s of silence and asserts each keeps its onset; the
+pause case feeds two human recordings separated by 600 ms and asserts both
+phrases survive. The workspace `make test-stt` still covers the legacy
+Whisper/Parakeet audits and any `stt_nemotron_*` tests.
+
+Pipeline-side contracts are locked in `src/audio_events.rs`:
+`owned_utterance_final_is_delivered_from_its_own_pcm` proves speaker
+verification uses the utterance's PCM rather than the old per-event buffer, and
+`owned_finals_wait_for_speech_and_keep_acoustic_order` proves an earlier final
+cannot answer while newer speech is open and that multiple results dispatch in
+acoustic order. Partial diagnostics remain tested for the legacy providers and
+Control wire schema; Nemotron no longer emits them.
 
 Playback cancellation is locked by
 `seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`

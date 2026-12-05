@@ -76,8 +76,8 @@ scripts/ready-issues.sh --resume         # resume after a BLOCKED/failure
 Mono-user voice AI chatbot in Rust. Streaming STT→LLM→TTS pipeline, single process, tokio channels.
 
 ```
-Microphone → AudioCapture (CPAL) → Nemotron ASR WebSocket (`crates/asr`,
-client `commit` endpointing)
+Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
+→ FIFO utterance queue → one Nemotron REST request per utterance
 → LLM client (OpenAI-compatible /v1/chat/completions, streaming SSE)
 → SentenceSplitter (buffer until punctuation boundary)
 → TTS (macOS AVSpeechSynthesizer or Kokoro ONNX)
@@ -88,9 +88,9 @@ client `commit` endpointing)
 - **Single binary**: all stages connected by `tokio::sync` channels
 - **No speculative LLM on local GPUs**: single-GPU contention causes jitter. On multi-GPU hosts the LLM server (out-of-process) is pinned with `CUDA_VISIBLE_DEVICES`; the Nemotron ASR/Magpie TTS services run in their own containers on the secondary GPU
 - **LLM→TTS streaming**: buffer until sentence boundary, synthesize immediately
-- **Barge-in**: at the first Nemotron ASR partial, `barge_in_tx` cancels the in-flight LLM request (including one just sent) and the TTS queue + playback; STT/VAD keep running, and a dispatched deep-worker task is never cancelled
-- **STT**: the runtime provider is `crates/asr` (Nemotron 3.5 over NeMo-Speech.cpp realtime WebSocket). Whisper/Parakeet/SFSpeechRecognizer remain as legacy providers in `seneschal-core`
-- **STT/VAD contract**: endpointing is server-side; live partials are logged while the user speaks, the LLM is gated on the final transcript, and stale results are dropped after barge-in — specified in `doc/stt-contract.md` and locked by deterministic + audit tests. The Nemotron session is reset (`input_audio_buffer.clear`) with a real-audio pre-roll before every utterance: the service keeps its encoder state across turns, so a continuously streamed session loses the first words after ~20 s (contract N1, `crates/asr/src/gate.rs`)
+- **Barge-in**: at the local VAD acoustic onset (`SpeechStart`), `barge_in_tx` cancels the in-flight LLM request (including one just sent) and the TTS queue + playback; STT/VAD and queued utterances keep running, and a dispatched deep-worker task is never cancelled
+- **STT**: the runtime provider is `crates/asr` (local Silero VAD + Nemotron 3.5 REST, one independent request per utterance). Whisper/Parakeet/SFSpeechRecognizer remain as legacy providers in `seneschal-core`
+- **STT/VAD contract**: the local VAD owns onset and close; `SpeechStart` fires at the acoustic onset, `UtteranceReady` carries complete pre-roll/pre-tail PCM and is queued FIFO to a single ASR worker, and every closed segment gets exactly one final or typed abort. A new onset never cancels VAD/ASR/queued text, only LLM/TTS (barge-in). There is no persistent stream, server endpointing, `clear`/`commit`, partial shadow or late-final transport recovery. See `doc/stt-contract.md`; locked by `runtime`, `AudioEvents` and live REST tests
 - **Desktop shell**: `desktop/` is an isolated Tauri v2 app that launches the real `seneschal` binary as a sidecar, consumes Control REST/SSE, and manages tiered Settings; see `doc/design/32-desktop-spike.md` and `doc/design/33-desktop-settings.md`
 - **Desktop onboarding**: the first-run wizard owns a durable completion marker, bootstraps a runnable config, and suppresses the startup greeting until the final restart; see `doc/design/36-desktop-onboarding.md`
 - **Desktop packaging**: per-arch signed macOS bundles, Linux AppImage (primary/updatable) + `.deb`, signed updater feeds, and CI/release matrix; packaged desktop pins Control to loopback; see `doc/design/37-desktop-packaging.md`

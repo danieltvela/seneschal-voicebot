@@ -33,11 +33,21 @@ pub trait SttProvider: Send {
     fn inflight_transcriptions(&self) -> usize {
         0
     }
+
+    /// Whether `process_audio` may return before all resulting speech events
+    /// have been emitted.
+    ///
+    /// Legacy providers decode synchronously and expose events through
+    /// `process_audio`; queue-backed providers return `true` so the runtime
+    /// consumes their event channel independently of microphone chunks.
+    fn events_are_async(&self) -> bool {
+        false
+    }
 }
 
-/// STT backend tokens compiled into this binary (issue #33). `nemotron` is the
-/// realtime runtime provider; `whisper` is always compiled as the legacy local
-/// fallback.
+/// STT backend tokens compiled into this binary (issue #33). `nemotron` uses
+/// the queue-backed REST runtime in `crates/asr`; `whisper` is always compiled
+/// as the legacy local fallback.
 pub fn supported_providers() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut providers = vec!["nemotron", "whisper"];

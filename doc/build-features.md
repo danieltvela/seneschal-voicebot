@@ -23,8 +23,8 @@ set includes the voice pipeline + essential tools + agents + plugins.
 
 ## TTS/STT backend features
 
-Runtime STT is **not feature-gated**: `crates/asr` is always linked and speaks
-the Nemotron realtime WebSocket protocol (`STT_URL`, `STT_MODEL`). The table
+Runtime STT is **not feature-gated**: `crates/asr` is always linked and uses
+local VAD plus the Nemotron REST endpoint (`STT_URL`, `STT_MODEL`). The table
 below lists the remaining optional TTS providers and the legacy STT providers
 retained in `seneschal-core`.
 

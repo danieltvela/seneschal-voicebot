@@ -166,7 +166,7 @@ Seneschal is built from the ground up for voice interaction:
 ### Core Voice Pipeline
 
 - Real-time voice capture (CPAL)
-- **Nemotron 3.5 ASR** (`crates/asr`) over NeMo-Speech.cpp realtime WebSocket, with server-side VAD endpointing, native punctuation/capitalization and streaming partials
+- **Nemotron 3.5 ASR** (`crates/asr`) with a local Silero VAD, FIFO utterance queue and one independent REST request per utterance, with native punctuation/capitalization
   - Legacy Whisper, Parakeet and macOS SFSpeechRecognizer providers remain in `seneschal-core` for tests and audits
 - Streaming LLM via mlx-lm or oMLX (Apple MLX, KV-cache reuse, sub-second latency)
 - Sentence-by-sentence TTS playback (AVSpeechSynthesizer or Kokoro ONNX) - speaks while generating next sentence
@@ -304,7 +304,7 @@ brew install node
 
 ### Models Required
 
-The installer (`install.sh`) automatically downloads the legacy local models (Whisper STT, Silero VAD, and Kokoro TTS on Linux). The runtime STT does not need them: Nemotron ASR and its server-side VAD are served by the Docker `nemotron-asr` service.
+The installer (`install.sh`) automatically downloads the legacy local models (Whisper STT, Silero VAD, and Kokoro TTS on Linux). The runtime Nemotron path needs the local Silero VAD and the Docker `nemotron-asr` REST service; its server-side VAD/endpointer is not used.
 
 **What the installer downloads:**
 
@@ -517,26 +517,27 @@ See [.env.example](.env.example) for complete environment variable reference.
 ### STT Provider
 
 The runtime uses **Nemotron 3.5 ASR** (`crates/asr`) against a
-NeMo-Speech.cpp `nemotron-asr` service. It sends PCM16 over
-`STT_URL/v1/audio/transcriptions/realtime` and uses the service's VAD-driven
-endpointing. Nemotron performs punctuation and capitalization natively.
+NeMo-Speech.cpp `nemotron-asr` service. A local Silero VAD owns both acoustic
+boundaries; each closed utterance carries its complete PCM to a FIFO queue and
+one `POST STT_URL/v1/audio/transcriptions` request. A fresh request has no
+shared model state, so there is no per-utterance reset or commit handshake.
+Nemotron performs punctuation and capitalization natively.
 
 ```bash
 STT_URL=http://localhost:8026 STT_MODEL=nemotron-3.5 cargo run
 ```
 
 **Notes:**
-- Partials and endpointing finals arrive on one persistent WebSocket; every
-  `.completed` launches the existing `SpeechEnd` → LLM → TTS flow.
-- `VAD_SILENCE_MS` is forwarded as `endpointing_ms`.
-- The server-side chunk is configured with
-  `NEMO_SPEECH_ASR_STREAMING_RNNT_RIGHT_CONTEXT` in Compose (`1` = 160 ms by
-  default; `0`, `3`, `6`, `13` = 80, 320, 560, 1120 ms).
-- Barge-in starts on the first non-empty partial. The ASR realtime endpoint
-  does not expose the acoustic VAD onset.
+- `SpeechStart` fires at the local acoustic onset and drives barge-in.
+  `UtteranceReady` carries complete pre-roll/pre-tail PCM; a single worker emits
+  the final/typed abort in acoustic order.
+- There are no Nemotron partials in the runtime; the UI transitions
+  LISTENING → TRANSCRIBING → THINKING.
+- `make test-stt-nemotron` exercises the live REST service with real VAD
+  fixtures; it skips when the service is absent.
 - Whisper, Parakeet, SFSpeechRecognizer and the OpenAI-compatible remote
-  provider remain legacy implementations in `seneschal-core`; `STT_PROVIDER`
-  is no longer used to switch the runtime.
+  provider remain legacy implementations in `seneschal-core`; select one with
+  `STT_PROVIDER=…`. Unknown provider names are a startup error.
 
 #### Legacy Whisper
 

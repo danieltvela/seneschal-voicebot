@@ -205,26 +205,18 @@ Script overrides:
   `1` is the 160 ms default; `0`, `3`, `6` and `13` map to 80, 320, 560 and
   1120 ms respectively.
 
-`build-image.sh` applies
-`nemotron-asr/patches/realtime-delta-transcript.patch` to the NeMo-Speech.cpp
-checkout. The patch adds an additive `transcript` snapshot to every non-final
-realtime ASR delta and leaves `delta` unchanged. Upstream sends a rewrite (a
-hypothesis that no longer extends the previous one) as the complete replacement
-inside `delta` with no marker, so without the snapshot clients can only append
-and the diagnostic partial text is corrupted. The build fails clearly if
-upstream drift makes the patch inapplicable: update the patch or pin `REF`
-instead of silently building a degraded server. After rebuilding and restarting
-`nemotron-asr`, the ignored conformance test
-(`ASR_INTEGRATION_WAV=... cargo test -p asr --test service -- --ignored`) reports
-a warning if any partial lacks the snapshot; finals are authoritative and
-unaffected. In normal operation `stt_shadow_report.legacy_delta_count` should
-be `0`.
+`build-image.sh` still applies
+`nemotron-asr/patches/realtime-delta-transcript.patch` for other realtime
+clients. Seneschal's runtime no longer consumes realtime deltas: it sends one
+complete WAV per locally segmented utterance to
+`POST /v1/audio/transcriptions`, so partial snapshots cannot affect voice turns.
 
-`asr.yaml` loads the provider VAD but **does not use it for endpointing**:
-Seneschal owns the end of utterance and sends `input_audio_buffer.commit`, so
-the server never cuts a sentence on a VAD disagreement. `nemotron-asr` still
-loads `/models/asr/silero-v6.2.0.gguf` at startup and refuses to run without
-it. If the container restart-loops with
+The reference service keeps its realtime endpoint available, but Seneschal does
+not open a persistent WebSocket or send `commit`/`clear`. `asr.yaml` may still
+load the provider VAD for other clients; the Seneschal turn boundary is owned
+exclusively by the local Silero VAD. `nemotron-asr` still loads
+`/models/asr/silero-v6.2.0.gguf` at startup and refuses to run without it. If
+the container restart-loops with
 `configuration validation failed: VAD model file does not exist:
 /models/asr/silero-v6.2.0.gguf`, the VAD GGUF is missing from
 `$NEMOTRON_ASR_MODEL_DIR`: build the converter image
@@ -361,8 +353,8 @@ the `openai-stt` feature; remote TTS requires `openai-tts`
 LLM_URL=http://127.0.0.1:8005
 LLM_MODEL=qwen38-flash-next
 
-# STT (Nemotron 3.5 realtime WebSocket; the legacy openai STT provider is no
-# longer selected by the runtime, so start nemotron-asr from the nvidia profile)
+# STT (local VAD + Nemotron 3.5 per-utterance REST; start nemotron-asr from
+# the nvidia profile)
 STT_URL=http://localhost:8026
 STT_MODEL=nemotron-3.5
 
@@ -383,7 +375,7 @@ OPENAI_TTS_SAMPLE_RATE=24000
 LLM_URL=http://127.0.0.1:8007
 LLM_MODEL=gemma4
 
-# STT (Nemotron 3.5 realtime WebSocket)
+# STT (local VAD + Nemotron 3.5 per-utterance REST)
 STT_URL=http://localhost:8026
 STT_MODEL=nemotron-3.5
 
@@ -395,11 +387,10 @@ OPENAI_TTS_LANGUAGE=en-US    # Magpie rejects "auto"/"Auto"
 OPENAI_TTS_SAMPLE_RATE=22050 # NanoCodec rate
 ```
 
-`STT_PROVIDER` remains accepted as legacy configuration but the runtime now
-always uses the Nemotron realtime provider. The client commits each utterance
-(`input_audio_buffer.commit`); the session still sends a large
-`endpointing_ms` as a compatibility guard, so `VAD_SILENCE_MS` is no longer the
-server-side turn authority.
+`STT_PROVIDER=nemotron` selects the queue-backed runtime; the legacy names still
+select their `seneschal-core` providers. The local Silero VAD owns both acoustic
+boundaries, sends one complete WAV per closed utterance, and never uses
+`commit`, `clear` or a persistent stream.
 
 ## Operations
 

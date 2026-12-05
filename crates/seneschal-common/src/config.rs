@@ -182,9 +182,9 @@ pub struct Config {
     pub language: String,
 
     // ── STT ──────────────────────────────────────────────────────────────────
-    /// Legacy backend selector. The executable always uses the Nemotron
-    /// realtime provider (`crates/asr`); this remains for legacy providers
-    /// and their tests/audits.
+    /// STT backend selector. `nemotron` uses the queue-backed REST runtime in
+    /// `crates/asr`; `whisper`/`parakeet`/`speech`/`openai` select the legacy
+    /// providers retained in `seneschal-core`.
     pub stt_provider: String,
     /// Language hint for STT. "auto" (default) enables auto-detection (whisper
     /// large-v3-turbo) so code-switched phrases (ES with EN terms) transcribe
@@ -196,8 +196,9 @@ pub struct Config {
     pub whisper_model: String,
     /// Path to Parakeet model directory (required when STT_PROVIDER=parakeet).
     pub parakeet_model_dir: Option<String>,
-    /// Remote STT base URL (runtime Nemotron provider). The provider connects
-    /// to `{stt_url}/v1/audio/transcriptions/realtime`.
+    /// Remote STT base URL (runtime Nemotron provider). The queue-backed
+    /// runtime sends `POST {stt_url}/v1/audio/transcriptions` once per locally
+    /// segmented utterance.
     #[serde(default = "default_stt_url")]
     pub stt_url: String,
     /// Bearer token sent as `Authorization: Bearer <key>`. Empty = no auth.
@@ -684,8 +685,7 @@ fn default_stt_model() -> String {
     "nemotron-3.5".to_string()
 }
 
-/// Bounded startup/one-shot HTTP timeout; the realtime WebSocket reconnects
-/// with its own backoff.
+/// Bounded startup and per-utterance HTTP timeout.
 fn default_stt_timeout_ms() -> u64 {
     15_000
 }
@@ -1395,7 +1395,7 @@ impl Config {
             "whisper" | "parakeet" | "speech" | "openai" | "nemotron"
         ) {
             anyhow::bail!(
-                "Invalid STT_PROVIDER '{}'. Values: nemotron (runtime Nemotron realtime), \
+                "Invalid STT_PROVIDER '{}'. Values: nemotron (queue-backed REST runtime), \
                  whisper, parakeet, speech, openai (legacy). \
                  Note: for TTS backends use TTS_PROVIDER (avspeech, kokoro, openai).",
                 self.stt_provider

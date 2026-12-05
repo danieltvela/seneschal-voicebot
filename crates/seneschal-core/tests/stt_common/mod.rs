@@ -522,6 +522,7 @@ fn record_event(
             );
             partials.push((stream_now, p.text));
         }
+        SpeechEvent::UtteranceReady { .. } => {}
         SpeechEvent::Shadow(report) => {
             println!("[shadow] {report:?}");
         }

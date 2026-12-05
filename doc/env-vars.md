@@ -18,38 +18,38 @@ Read from `.env` (dotenvy loads automatically):
 | `AUDIO_OUTPUT_VOLUME` | `1.0` | Master TTS/filler playback volume (`0.0`–`1.0`). Settings can hot-apply this value without a restart. |
 | `LIST_AUDIO_DEVICES` | `false` | When `1`, print available input **and** output devices and exit (also `--list-devices`). |
 | `SENECHAL_LANGUAGE` | `en` | Language (`en` or `es`) |
-| `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (Nemotron 3.5 realtime in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). |
+| `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (queue-backed Nemotron REST in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). Unknown names are a startup error. |
 | `WHISPER_MODEL` | `models/ggml-large-v3-turbo.bin` | Whisper GGML model path |
-| `VAD_SILENCE_MS` | `300` | Trailing silence that closes a segment for the legacy in-process providers. For Nemotron it is only the floor of `STT_HOLD_MS`; the server endpointer is disabled and the client commits explicitly. |
-| `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech). The Nemotron transport also uses it for the local acoustic onset (`SpeechStart` + barge-in) before any transcription delta. |
-| `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. The Nemotron transport also uses it to accumulate the commit silence. |
-| `VAD_CONFIRM_PROBES` | `2` | Speech probes required before the VAD *confirms* a segment (live decoding + close): N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated while an isolated burst (cough/click) fails to confirm and is aborted. **`SpeechStart` (LISTENING + barge-in) fires earlier — on the first speech probe (acoustic onset)**, so the assistant stops as soon as the user speaks. Confirmed/unconfirmed text is filtered by `NoSpeechGate`. |
+| `VAD_SILENCE_MS` | `300` | Trailing silence that closes a segment. For Nemotron the effective local close is `max(800, VAD_SILENCE_MS + 300)`; there is no server endpointing or commit. |
+| `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech), including the local `SpeechStart`/barge-in onset. |
+| `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. |
+| `VAD_CONFIRM_PROBES` | `2` | Speech probes required before the VAD *confirms* a segment (N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated). `SpeechStart` still fires on the first speech probe; an unconfirmed blip ends with `SpeechAborted`. |
 | `VAD_PROBE_MS` | `200` | VAD probe window. 100 ms windows make Silero's probability oscillate (calibration audit `vad_probe_calibration`); keep 200 ms unless measuring. |
-| `VAD_PREROLL_MS` | `300` | Real-audio pre-roll prepended to confirmed segments: preserves the utterance onset the VAD threshold crossed late (first words are no longer lost). |
-| `VAD_POST_ROLL_MS` | `200` | Grace after the silence timeout during which resumed speech cancels the closure (uniform for whisper/parakeet/openai; the `speech` provider uses its own 500 ms). |
-| `STT_LIVE_ENABLED` | `1` | Live transcription while the user speaks (contract P3, `doc/stt-contract.md`): the open segment is re-decoded every `STT_LIVE_INTERVAL_MS` and partials are emitted as `SpeechEvent::Speech`; the close reuses a decode that already covered all speech. `0` restores the historical batch-at-close behavior. |
-| `STT_LIVE_INTERVAL_MS` | `1000` | Minimum new speech audio (ms) between live partial decodes. Raise on CPU-only hosts. |
-| `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per partial decode; longer segments decode their tail. |
-| `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Path to the Silero VAD model (`.bin`) used by whisper-cpp-plus. The Nemotron transport loads it once on CPU for the local acoustic onset and the local commit window; if it is missing/unloadable the provider logs a warning and uses the amplitude fallback (`STT_ONSET_PEAK`). |
+| `VAD_PREROLL_MS` | `300` | Real-audio pre-roll prepended to confirmed segments: preserves the utterance onset the VAD threshold crossed late. |
+| `VAD_POST_ROLL_MS` | `200` | Grace after the silence timeout for the legacy providers; the Nemotron runtime uses one close point (`hold_ms`) without a second detector. |
+| `STT_LIVE_ENABLED` | `1` | Legacy live transcription while the user speaks. Nemotron deliberately emits no partials: the final REST result is authoritative and the UI shows LISTENING → TRANSCRIBING. |
+| `STT_LIVE_INTERVAL_MS` | `1000` | Minimum new speech audio (ms) between legacy partial decodes. |
+| `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
+| `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Silero VAD model (`.bin`) loaded once on CPU. Missing/unloadable logs a warning and selects the explicit amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
 | `GPU_AUTO` | `1` | Auto-assign the local ONNX models (Silero VAD, Parakeet, Kokoro TTS) round-robin over the GPUs with the most free VRAM (CUDA builds, issue #14). `0` = manual only. |
 | `VAD_GPU` | — | Pin Silero VAD to a GPU index (`0`, `1`, ...) or `cpu`. Wins over `GPU_AUTO`. |
 | `PARAKEET_GPU` | — | Pin the Parakeet ONNX encoder/decoder to a GPU index or `cpu`. |
 | `TTS_GPU` | — | Pin Kokoro ONNX to a GPU index or `cpu`. |
 | `PARAKEET_MODEL_DIR` | — | Required when `STT_PROVIDER=parakeet`. Download ONNX from: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx |
-| `STT_URL` | `http://localhost:8026` | Base URL of the NeMo-Speech.cpp `nemotron-asr` service. The provider connects to `{STT_URL}/v1/audio/transcriptions/realtime`; the client commits each utterance explicitly, so the server-side VAD endpointing is not the turn authority. |
+| `STT_URL` | `http://localhost:8026` | Base URL of the `nemotron-asr` service. The runtime segments locally, then sends `POST {STT_URL}/v1/audio/transcriptions` once per utterance. |
 | `STT_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>` to the remote STT service. Empty = no auth header. |
 | `STT_MODEL` | `nemotron-3.5` | Model id from the service's `GET /v1/models`. |
-| `STT_TIMEOUT_MS` | `15000` | HTTP timeout for startup verification and the one-shot REST transcription; the streaming WebSocket itself reconnects with backoff. |
-| `STT_GATE_ENABLED` | `1` | Client-side utterance gating for the Nemotron transport. `1` streams only speech (plus pre-roll/hold), commits each utterance (`input_audio_buffer.commit`) and resets the session (`input_audio_buffer.clear`) per utterance; `0` streams the raw microphone continuously, which is what loses the first words after ~20 s of audio (see `doc/stt-contract.md`, P4/N1). |
-| `STT_PREROLL_MS` | `300` | Real audio replayed after the per-utterance stream reset, so the onset that the detector crossed late is not lost. |
-| `STT_HOLD_MS` | `800` | Trailing silence that locally closes the segment. When it is reached the client sends `input_audio_buffer.commit`; the server final is authoritative and covers every sample sent before the commit. Never shorter than `VAD_SILENCE_MS + 300`. |
-| `STT_ONSET_PEAK` | `0.02` | **Explicit fallback only** (`VAD_MODEL` missing/unloadable, or `STT_GATE_ENABLED=0`): peak amplitude that starts an utterance while idle. Production uses the Silero probability (`VAD_START_THRESHOLD`); the provider warns whenever it falls back. |
+| `STT_TIMEOUT_MS` | `15000` | HTTP timeout for startup verification and each per-utterance transcription request. The worker retries transient failures twice. |
+| `STT_ONSET_PEAK` | `0.02` | **Explicit fallback only** (`VAD_MODEL` missing/unloadable): peak amplitude that starts an utterance while idle. Production uses `VAD_START_THRESHOLD`; the provider warns whenever it falls back. |
 | `STT_ONSET_END_PEAK` | `0.01` | Amplitude fallback only: peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
-| `STT_FINAL_TIMEOUT_MS` | `2500` | Watchdog for the authoritative final after a commit. If it never arrives, the transport is reset and the segment is aborted with typed provenance; a final that arrives later is delivered under its own segment instead of being silently dropped. |
-| `STT_KEEPALIVE_SECS` | `15` | While no turn is being streamed, send `input_audio_buffer.clear` at this interval so the server's socket read timeout cannot drop the session. Minimum 5 s. |
 
-### EOT evidence and shadow (issue #42)
+### EOT corpus capture (issue #42)
+
+Only the passive capture tap remains wired to the runtime. The old
+transport-specific shadow observations and provider traces were retired with
+the persistent WebSocket provider; `crates/seneschal-eot` remains as a library
+and offline evaluation harness.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -63,14 +63,6 @@ Read from `.env` (dotenvy loads automatically):
 | `EOT_PROFILE` | — | `command` \| `conversation`. |
 | `EOT_MIC_CONDITION` | — | Microphone/noise condition label. |
 | `EOT_RECORDING_MAX_MINUTES` | `10` | Bounded capture length; overflow invalidates the session. |
-| `EOT_TRACE_PATH` | _(derived)_ | JSONL trace sink. When recording is enabled it defaults to `<EOT_CORPUS_DIR>/traces/<EOT_SESSION_ID>.jsonl`; set explicitly for manual runs. |
-| `EOT_SHADOW_ENABLED` | `0` | Diagnostics-only `p_turn_complete` JSONL observations. Never emits `SpeechEvent` or changes turn policy. |
-| `EOT_SHADOW_PATH` | — | JSONL sink; required when shadow is enabled. |
-| `EOT_MODEL_PATH` | — | Pinned Smart Turn v3 CPU ONNX artifact; only read when shadow is enabled and the `eot-smart-turn` feature is built. |
-| `EOT_MODEL_SHA256` | — | Required pinned artifact hash. |
-| `EOT_SHADOW_CADENCE_MS` | `100` | Shadow scoring cadence during a pause. |
-| `EOT_SHADOW_CONTEXT_MS` | `8000` | Shadow causal context bound. |
-| `EOT_SHADOW_QUEUE` | `16` | Bounded shadow job queue; overflow is a diagnostic gap, never a block. |
 
 See [eot-evaluation.md](eot-evaluation.md).
 

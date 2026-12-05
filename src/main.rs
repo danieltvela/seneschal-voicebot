@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use async_channel::bounded;
 use seneschal_common::tools::PromptBuildState;
 use seneschal_worker::AgentDelegate;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1113,11 +1113,9 @@ async fn async_main() -> Result<()> {
     }
 
     // ── STT provider selection ─────────────────────────────────────────────────
-    // Default runtime: Nemotron ASR over NeMo-Speech.cpp realtime WebSocket —
-    // VAD-driven endpointing and partial/final transcription live in the
-    // service. The legacy local providers (whisper/parakeet/speech/openai)
-    // remain selectable via STT_PROVIDER for hosts without the NeMo services
-    // (e.g. CPU-only runs via cpu-seneschal.sh).
+    // Default runtime: local Silero VAD + one Nemotron REST request per closed
+    // utterance. The legacy local providers (whisper/parakeet/speech/openai)
+    // remain selectable via STT_PROVIDER for hosts without the NeMo service.
     let mut stt_provider: Box<dyn SttProvider> = match config.stt_provider.as_str() {
         "whisper" | "parakeet" | "speech" | "openai" => {
             info!(
@@ -1127,7 +1125,12 @@ async fn async_main() -> Result<()> {
             );
             seneschal_core::stt::create_provider(&config, &gpu_assignments)?
         }
-        _ => create_provider(&config)?,
+        "nemotron" | "" => create_provider(&config)?,
+        other => {
+            anyhow::bail!(
+                "Unknown STT_PROVIDER '{other}'. Supported values: nemotron, whisper, parakeet, speech, openai"
+            );
+        }
     };
     info!(
         target: "stt",
@@ -1140,6 +1143,10 @@ async fn async_main() -> Result<()> {
     if let Err(e) = stt_provider.verify_server().await {
         warn!(target: "stt", "Remote STT startup check failed: {e:#} (continuing)");
     }
+    // Queue-backed providers publish their events asynchronously. Keeping the
+    // event receiver in the main select guarantees a final is consumed even if
+    // no further microphone chunk arrives.
+    let stt_events_async = stt_provider.events_are_async();
 
     // ── NoSpeechGate: post-STT quality filter ──────────────────────────────────
     let no_speech_gate = NoSpeechGate {
@@ -1363,6 +1370,13 @@ async fn async_main() -> Result<()> {
     let mut turn_assembler = seneschal_core::pipeline::TurnAssembler::legacy();
     // Per-segment onset/audio ownership for late authoritative finals.
     let mut segment_audio = audio_events::SegmentAudioStore::new();
+    // Queue-backed Nemotron: complete PCM, and results waiting for all
+    // acoustic closes to become terminal. Legacy providers leave these empty.
+    let mut utterance_audio: BTreeMap<u64, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut owned_finals: BTreeMap<
+        u64,
+        (seneschal_core::stt::TranscriptionQuality, Arc<Vec<f32>>),
+    > = BTreeMap::new();
 
     let turn_commit_counter = Arc::new(AtomicU64::new(0));
     let mut last_cleared_commit: u64 = 0;
@@ -2702,6 +2716,45 @@ async fn async_main() -> Result<()> {
                                 ignore_audio_test(test_request);
                                 continue;
                             },
+                            Some(event) = stt_rx.recv(), if stt_events_async => {
+                                let mut audio_events = audio_events::AudioEvents {
+                                    t_speech_start: &mut t_speech_start,
+                                    active_segment_seq: &mut active_segment_seq,
+                                    last_cleared_commit: &mut last_cleared_commit,
+                                    speech_buffer: &mut speech_buffer,
+                                    speech_buffer_start_offset: &mut speech_buffer_start_offset,
+                                    source_sample_rate,
+                                    config: &config,
+                                    events: Arc::clone(&events),
+                                    utterance_epoch: Arc::clone(&utterance_epoch),
+                                    turn_commit_counter: Arc::clone(&turn_commit_counter),
+                                    t_vad_end: Arc::clone(&t_vad_end),
+                                    last_speech_at: Arc::clone(&last_speech_at),
+                                    non_user_streak: Arc::clone(&non_user_streak),
+                                    conv_mode: Arc::clone(&conv_mode),
+                                    ambient_buffer: Arc::clone(&ambient_buffer),
+                                    announcement_window: Arc::clone(&announcement_window),
+                                    no_speech_gate: no_speech_gate.clone(),
+                                    transcript_tx: transcript_tx.clone(),
+                                    identity_analyzer: identity_analyzer.clone(),
+                                    filler_controller: Some(Arc::clone(&filler_controller)),
+                                    play_cancel: Arc::clone(&play_cancel),
+                                    #[cfg(feature = "control")]
+                                    control_broadcast: Some(control_broadcast.clone()),
+                                    #[cfg(not(feature = "control"))]
+                                    control_broadcast: None,
+                                    partial_gate: &mut partial_diagnostic_gate,
+                                    turn_assembler: &mut turn_assembler,
+                                    segment_audio: &mut segment_audio,
+                                    utterance_audio: &mut utterance_audio,
+                                    owned_finals: &mut owned_finals,
+                                    async_stt: stt_events_async,
+                                    #[cfg(feature = "tui")]
+                                    tui_tx: tui_tx.clone(),
+                                };
+                                audio_events.handle(event, &[]).await;
+                                continue;
+                            },
                         };
 
                         // Process pending plugin switch when pipeline is idle
@@ -2912,7 +2965,9 @@ async fn async_main() -> Result<()> {
                             continue;
                         }
 
-                        stt_provider.process_audio(&mono, &stt_tx).await.ok();
+                        if let Err(error) = stt_provider.process_audio(&mono, &stt_tx).await {
+                            warn!(target: "stt", "STT audio hand-off failed: {error:#}");
+                        }
 
                         // Collect pending STT events, then process each one.
                         // Using a Vec + for loop allows .await inside SpeechEnd handling.
@@ -2946,6 +3001,9 @@ async fn async_main() -> Result<()> {
                             partial_gate: &mut partial_diagnostic_gate,
                             turn_assembler: &mut turn_assembler,
                             segment_audio: &mut segment_audio,
+                            utterance_audio: &mut utterance_audio,
+                            owned_finals: &mut owned_finals,
+                            async_stt: stt_events_async,
     #[cfg(feature = "tui")]
                             tui_tx: tui_tx.clone(),
                         };

@@ -112,53 +112,43 @@ Nearest-neighbour resampling for STT/VAD input. No interpolation — just picks 
 pub struct AudioBuffer { /* circular buffer */ }
 ```
 
-Rolling window of recent microphone audio (30 s) kept by the main loop. It
-feeds speaker verification with the audio of the utterance that just closed
-(`get_samples_from(offset)`); it is not the STT input path — the STT
-providers own their segmenter buffers (see below).
+Rolling window of recent microphone audio (30 s) kept by the main loop for
+legacy provider speaker verification. It is not the Nemotron STT input path:
+the queue-backed runtime carries the complete `UtteranceReady` PCM and uses
+that exact buffer for speaker verification (see below).
 
 ## STT Pipeline (VAD + segmentation + live transcription)
 
-The observable behavior of the STT/VAD subsystem is specified in
-[`doc/stt-contract.md`](stt-contract.md) (properties P1–P6, each locked by a
-named test). Summary:
+The observable behavior is specified in [`doc/stt-contract.md`](stt-contract.md).
 
 ```
 Mic (CPAL, 100 ms chunks) → resample 16 kHz mono
-  → SttProvider::process_audio
-      → VadSegmenter (Silero probes, 200 ms; quiet captures normalized before
-        the model; confirm 2-of-3 with gap tolerance;
-        real-audio pre-roll 300 ms; post-roll grace 200 ms; closed by VAD
-        silence only — no time-based cut)
-          → SpeechStart { segment_seq }   → barge-in at onset (cancels the LLM
-                                            request + TTS queue/playback; STT/VAD
-                                            keep running)
-          → Speech(PartialTranscript)     → typed diagnostics (seq/revision;
-                                             P3 live re-decode every 1 s or the
-                                             Nemotron delta stream); Control
-                                             `stt_partial` only
-          → Shadow(PartialShadowReport)   → diagnostics-only metrics, emitted
-                                             immediately before the active final
-          → SegmentReady { seq, audio, trailing_silence }
-              → live decode reuse or final full decode (detached; P4)
-              → SpeechEnd { segment_seq, quality } → NoSpeechGate → LLM
+  → NemotronRuntimeProvider::process_audio (non-blocking hand-off)
+      → local VadSegmenter (Silero probes, 200 ms; quiet captures normalized;
+        confirm N-of-window; real-audio pre-roll; closed only by silence)
+          → SpeechStart { segment_seq } → LISTENING + barge-in
+          → UtteranceReady { seq, Arc<PCM> } → FIFO utterance queue
+              → single Nemotron REST worker (one request in flight)
+              → SpeechEnd { seq, quality } / typed SpeechAborted
+  → AudioEvents: speaker verification on the utterance's own PCM,
+    NoSpeechGate, ambient/wake-word, then TranscriptReady → LLM
 ```
 
-Key components:
+Key properties:
 
-- **`VadSegmenter`** (`crates/seneschal-core/src/stt/segmenter.rs`) — shared
-  state machine for whisper/parakeet/openai. The pre-commit onset audio is
-  kept in a real-audio pre-roll ring (the zero-pad fallback only applies when
-  speech starts on the very first probe of the stream).
-- **`LiveStreamer`** (`crates/seneschal-core/src/stt/streaming.rs`) —
-  single-flight partial re-decodes while the user speaks; at close, a decode
-  covering all speech is reused as the final text. `STT_LIVE_ENABLED=0`
-  restores the historical batch-at-close behavior.
-- **`AudioEvents`** (`src/audio_events.rs`) — pipeline-side handler: barge-in
-  on SpeechStart, durable delivery of every authoritative `SpeechEnd` by
-  `segment_seq` (a superseded final is delivered under its own turn, a
-  duplicate is ignored), NoSpeechGate, speaker verification, ambient/wake-word
-  gating, `TranscriptReady` hand-off.
+- The VAD has one owner and both boundaries are local. There is no server
+  endpointing, persistent WebSocket, per-utterance reset, `clear`/`commit`,
+  keepalive or late-final transport recovery.
+- A new utterance is independent: it queues behind any transcription already in
+  flight, and every closed segment gets exactly one terminal disposition.
+- `UtteranceReady` carries complete audio, including pre-roll and trailing
+  silence. `AudioEvents` never rebuilds it from the microphone buffer.
+- Nemotron emits no partials. Partials and shadow metrics remain legacy
+  provider/offline diagnostics only.
+
+Legacy whisper/parakeet/openai providers still use the shared `VadSegmenter` +
+`LiveStreamer` live-decode path in `seneschal-core`; the macOS speech provider
+keeps its own state machine.
 
 ## Ambient Context Buffer
 

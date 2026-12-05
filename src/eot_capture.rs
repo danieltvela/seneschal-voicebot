@@ -258,9 +258,9 @@ fn parse_profile(value: &str) -> Result<Profile> {
 fn effective_config() -> EffectiveConfig {
     EffectiveConfig {
         endpointing_ms: env_usize("VAD_SILENCE_MS", 300) as u32,
-        hold_ms: env_usize("STT_HOLD_MS", 800) as u32,
-        preroll_ms: env_usize("STT_PREROLL_MS", 300) as u32,
-        final_timeout_ms: env_usize("STT_FINAL_TIMEOUT_MS", 2_500) as u32,
+        hold_ms: (env_usize("VAD_SILENCE_MS", 300) + 300).max(800) as u32,
+        preroll_ms: env_usize("VAD_PREROLL_MS", 300) as u32,
+        final_timeout_ms: env_usize("STT_TIMEOUT_MS", 15_000) as u32,
         vad_probe_ms: env_usize("VAD_PROBE_MS", 200) as u32,
         vad_start_threshold: env_f32("VAD_START_THRESHOLD", 0.65),
         vad_end_threshold: env_f32("VAD_END_THRESHOLD", 0.45),

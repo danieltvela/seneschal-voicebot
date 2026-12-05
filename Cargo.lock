@@ -98,19 +98,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "futures-util",
  "hound",
  "reqwest 0.12.28",
  "seneschal-common",
  "seneschal-core",
- "seneschal-eot",
- "serde",
  "serde_json",
  "temp-env",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]

@@ -1,27 +1,26 @@
-//! Nemotron ASR streaming provider.
+//! Queue-backed Nemotron ASR.
 //!
-//! Replaces the in-process Silero VAD + Whisper/Parakeet pipeline with a
-//! persistent WebSocket session against `nemo-speech serve`. The server owns
-//! VAD-driven endpointing and emits partials and finals over
-//! `/v1/audio/transcriptions/realtime`; this crate maps them onto the existing
-//! `SttProvider` / `SpeechEvent` contract so the rest of the voice pipeline
-//! keeps its behavior.
+//! Captured PCM is segmented locally by the shared Silero `VadSegmenter`.
+//! Each closed utterance carries its complete audio to a single FIFO worker,
+//! which sends one HTTP transcription request per utterance. A fresh request
+//! has no shared model state, so there is no per-utterance stream reset, no
+//! clear acknowledgement and no late final from a previous transport.
 //!
-//! Acoustic onset is local: `gate.rs` probes the captured audio with the shared
-//! Silero detector (CPU) and `SpeechStart` fires before the first transcription
-//! delta. The transport gate resets the stream per utterance (N1) and keeps a
-//! real-audio pre-roll; an onset that resumes while the previous final is in
-//! flight is buffered and replayed after that final (see `provider.rs`).
-//!
-//! The runtime ASR chunk is server-side (`rnnt_right_context`): 1 means the
-//! default 160 ms chunk. Do not confuse it with `asr.streaming.chunk_size`,
-//! which applies to buffered CTC models only.
+//! `SpeechStart` is emitted at the acoustic onset; `UtteranceReady` carries the
+//! complete PCM; `SpeechEnd`/`SpeechAborted` is the terminal ASR disposition.
 
+pub mod client;
 pub mod config;
-pub mod gate;
-pub mod pcm;
-pub mod protocol;
-pub mod provider;
+pub mod runtime;
 
+pub use client::NemotronClient;
 pub use config::AsrConfig;
-pub use provider::{NemotronAsrProvider, create_provider};
+pub use runtime::NemotronRuntimeProvider;
+
+/// Build the default Nemotron runtime provider.
+pub fn create_provider(
+    config: &seneschal_common::config::Config,
+) -> anyhow::Result<Box<dyn seneschal_core::stt::SttProvider>> {
+    let cfg = AsrConfig::from_config(config)?;
+    Ok(Box::new(NemotronRuntimeProvider::new(cfg)?))
+}

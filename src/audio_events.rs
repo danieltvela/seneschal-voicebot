@@ -1,16 +1,17 @@
-//! Audio-side `SpeechEvent` handler, extracted verbatim from the main audio
-//! loop so the STT/VAD contract (`doc/stt-contract.md`) is testable end-to-end
-//! with mock providers and no audio hardware or models.
+//! Audio-side `SpeechEvent` handler for both provider generations.
 //!
-//! Contract implemented here:
-//! - P2: `SpeechStart` fires BARGE_IN (cancelling the in-flight LLM request,
-//!   the SentenceSplitter and all TTS queue + playback) and records the
-//!   segment seq; a `SpeechEnd` with a different seq is stale (a barge-in
-//!   opened a newer utterance) and is dropped — its transcript never reaches
-//!   the LLM. STT/VAD are never cancelled by barge-in.
-//! - P4: the LLM launch is gated on the final `SpeechEnd` transcript, after
-//!   the `NoSpeechGate` quality filter and the ambient/wake-word gating.
+//! Contract implemented here (`doc/stt-contract.md`):
+//! - `SpeechStart` fires BARGE_IN (cancelling the in-flight LLM request, the
+//!   SentenceSplitter and all TTS queue + playback) at the acoustic onset.
+//!   STT/VAD and queued work are never cancelled by barge-in.
+//! - Queue-backed providers deliver complete PCM in `UtteranceReady`; their
+//!   final/aborted disposition is correlated by `segment_seq` and dispatched
+//!   in acoustic order after the current speech closes.
+//! - Legacy providers retain their per-event buffer and assembler path.
+//! - The LLM launch is gated on a final transcript after `NoSpeechGate` and
+//!   ambient/wake-word gating.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -245,6 +246,16 @@ pub struct AudioEvents<'a> {
     /// Persists across per-batch `AudioEvents` values: per-segment onset/audio
     /// ownership for late finals after a renewed onset.
     pub segment_audio: &'a mut SegmentAudioStore,
+    /// Complete PCM for queue-backed utterances, keyed by segment sequence.
+    /// `UtteranceReady` inserts; the matching terminal event removes it.
+    pub utterance_audio: &'a mut BTreeMap<u64, Arc<Vec<f32>>>,
+    /// Completed ASR results waiting for the acoustic pipeline to become idle.
+    /// They are drained in acoustic order, never in arrival order.
+    pub owned_finals:
+        &'a mut BTreeMap<u64, (seneschal_core::stt::TranscriptionQuality, Arc<Vec<f32>>)>,
+    /// True for queue-backed providers. Their acoustic events carry owned PCM
+    /// and they do not use the legacy assembler/speech-buffer path.
+    pub async_stt: bool,
     #[cfg(feature = "tui")]
     pub tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
 }
@@ -272,9 +283,11 @@ impl<'a> AudioEvents<'a> {
                 self.partial_gate.on_start(segment_seq);
                 let onset = Instant::now();
                 *self.t_speech_start = Some(onset);
-                // Routing decision: legacy always opens a new logical turn;
-                // agent-owned continues the open turn on a renewed onset.
-                self.turn_assembler.on_start(segment_seq);
+                // Queue-backed providers own their per-utterance audio and do
+                // not participate in the legacy logical-turn assembler.
+                if !self.async_stt {
+                    self.turn_assembler.on_start(segment_seq);
+                }
                 info!(target: "performance", "[+0ms] SpeechStart (seq {segment_seq})");
                 #[cfg(feature = "tui")]
                 self.tui_state(seneschal_tui::events::PipelineState::Listening);
@@ -323,6 +336,26 @@ impl<'a> AudioEvents<'a> {
                 self.speech_buffer.push(mono);
 
                 self.utterance_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            SpeechEvent::UtteranceReady { segment_seq, audio } => {
+                self.utterance_audio.insert(segment_seq, audio);
+                // The acoustic utterance is closed, but its transcript may
+                // still be in flight. Keep the segment identity until the
+                // terminal result arrives; only the *speaking* flag changes.
+                if segment_seq == *self.active_segment_seq {
+                    *self.t_speech_start = None;
+                    *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+                    self.announcement_window
+                        .lock()
+                        .unwrap()
+                        .set_user_speaking(false);
+                    #[cfg(feature = "tui")]
+                    self.tui_state(seneschal_tui::events::PipelineState::Transcribing);
+                    info!(
+                        target: "performance",
+                        "[+0ms] VAD end (seq {segment_seq}, owned audio)"
+                    );
+                }
             }
             SpeechEvent::Speech(partial) => {
                 // Audio capture is unconditional and must stay byte-identical:
@@ -374,6 +407,19 @@ impl<'a> AudioEvents<'a> {
                 segment_seq,
                 quality,
             } => {
+                if let Some(audio) = self.utterance_audio.remove(&segment_seq) {
+                    self.owned_finals.insert(segment_seq, (quality, audio));
+                    self.try_dispatch_owned_finals().await;
+                    return;
+                }
+                if self.async_stt {
+                    warn!(
+                        target: "pipeline",
+                        "Queue-backed final without UtteranceReady (seq {segment_seq}) — ignoring its missing audio"
+                    );
+                    self.try_dispatch_owned_finals().await;
+                    return;
+                }
                 self.speech_buffer.push(mono);
                 if self.turn_assembler.mode() == TurnAssemblyMode::AgentOwned {
                     self.handle_agent_owned_final(segment_seq, quality).await;
@@ -385,6 +431,26 @@ impl<'a> AudioEvents<'a> {
                 segment_seq,
                 reason,
             } => {
+                if self.async_stt {
+                    self.utterance_audio.remove(&segment_seq);
+                    self.owned_finals.remove(&segment_seq);
+                    if segment_seq == *self.active_segment_seq {
+                        *self.t_speech_start = None;
+                        self.announcement_window
+                            .lock()
+                            .unwrap()
+                            .set_user_speaking(false);
+                        #[cfg(feature = "tui")]
+                        self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                    }
+                    debug!(
+                        target: "pipeline",
+                        "Queue-backed utterance aborted (seq {segment_seq}, reason {})",
+                        reason.label()
+                    );
+                    self.try_dispatch_owned_finals().await;
+                    return;
+                }
                 // Match `SpeechEnd`: the chunk belongs to the acoustic buffer
                 // even when the abort is stale.
                 self.speech_buffer.push(mono);
@@ -401,6 +467,142 @@ impl<'a> AudioEvents<'a> {
                 self.handle_abort(segment_seq, reason).await;
             }
         }
+    }
+
+    /// Drain queue-backed finals once every acoustic close has its terminal
+    /// ASR result and the user is no longer speaking.
+    async fn try_dispatch_owned_finals(&mut self) {
+        loop {
+            if self.announcement_window.lock().unwrap().is_user_speaking()
+                || !self.utterance_audio.is_empty()
+            {
+                return;
+            }
+            let Some(segment_seq) = self.owned_finals.keys().next().copied() else {
+                return;
+            };
+            let Some((quality, audio)) = self.owned_finals.remove(&segment_seq) else {
+                return;
+            };
+            self.handle_owned_final(segment_seq, quality, audio).await;
+        }
+    }
+
+    /// Final disposition for an utterance whose PCM travelled with the event.
+    ///
+    /// This path deliberately bypasses the legacy assembler: results arrive
+    /// FIFO from the single ASR worker, and every closed utterance is delivered
+    /// exactly once regardless of a newer onset.
+    async fn handle_owned_final(
+        &mut self,
+        segment_seq: u64,
+        quality: seneschal_core::stt::TranscriptionQuality,
+        audio: Arc<Vec<f32>>,
+    ) {
+        // Remove the transient registration made by SpeechStart. New-path
+        // finals never enter the legacy pending/superseded machinery.
+        let _ = self
+            .turn_assembler
+            .on_abort(segment_seq, SpeechAbortReason::UnconfirmedOnset);
+
+        let is_active = segment_seq == *self.active_segment_seq;
+        if is_active {
+            *self.t_speech_start = None;
+            *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+            *self.last_speech_at.lock().unwrap() = Instant::now();
+        }
+        self.partial_gate.on_final(segment_seq);
+
+        if self.no_speech_gate.should_reject(&quality) {
+            debug!(target: "nospeechgate", "NoSpeechGate rejected transcription, skipping");
+            if is_active {
+                self.announcement_window
+                    .lock()
+                    .unwrap()
+                    .set_user_speaking(false);
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
+            return;
+        }
+
+        let segment_text = quality.text.trim().to_string();
+        if segment_text.is_empty() {
+            debug!(target: "pipeline", "Empty transcription — skipping");
+            if is_active {
+                self.announcement_window
+                    .lock()
+                    .unwrap()
+                    .set_user_speaking(false);
+                #[cfg(feature = "tui")]
+                self.tui_state(seneschal_tui::events::PipelineState::Idle);
+            }
+            return;
+        }
+
+        let duration_ms = audio.len() as u32 * 1000 / 16_000;
+        info!(target: "pipeline", "Speech: {}ms (owned segment {})", duration_ms, segment_seq);
+
+        let (is_main_speaker, speaker_label) = self.verify_speaker(&audio).await;
+
+        // A new onset may have arrived while speaker verification was running.
+        // Queue the completed result instead of answering over the new speech;
+        // the next terminal event will drain it in acoustic order.
+        if self.announcement_window.lock().unwrap().is_user_speaking() {
+            self.owned_finals.insert(segment_seq, (quality, audio));
+            return;
+        }
+
+        self.apply_speaker_side_effects(is_main_speaker, &speaker_label, &segment_text);
+
+        let mode_snapshot = self.conv_mode.get();
+        let is_ambient = matches!(
+            mode_snapshot,
+            ConversationMode::Ambient | ConversationMode::AmbientLocked
+        );
+        let has_wake_word = self.config.has_wake_word(&segment_text);
+
+        match mode_gate_decision(mode_snapshot, is_main_speaker, has_wake_word) {
+            ModeGateDecision::Respond {
+                switch_to_active: true,
+            } => {
+                self.conv_mode.set(ConversationMode::Active);
+                info!(target: "pipeline", "Main user wake word — switching to Active");
+            }
+            ModeGateDecision::Respond {
+                switch_to_active: false,
+            } => {
+                if is_ambient && !is_main_speaker {
+                    info!(target: "pipeline", "Secondary voice wake word — responding, staying Ambient");
+                }
+            }
+            ModeGateDecision::GatedOut => {
+                if is_ambient && is_main_speaker {
+                    self.ambient_buffer
+                        .lock()
+                        .unwrap()
+                        .push(speaker_label.clone(), segment_text.clone());
+                    debug!(target: "pipeline", "Ambient: main user without wake word — buffered");
+                }
+                self.announcement_window
+                    .lock()
+                    .unwrap()
+                    .set_user_speaking(false);
+                #[cfg(feature = "tui")]
+                if is_active {
+                    self.tui_state(seneschal_tui::events::PipelineState::Idle);
+                }
+                return;
+            }
+        }
+
+        let final_text = self.inject_ambient_context(segment_text);
+        self.emit_transcript(
+            LogicalTurnId(segment_seq),
+            final_text,
+            DispatchOrigin::Legacy,
+        )
+        .await;
     }
 
     /// Legacy final path (policy disabled): one acoustic segment is one turn.
@@ -1028,6 +1230,9 @@ pub(crate) mod test_support {
         partial_gate: PartialDiagnosticGate,
         turn_assembler: TurnAssembler,
         segment_audio: SegmentAudioStore,
+        utterance_audio: BTreeMap<u64, Arc<Vec<f32>>>,
+        owned_finals: BTreeMap<u64, (seneschal_core::stt::TranscriptionQuality, Arc<Vec<f32>>)>,
+        async_stt: bool,
         #[cfg(feature = "tui")]
         tui_tx: tokio::sync::mpsc::UnboundedSender<seneschal_tui::events::TuiEvent>,
         #[cfg(feature = "tui")]
@@ -1090,6 +1295,9 @@ pub(crate) mod test_support {
                 partial_gate: PartialDiagnosticGate::new(),
                 turn_assembler: TurnAssembler::legacy(),
                 segment_audio: SegmentAudioStore::new(),
+                utterance_audio: BTreeMap::new(),
+                owned_finals: BTreeMap::new(),
+                async_stt: false,
                 #[cfg(feature = "tui")]
                 tui_tx,
                 #[cfg(feature = "tui")]
@@ -1125,10 +1333,18 @@ pub(crate) mod test_support {
                 partial_gate: &mut self.partial_gate,
                 turn_assembler: &mut self.turn_assembler,
                 segment_audio: &mut self.segment_audio,
+                utterance_audio: &mut self.utterance_audio,
+                owned_finals: &mut self.owned_finals,
+                async_stt: self.async_stt,
                 #[cfg(feature = "tui")]
                 tui_tx: self.tui_tx.clone(),
             };
             audio_events.handle(event, mono).await;
+        }
+
+        /// Enable the queue-backed event path for tests.
+        pub(crate) fn set_async_stt(&mut self) {
+            self.async_stt = true;
         }
 
         /// Switch the persistent assembler policy (test-only seam). Legacy is
@@ -1181,6 +1397,9 @@ pub(crate) mod test_support {
                 partial_gate: &mut self.partial_gate,
                 turn_assembler: &mut self.turn_assembler,
                 segment_audio: &mut self.segment_audio,
+                utterance_audio: &mut self.utterance_audio,
+                owned_finals: &mut self.owned_finals,
+                async_stt: self.async_stt,
                 #[cfg(feature = "tui")]
                 tui_tx: self.tui_tx.clone(),
             };
@@ -2638,6 +2857,102 @@ mod tests {
             )
             .await;
         assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+    }
+
+    /// Queue-backed path: the complete PCM arrives with UtteranceReady and is
+    /// used for the final without relying on the per-event speech buffer.
+    #[tokio::test]
+    async fn owned_utterance_final_is_delivered_from_its_own_pcm() {
+        let mut f = fixture();
+        f.ctx.set_async_stt();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 21 }, &[])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::UtteranceReady {
+                    segment_seq: 21,
+                    audio: Arc::new(vec![0.1; 16_000]),
+                },
+                &[],
+            )
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 21,
+                    quality: quality("hola desde la cola"),
+                },
+                &[],
+            )
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("hola desde la cola")
+        );
+    }
+
+    /// A result for an earlier utterance waits while a newer utterance is
+    /// still open, then both are delivered in acoustic order.
+    #[tokio::test]
+    async fn owned_finals_wait_for_speech_and_keep_acoustic_order() {
+        let mut f = fixture();
+        f.ctx.set_async_stt();
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 1 }, &[])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::UtteranceReady {
+                    segment_seq: 1,
+                    audio: Arc::new(vec![0.1; 16_000]),
+                },
+                &[],
+            )
+            .await;
+        f.ctx
+            .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[])
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 1,
+                    quality: quality("primera"),
+                },
+                &[],
+            )
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "an earlier result must not answer while the user is still speaking"
+        );
+
+        f.ctx
+            .handle(
+                SpeechEvent::UtteranceReady {
+                    segment_seq: 2,
+                    audio: Arc::new(vec![0.1; 16_000]),
+                },
+                &[],
+            )
+            .await;
+        f.ctx
+            .handle(
+                SpeechEvent::SpeechEnd {
+                    segment_seq: 2,
+                    quality: quality("segunda"),
+                },
+                &[],
+            )
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("primera")
+        );
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("segunda")
+        );
     }
 
     /// Ambient mode without the wake word: the transcript is buffered, the
