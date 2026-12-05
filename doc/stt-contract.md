@@ -137,7 +137,7 @@ is observable rather than silently discarded.
 | `VAD_PREROLL_MS` | `300` | Real audio prepended to the segment. |
 | `VAD_START_THRESHOLD` | `0.65` | Onset threshold; `SpeechStart` fires on the first crossing. |
 | `VAD_END_THRESHOLD` | `0.45` | Hysteresis floor while a segment is open. |
-| `VAD_CONFIRM_PROBES` | `2` | Confirmations needed before the segment feeds ASR. |
+| `VAD_CONFIRM_PROBES` | `2` | Speech-like confirmations needed before the segment feeds ASR. The onset uses `VAD_START_THRESHOLD`; continuations count at `VAD_END_THRESHOLD` (hysteresis), so a dip to ~0.6 does not abort a real phrase. |
 | `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` | Silero model loaded on CPU. Missing/unloadable selects the explicit amplitude fallback. |
 | `STT_ONSET_PEAK` / `STT_ONSET_END_PEAK` | `0.02` / `0.01` | Amplitude fallback only; a warning is logged. |
 

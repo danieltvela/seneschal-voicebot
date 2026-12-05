@@ -290,11 +290,12 @@ pub struct VadSegmenter<D: SpeechDetector> {
     /// while accumulating / in speech; consumed at commit.
     pre_roll: Vec<f32>,
 
-    // Confirmation window: require `vad_confirm_probes` speech decisions
-    // within a sliding window of (N+1) probes — natural inter-word gaps
-    // (espeak pauses measure 100–200 ms, Silero dips below threshold on
-    // them) must not break the confirmation chain, but an isolated burst
-    // (cough/click) still fails to confirm.
+    // Confirmation window: require `vad_confirm_probes` speech-like decisions
+    // within a sliding window of (N+1) probes. The onset probe still requires
+    // `vad_start_threshold`; continuation probes count at/above the lower
+    // `vad_end_threshold`, matching the hysteresis used after confirmation.
+    // Natural inter-word dips then cannot abort a real phrase, while an
+    // isolated burst (cough/click) still fails to confirm.
     decision_window: [bool; CONFIRM_WINDOW],
     decision_ring_fill: usize,
     accumulating: bool,
@@ -504,72 +505,74 @@ impl<D: SpeechDetector> VadSegmenter<D> {
                 self.abort_accumulation(events);
             } else {
                 let is_speech = avg_prob >= self.vad_start_threshold;
+                // Continuations count at the lower end threshold (hysteresis):
+                // a real phrase can dip from 0.75 to 0.62 without becoming
+                // silence. Requiring the start threshold here aborted such
+                // phrases as UnconfirmedOnset (2026-12-05 production log).
+                let speech_like = avg_prob >= self.vad_end_threshold;
 
                 if is_speech {
                     self.accum_silence_samples = 0;
-                    self.push_decision(true);
-
-                    if self.confirm_reached() {
-                        // CONFIRMED: transition to speech state. `SpeechStart`
-                        // already fired at the onset probe; the real-audio
-                        // pre-roll (probes that never crossed the start
-                        // threshold) is prepended so the utterance onset is
-                        // never lost (P4); fall back to a zero pad when the
-                        // ring is empty (speech started on the very first
-                        // probe of the stream).
-                        self.in_speech = true;
-                        self.accumulating = false;
-                        self.speech_buf.clear();
-                        let preroll_len = self.pre_roll.len();
-                        if preroll_len == 0 {
-                            let pad = SAMPLE_RATE * PRE_SILENCE_MS / 1000;
-                            self.speech_buf.extend(std::iter::repeat_n(0.0f32, pad));
-                        } else {
-                            self.speech_buf.append(&mut self.pre_roll);
-                        }
-                        self.speech_buf.append(&mut self.accum_buf);
-                        let gain = self.detector.input_gain();
-                        tracing::debug!(
-                            target: "sttvad",
-                            "Speech confirmed after {} probes ({:.1}s, pre-roll {}ms, input_gain=×{:.0})",
-                            self.vad_confirm_probes,
-                            self.speech_buf.len() as f32 / SAMPLE_RATE as f32,
-                            preroll_len * 1000 / SAMPLE_RATE,
-                            gain
-                        );
-                        if gain > 2.0 {
-                            tracing::warn!(
-                                target: "sttvad",
-                                "Quiet microphone input: VAD probe peak is low, boosting ×{:.0} before the model. \
-                                 Speech detection and the silence timeout become unreliable at this capture level; \
-                                 raise the microphone gain (or the device's level) if the transcripts suffer.",
-                                gain
-                            );
-                        }
-                    }
                 } else {
-                    // Silence during accumulation — keep accumulating audio
-                    // (it's part of the continuous stream); the sliding
-                    // decision window tolerates one inter-word gap.
-                    self.push_decision(false);
                     self.accum_silence_samples += self.probe_silence_samples(chunk.len(), avg_prob);
                     tracing::debug!(
                         target: "sttvad",
-                        "Accumulation probe below threshold (avg_prob={:.3})",
-                        avg_prob
+                        "Accumulation probe below onset threshold (avg_prob={:.3}, speech_like={})",
+                        avg_prob,
+                        speech_like
                     );
+                }
+                self.push_decision(speech_like);
+
+                if self.confirm_reached() {
+                    // CONFIRMED: transition to speech state. `SpeechStart`
+                    // already fired at the onset probe; the real-audio
+                    // pre-roll (probes that never crossed the start
+                    // threshold) is prepended so the utterance onset is
+                    // never lost (P4); fall back to a zero pad when the
+                    // ring is empty (speech started on the very first
+                    // probe of the stream).
+                    self.in_speech = true;
+                    self.accumulating = false;
+                    self.speech_buf.clear();
+                    let preroll_len = self.pre_roll.len();
+                    if preroll_len == 0 {
+                        let pad = SAMPLE_RATE * PRE_SILENCE_MS / 1000;
+                        self.speech_buf.extend(std::iter::repeat_n(0.0f32, pad));
+                    } else {
+                        self.speech_buf.append(&mut self.pre_roll);
+                    }
+                    self.speech_buf.append(&mut self.accum_buf);
+                    let gain = self.detector.input_gain();
+                    tracing::debug!(
+                        target: "sttvad",
+                        "Speech confirmed after {} probes ({:.1}s, pre-roll {}ms, input_gain=×{:.0})",
+                        self.vad_confirm_probes,
+                        self.speech_buf.len() as f32 / SAMPLE_RATE as f32,
+                        preroll_len * 1000 / SAMPLE_RATE,
+                        gain
+                    );
+                    if gain > 2.0 {
+                        tracing::warn!(
+                            target: "sttvad",
+                            "Quiet microphone input: VAD probe peak is low, boosting ×{:.0} before the model. \
+                             Speech detection and the silence timeout become unreliable at this capture level; \
+                             raise the microphone gain (or the device's level) if the transcripts suffer.",
+                            gain
+                        );
+                    }
+                } else if !is_speech && self.accum_silence_samples >= self.silence_samples_threshold
+                {
                     // Short-utterance fallback: an onset that never confirms
                     // and then falls quiet is a blip (cough/click). Abort it
                     // so the pipeline leaves LISTENING and produces no
                     // transcript.
-                    if self.accum_silence_samples >= self.silence_samples_threshold {
-                        tracing::debug!(
-                            target: "sttvad",
-                            "Unconfirmed onset aborted after {:.0}ms of silence",
-                            self.accum_silence_samples as f32 * 1000.0 / SAMPLE_RATE as f32
-                        );
-                        self.abort_accumulation(events);
-                    }
+                    tracing::debug!(
+                        target: "sttvad",
+                        "Unconfirmed onset aborted after {:.0}ms of silence",
+                        self.accum_silence_samples as f32 * 1000.0 / SAMPLE_RATE as f32
+                    );
+                    self.abort_accumulation(events);
                 }
             }
         } else {
@@ -597,10 +600,11 @@ impl<D: SpeechDetector> VadSegmenter<D> {
                 });
                 tracing::debug!(
                     target: "sttvad",
-                    "Start accumulating (probe 1/{}), avg_prob={:.3}, pre-roll {:.0}ms",
+                    "Start accumulating (probe 1/{}), avg_prob={:.3}, pre-roll {:.0}ms, input_gain=×{:.0}",
                     self.vad_confirm_probes,
                     avg_prob,
-                    self.pre_roll.len() as f32 / SAMPLE_RATE as f32 * 1000.0
+                    self.pre_roll.len() as f32 / SAMPLE_RATE as f32 * 1000.0,
+                    self.detector.input_gain()
                 );
             } else {
                 self.push_pre_roll(chunk);
@@ -608,7 +612,9 @@ impl<D: SpeechDetector> VadSegmenter<D> {
         }
     }
 
-    /// Push a decision bit into the sliding confirmation window.
+    /// Push a speech-like decision bit into the sliding confirmation window.
+    /// The onset probe uses the start threshold; continuations use the end
+    /// threshold (hysteresis).
     fn push_decision(&mut self, is_speech: bool) {
         self.decision_window.rotate_left(1);
         self.decision_window[CONFIRM_WINDOW - 1] = is_speech;
@@ -970,13 +976,18 @@ mod tests {
 
     #[test]
     fn accumulation_guard_aborts() {
-        // Alternating below-start / above-end noise (0.5: neither speech nor
-        // silence) never confirms and never builds a silence run, so it hits
-        // the 10 s accumulation guard and aborts the onset.
+        // Pathological alternation that never gets 3 speech-like probes in the
+        // window and never reaches the (intentionally huge) silence timeout
+        // must still hit the 10 s accumulation guard and abort the onset.
+        let mut config = config(0, false);
+        config.vad_confirm_probes = 3;
+        config.silence_ms = 60_000;
+        let mut seg = VadSegmenter::new(ScriptedDetector::new(&[]), config).unwrap();
         let mut probs = vec![0.9f32];
         // 10 s = 100 probes of 100 ms; feed some margin beyond it.
-        probs.extend(std::iter::repeat_n(0.5f32, 105));
-        let mut seg = build(0, false);
+        for i in 0..105 {
+            probs.push(if i % 2 == 0 { 0.5 } else { 0.0 });
+        }
         let events = run(&mut seg, &probs);
         assert_eq!(starts(&events), 1, "onset fires at the first probe");
         assert_eq!(aborts(&events), 1, "the guard must abort the onset");
@@ -1108,6 +1119,24 @@ mod tests {
         let events = run(&mut seg, &[0.9, 0.2, 0.9, 0.0, 0.0, 0.0]);
         assert_eq!(starts(&events), 1, "got {events:?}");
         assert_eq!(segments(&events).len(), 1, "got {events:?}");
+    }
+
+    /// Regression from the 2026-12-05 production log: a real phrase started at
+    /// 0.756, dipped to 0.313 and recovered to 0.624. The old confirmation
+    /// required two probes >= 0.65 and aborted it as `UnconfirmedOnset`, so the
+    /// phrase never reached the ASR. Continuations must count at the end
+    /// threshold: 0.624 is speech-like and confirms the turn.
+    #[test]
+    fn borderline_continuation_between_thresholds_confirms() {
+        let mut seg = build(0, false);
+        let events = run(&mut seg, &[0.756, 0.313, 0.624, 0.0, 0.0, 0.0]);
+        assert_eq!(starts(&events), 1, "onset must fire: {events:?}");
+        assert_eq!(
+            segments(&events).len(),
+            1,
+            "0.624 must count toward confirmation: {events:?}"
+        );
+        assert_eq!(aborts(&events), 0, "the phrase must not abort: {events:?}");
     }
 
     /// P5 (contract): the finalized segment extends at least `silence_ms`

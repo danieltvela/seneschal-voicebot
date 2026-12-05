@@ -23,7 +23,7 @@ Read from `.env` (dotenvy loads automatically):
 | `VAD_SILENCE_MS` | `300` | Trailing silence that closes a segment. For Nemotron the effective local close is `max(800, VAD_SILENCE_MS + 300)`; there is no server endpointing or commit. |
 | `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech), including the local `SpeechStart`/barge-in onset. |
 | `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. |
-| `VAD_CONFIRM_PROBES` | `2` | Speech probes required before the VAD *confirms* a segment (N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated). `SpeechStart` still fires on the first speech probe; an unconfirmed blip ends with `SpeechAborted`. |
+| `VAD_CONFIRM_PROBES` | `2` | Speech-like probes required before the VAD *confirms* a segment (N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated). The onset probe must reach `VAD_START_THRESHOLD`; continuation probes count at/above `VAD_END_THRESHOLD` (hysteresis), so a real phrase that dips to ~0.6 is not aborted. `SpeechStart` still fires on the first speech probe; an unconfirmed blip ends with `SpeechAborted`. |
 | `VAD_PROBE_MS` | `200` | VAD probe window. 100 ms windows make Silero's probability oscillate (calibration audit `vad_probe_calibration`); keep 200 ms unless measuring. |
 | `VAD_PREROLL_MS` | `300` | Real-audio pre-roll prepended to confirmed segments: preserves the utterance onset the VAD threshold crossed late. |
 | `VAD_POST_ROLL_MS` | `200` | Grace after the silence timeout for the legacy providers; the Nemotron runtime uses one close point (`hold_ms`) without a second detector. |
