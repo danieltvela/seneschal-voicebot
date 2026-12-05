@@ -5,7 +5,7 @@ use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 /// Raw audio data from the microphone
 #[derive(Debug, Clone)]
@@ -142,8 +142,9 @@ impl AudioCapture {
     ///
     /// When multiple devices share the same name (e.g. USB and Bluetooth variants of the
     /// same headset), appending `#N` selects the Nth match (0-based). Without an index
-    /// suffix, the first candidate whose `default_input_config()` succeeds is used, which
-    /// skips Bluetooth HFP entries that advertise a config but fail on stream open.
+    /// suffix, a **16 kHz mono** candidate is preferred (the Bluetooth HFP microphone);
+    /// otherwise the first candidate whose `default_input_config()` succeeds is used,
+    /// which skips entries that advertise a config but fail on stream open.
     fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<Device> {
         let (name_filter, index) = Self::parse_device_name(name);
         let name_lower = name_filter.to_lowercase();
@@ -179,7 +180,11 @@ impl AudioCapture {
             });
         }
 
-        // No index — pick the first candidate whose default config succeeds
+        // No index — prefer the 16 kHz mono HFP microphone. A Bluetooth dongle
+        // enumerates several 44.1/48 kHz stereo plugin endpoints with the same
+        // name; those are not the headset microphone and would be nearest-
+        // resampled (aliased) downstream.
+        let mut fallback: Option<(Device, String, u32, u16)> = None;
         for device in candidates {
             let desc = device
                 .description()
@@ -187,19 +192,40 @@ impl AudioCapture {
                 .unwrap_or_default();
             match device.default_input_config() {
                 Ok(cfg) => {
-                    info!(
-                        target: "audio",
-                        "Selected input device: {} ({} Hz, {} ch)",
-                        desc,
-                        cfg.sample_rate(),
-                        cfg.channels()
-                    );
-                    return Ok(device);
+                    let rate = cfg.sample_rate();
+                    let channels = cfg.channels();
+                    if rate == 16_000 && channels == 1 {
+                        info!(
+                            target: "audio",
+                            "Selected input device: {} ({} Hz, {} ch)",
+                            desc, rate, channels
+                        );
+                        return Ok(device);
+                    }
+                    if fallback.is_none() {
+                        info!(
+                            target: "audio",
+                            "Candidate input device: {} ({} Hz, {} ch) — not 16 kHz mono",
+                            desc, rate, channels
+                        );
+                        fallback = Some((device, desc, rate, channels));
+                    }
                 }
                 Err(e) => {
                     info!(target: "audio", "Skipping input device '{}': {}", desc, e);
                 }
             }
+        }
+
+        if let Some((device, desc, rate, channels)) = fallback {
+            warn!(
+                target: "audio",
+                "No 16 kHz mono input found for '{}'; using {} ({} Hz, {} ch). \
+                 The Bluetooth headset may be off or in A2DP mode; the capture \
+                 will be resampled. Check the device list and the headset profile.",
+                name_filter, desc, rate, channels
+            );
+            return Ok(device);
         }
 
         Err(anyhow!(
