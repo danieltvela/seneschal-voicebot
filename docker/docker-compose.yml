@@ -362,9 +362,9 @@ services:
       - "8000"
       - --trust-remote-code
       - --max-model-len
-      - "16384"
+      - "196608"
       - --max-num-seqs
-      - "128"
+      - "4"
       - --tensor-parallel-size
       - "1"
       - --speculative-config.method
@@ -578,7 +578,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["${GPU_PRIMARY:-0}"]  # STT owns the primary GPU
+              device_ids: ["${GPU_SECONDARY:-1}"]  # STT owns the primary GPU
               capabilities: [gpu]
     healthcheck:
       test: ["CMD", "/opt/nemo-speech/bin/nemo-speech", "health", "--url", "http://127.0.0.1:8080/ready"]
