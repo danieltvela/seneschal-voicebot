@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -56,26 +57,94 @@ pub async fn tts_task(
     let mut cancel_rx = events.barge_in_tx.subscribe();
     let mut first_sentence = true;
     let mut last_utterance_id: Option<u64> = None;
+    // Frames preserved from a cancelled turn's queue (newer turns must still
+    // play). They are processed before reading the channel again.
+    let mut deferred_frames: VecDeque<PipelineFrame> = VecDeque::new();
 
     loop {
         // Barge-in is polled on every iteration — including while sentences are
-        // queued — so a barge-in stops playback and drops the whole remaining
-        // queue immediately, never after the response has drained.
-        let next = tokio::select! {
-            biased;
-            _ = cancel_rx.recv() => {
+        // queued or deferred — so a barge-in stops playback and drops the
+        // cancelled turn's remaining queue immediately.
+        match cancel_rx.try_recv() {
+            Ok(cancel) => {
+                let cancel_id = Some(cancel);
+                if !should_apply_cancel(cancel_id, &pipeline_state_tx) {
+                    if cancel != 0 {
+                        drop_frames_for_turn(&mut sentences_rx, &mut deferred_frames, cancel);
+                    }
+                    play_cancel.store(false, Ordering::SeqCst);
+                    continue;
+                }
                 handle_barge_in(
                     &play_cancel,
                     &pipeline_state_tx,
                     &mut sentences_rx,
+                    &mut deferred_frames,
                     &mut cancel_rx,
                     &mut first_sentence,
                     &tui_tx,
                     &announcement_window,
-                ).await;
+                    cancel_id,
+                )
+                .await;
                 continue;
             }
-            frame = sentences_rx.recv() => frame,
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                // Lost messages: conservatively cancel the active turn.
+                handle_barge_in(
+                    &play_cancel,
+                    &pipeline_state_tx,
+                    &mut sentences_rx,
+                    &mut deferred_frames,
+                    &mut cancel_rx,
+                    &mut first_sentence,
+                    &tui_tx,
+                    &announcement_window,
+                    None,
+                )
+                .await;
+                continue;
+            }
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => {}
+        }
+
+        let next = if let Some(frame) = deferred_frames.pop_front() {
+            Some(frame)
+        } else {
+            tokio::select! {
+                biased;
+                cancel = cancel_rx.recv() => {
+                    let cancel_id = cancel.ok();
+                    if !should_apply_cancel(cancel_id, &pipeline_state_tx) {
+                        // A stale onset (a newer Thinking/Speaking turn is in
+                        // the FSM) must still drop the old turn's queued audio,
+                        // but without touching the current turn or `play_cancel`.
+                        if let Some(id) = cancel_id
+                            && id != 0
+                        {
+                            drop_frames_for_turn(&mut sentences_rx, &mut deferred_frames, id);
+                        }
+                        // The controller set this eagerly for the old turn; do
+                        // not let it cancel the newer turn's playback.
+                        play_cancel.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+                    handle_barge_in(
+                        &play_cancel,
+                        &pipeline_state_tx,
+                        &mut sentences_rx,
+                        &mut deferred_frames,
+                        &mut cancel_rx,
+                        &mut first_sentence,
+                        &tui_tx,
+                        &announcement_window,
+                        cancel_id,
+                    ).await;
+                    continue;
+                }
+                frame = sentences_rx.recv() => frame,
+            }
         };
 
         match next {
@@ -119,33 +188,32 @@ pub async fn tts_task(
                         sample_rate: tts_sample_rate,
                         cancel: &play_cancel,
                         has_audio_device,
+                        utterance_id,
                     },
                 )
                 .await;
 
-                let playback_completed = match outcome {
-                    SentenceOutcome::Completed => true,
-                    SentenceOutcome::Cancelled => false,
-                    SentenceOutcome::Error(e) => {
-                        error!(target: "tts", "TTS synthesis error: {}", e);
-                        if let Some(ref tx) = tui_tx {
-                            tx.send(TuiEvent::Error(format!("TTS synthesis error: {e}")))
-                                .ok();
-                        }
-                        true
+                if let SentenceOutcome::Error(e) = &outcome {
+                    error!(target: "tts", "TTS synthesis error: {}", e);
+                    if let Some(ref tx) = tui_tx {
+                        tx.send(TuiEvent::Error(format!("TTS synthesis error: {e}")))
+                            .ok();
                     }
-                };
+                }
 
-                if !playback_completed {
-                    // Cancelled mid-playback: barge-in path drains and resets.
+                if let SentenceOutcome::Cancelled(cancel_id) = outcome {
+                    // Cancelled mid-playback: barge-in path drains only the
+                    // cancelled turn and preserves newer turns.
                     handle_barge_in(
                         &play_cancel,
                         &pipeline_state_tx,
                         &mut sentences_rx,
+                        &mut deferred_frames,
                         &mut cancel_rx,
                         &mut first_sentence,
                         &tui_tx,
                         &announcement_window,
+                        Some(cancel_id),
                     )
                     .await;
                     continue;
@@ -184,8 +252,9 @@ pub async fn tts_task(
 /// Result of synthesising + playing one sentence.
 enum SentenceOutcome {
     Completed,
-    /// Barge-in interrupted playback (the caller must run the barge-in path).
-    Cancelled,
+    /// Barge-in interrupted playback. The payload is the cancelled turn id
+    /// (`0` = wildcard), so the caller preserves sentences from newer turns.
+    Cancelled(u64),
     Error(anyhow::Error),
 }
 
@@ -205,23 +274,33 @@ async fn exec_sentence(
     // any audio is played.
     let mut cancel_rx = events.barge_in_tx.subscribe();
 
-    let mut stream = {
+    let synth_result = {
         let engine_guard = tts.read().await;
         let synth = engine_guard.synthesize_stream(args.sentence);
         tokio::pin!(synth);
-        tokio::select! {
-            biased;
-            _ = cancel_rx.recv() => return SentenceOutcome::Cancelled,
-            r = &mut synth => match r {
-                Ok(s) => s,
-                Err(e) => return SentenceOutcome::Error(e),
-            },
+        'synth: loop {
+            tokio::select! {
+                biased;
+                cancel = cancel_rx.recv() => {
+                    let cancel_id = cancel.ok().unwrap_or(0);
+                    if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
+                        continue 'synth;
+                    }
+                    return SentenceOutcome::Cancelled(cancel_id);
+                }
+                r = &mut synth => break 'synth r,
+            }
         }
     };
 
+    let mut stream = match synth_result {
+        Ok(stream) => stream,
+        Err(error) => return SentenceOutcome::Error(error),
+    };
+
     // A cancel that arrived while a non-streaming backend was synthesizing.
-    if cancel_rx.try_recv().is_ok() {
-        return SentenceOutcome::Cancelled;
+    if let Some(cancel_id) = drain_sentence_cancels(&mut cancel_rx, args.utterance_id) {
+        return SentenceOutcome::Cancelled(cancel_id);
     }
 
     // Remote sink owns playback: accumulate chunks and send one packet.
@@ -230,7 +309,13 @@ async fn exec_sentence(
         let mut all: Vec<f32> = Vec::new();
         loop {
             tokio::select! {
-                _ = cancel_rx.recv() => return SentenceOutcome::Cancelled,
+                cancel = cancel_rx.recv() => {
+                    let cancel_id = cancel.ok().unwrap_or(0);
+                    if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
+                        continue;
+                    }
+                    return SentenceOutcome::Cancelled(cancel_id);
+                }
                 chunk = stream.rx.recv() => match chunk {
                     Some(chunk) => all.extend_from_slice(&chunk),
                     None => break,
@@ -255,7 +340,22 @@ async fn exec_sentence(
 
     if !args.has_audio_device {
         // Headless: drain the stream so the producer task finishes cleanly.
-        while stream.rx.recv().await.is_some() {}
+        loop {
+            tokio::select! {
+                cancel = cancel_rx.recv() => {
+                    let cancel_id = cancel.ok().unwrap_or(0);
+                    if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
+                        continue;
+                    }
+                    return SentenceOutcome::Cancelled(cancel_id);
+                }
+                chunk = stream.rx.recv() => {
+                    if chunk.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
         return SentenceOutcome::Completed;
     }
 
@@ -266,10 +366,14 @@ async fn exec_sentence(
 
     loop {
         tokio::select! {
-            _ = cancel_rx.recv() => {
+            cancel = cancel_rx.recv() => {
+                let cancel_id = cancel.ok().unwrap_or(0);
+                if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
+                    continue;
+                }
                 session.finish();
                 drop(stream);
-                return SentenceOutcome::Cancelled;
+                return SentenceOutcome::Cancelled(cancel_id);
             }
             chunk = stream.rx.recv() => {
                 match chunk {
@@ -277,7 +381,9 @@ async fn exec_sentence(
                         if args.cancel.load(Ordering::Relaxed) {
                             session.finish();
                             drop(stream);
-                            return SentenceOutcome::Cancelled;
+                            // No broadcast id was consumed here; cancel only the
+                            // sentence's own turn and preserve newer ones.
+                            return SentenceOutcome::Cancelled(args.utterance_id);
                         }
                         session.push(&samples);
                     }
@@ -301,17 +407,94 @@ struct TtsEngineStreamArgs<'a> {
     sample_rate: u32,
     cancel: &'a Arc<AtomicBool>,
     has_audio_device: bool,
+    utterance_id: u64,
 }
 
-/// Handle a barge-in: cancel playback, drain queues, reset per-turn state.
+/// Whether a barge-in belongs to the sentence currently being synthesized.
+fn cancel_matches(cancel_id: u64, utterance_id: u64) -> bool {
+    cancel_id == 0 || cancel_id == utterance_id
+}
+
+/// Drain queued barge-ins, returning the cancelled id when one belongs to
+/// `utterance_id` (or `0` for a manual wildcard).
+fn drain_sentence_cancels(
+    cancel_rx: &mut broadcast::Receiver<u64>,
+    utterance_id: u64,
+) -> Option<u64> {
+    loop {
+        match cancel_rx.try_recv() {
+            Ok(id) => {
+                if cancel_matches(id, utterance_id) {
+                    return Some(id);
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => return Some(0),
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => return None,
+        }
+    }
+}
+
+/// Whether this barge-in still applies to the FSM.
+///
+/// A stale onset (a different Thinking/Speaking turn is active) is ignored.
+/// Idle/Listening/Paused do not prove staleness: the controller sets Listening
+/// immediately after broadcasting, so an old turn's queued audio must still be
+/// cleaned up. `try_set_idle_for` separately prevents a newer turn from being
+/// idled.
+fn should_apply_cancel(
+    cancel_id: Option<u64>,
+    pipeline_state_tx: &Arc<watch::Sender<PipelineState>>,
+) -> bool {
+    let Some(id) = cancel_id else {
+        return true;
+    };
+    if id == 0 {
+        return true;
+    }
+    match *pipeline_state_tx.borrow() {
+        PipelineState::Thinking { utterance_id } | PipelineState::Speaking { utterance_id } => {
+            utterance_id == id
+        }
+        _ => true,
+    }
+}
+
+/// Turn id carried by a TTS frame, when it has one.
+fn frame_turn_id(frame: &PipelineFrame) -> Option<u64> {
+    match frame {
+        PipelineFrame::SentenceReady { utterance_id, .. }
+        | PipelineFrame::LLMResponseDone { utterance_id, .. } => Some(*utterance_id),
+        _ => None,
+    }
+}
+
+/// Drop only the frames belonging to `cancel_id`, preserving newer turns.
+fn drop_frames_for_turn(
+    sentences_rx: &mut mpsc::Receiver<PipelineFrame>,
+    deferred_frames: &mut VecDeque<PipelineFrame>,
+    cancel_id: u64,
+) {
+    deferred_frames.retain(|frame| frame_turn_id(frame) != Some(cancel_id));
+    while let Ok(frame) = sentences_rx.try_recv() {
+        if frame_turn_id(&frame) != Some(cancel_id) {
+            deferred_frames.push_back(frame);
+        }
+    }
+}
+
+/// Handle a barge-in: cancel playback, drain the cancelled turn's queue, and
+/// preserve frames belonging to newer turns for later playback.
 async fn handle_barge_in(
     play_cancel: &Arc<AtomicBool>,
     pipeline_state_tx: &Arc<watch::Sender<PipelineState>>,
     sentences_rx: &mut mpsc::Receiver<PipelineFrame>,
+    deferred_frames: &mut VecDeque<PipelineFrame>,
     cancel_rx: &mut broadcast::Receiver<u64>,
     first_sentence: &mut bool,
     tui_tx: &Option<TuiEventTx>,
     announcement_window: &Arc<Mutex<crate::pipeline::announcement_window::AnnouncementWindow>>,
+    cancel_id: Option<u64>,
 ) {
     // The speech-event path may already have requested cancellation directly
     // (`AudioEvents` sets the flag so a producer blocked inside
@@ -321,12 +504,56 @@ async fn handle_barge_in(
     play_cancel.store(true, Ordering::SeqCst);
     announcement_window.lock().unwrap().finish_playback();
 
-    while sentences_rx.try_recv().is_ok() {}
+    let cancel_turn = match cancel_id {
+        Some(0) | None => None, // wildcard: drop every queued response
+        Some(id) => Some(id),
+    };
+    match cancel_turn {
+        None => deferred_frames.clear(),
+        Some(id) => deferred_frames.retain(|frame| frame_turn_id(frame) != Some(id)),
+    }
+    let mut kept = VecDeque::new();
+    while let Ok(frame) = sentences_rx.try_recv() {
+        let keep = match cancel_turn {
+            None => false,
+            Some(id) => frame_turn_id(&frame) != Some(id),
+        };
+        if keep {
+            kept.push_back(frame);
+        }
+    }
+    // Newer-turn frames drained from the channel go after the frames already
+    // deferred from earlier cancellations.
+    deferred_frames.extend(kept);
     while cancel_rx.try_recv().is_ok() {}
 
     *first_sentence = true;
     play_cancel.store(false, Ordering::SeqCst);
 
+    try_set_idle_for(pipeline_state_tx, tui_tx, announcement_window, cancel_id);
+}
+
+/// Return to Idle only when this barge-in still refers to the active turn.
+///
+/// A new onset broadcasts the transcript id that must be cancelled, or
+/// `u64::MAX` when no LLM turn was active. Scheduling can make this actor
+/// observe that broadcast after the interrupting utterance's final has already
+/// started a new turn; comparing ids prevents the old cancellation from idling
+/// the new turn. `None`/`0` is a manual wildcard barge-in (Control/shutdown)
+/// and always applies.
+fn try_set_idle_for(
+    pipeline_state_tx: &Arc<watch::Sender<PipelineState>>,
+    tui_tx: &Option<TuiEventTx>,
+    announcement_window: &Arc<Mutex<crate::pipeline::announcement_window::AnnouncementWindow>>,
+    cancel_id: Option<u64>,
+) {
+    let state = pipeline_state_tx.borrow().clone();
+    if let Some(id) = cancel_id
+        && id != 0
+        && state.utterance_id() != Some(id)
+    {
+        return;
+    }
     try_set_idle(pipeline_state_tx, tui_tx, announcement_window);
 }
 
@@ -562,6 +789,96 @@ mod state_tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn should_apply_cancel_keeps_cleanup_while_listening() {
+        let (tx, _rx) = watch::channel(PipelineState::Listening { utterance_id: 9 });
+        assert!(
+            should_apply_cancel(Some(1), &Arc::new(tx)),
+            "a listening state does not prove the broadcast is stale"
+        );
+
+        let (tx, _rx) = watch::channel(PipelineState::Thinking { utterance_id: 2 });
+        let tx = Arc::new(tx);
+        assert!(should_apply_cancel(Some(2), &tx));
+        assert!(!should_apply_cancel(Some(1), &tx));
+    }
+
+    #[tokio::test]
+    async fn barge_in_preserves_frames_from_newer_turns() {
+        let events = Arc::new(PipelineEvents::new());
+        let mut cancel_rx = events.barge_in_tx.subscribe();
+        let (frame_tx, mut frame_rx) = mpsc::channel::<PipelineFrame>(16);
+        frame_tx
+            .send(PipelineFrame::SentenceReady {
+                utterance_id: 1,
+                sentence: "vieja.".into(),
+            })
+            .await
+            .unwrap();
+        frame_tx
+            .send(PipelineFrame::SentenceReady {
+                utterance_id: 2,
+                sentence: "nueva.".into(),
+            })
+            .await
+            .unwrap();
+        let (state_tx, _state_rx) = watch::channel(PipelineState::Idle);
+        let aw = Arc::new(Mutex::new(AnnouncementWindow::new()));
+        let play_cancel = Arc::new(AtomicBool::new(false));
+        let mut first_sentence = false;
+        let mut deferred = VecDeque::new();
+
+        handle_barge_in(
+            &play_cancel,
+            &Arc::new(state_tx),
+            &mut frame_rx,
+            &mut deferred,
+            &mut cancel_rx,
+            &mut first_sentence,
+            &None,
+            &aw,
+            Some(1),
+        )
+        .await;
+
+        assert_eq!(deferred.len(), 1, "the newer-turn sentence must survive");
+        assert!(matches!(
+            deferred.front(),
+            Some(PipelineFrame::SentenceReady {
+                utterance_id: 2,
+                ..
+            })
+        ));
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "the cancelled turn's sentence must be dropped"
+        );
+    }
+
+    /// A stale onset broadcast (its id belongs to the previous turn) must not
+    /// idle the turn that started afterwards. Manual `0`/`None` still apply.
+    #[test]
+    fn stale_cancel_does_not_idle_a_newer_turn() {
+        let aw = Arc::new(Mutex::new(AnnouncementWindow::new()));
+        let (tx, rx) = watch::channel(PipelineState::Thinking { utterance_id: 2 });
+        let tx = Arc::new(tx);
+
+        try_set_idle_for(&tx, &None, &aw, Some(1));
+        assert_eq!(
+            rx.borrow().utterance_id(),
+            Some(2),
+            "cancel id 1 must not idle turn 2"
+        );
+
+        try_set_idle_for(&tx, &None, &aw, Some(2));
+        assert_eq!(rx.borrow().control_wire_state(), "idle");
+
+        let (tx, rx) = watch::channel(PipelineState::Thinking { utterance_id: 3 });
+        let tx = Arc::new(tx);
+        try_set_idle_for(&tx, &None, &aw, None);
+        assert_eq!(rx.borrow().control_wire_state(), "idle");
     }
 
     /// `try_set_idle` must only reset active states — never `Idle` (no-op),

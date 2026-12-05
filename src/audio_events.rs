@@ -294,10 +294,10 @@ impl<'a> AudioEvents<'a> {
                 *self.last_speech_at.lock().unwrap() = Instant::now();
 
                 info!(target: "pipeline", "SpeechStart — firing BARGE_IN");
-                self.events
-                    .barge_in_tx
-                    .send(self.utterance_epoch.load(Ordering::SeqCst))
-                    .ok();
+                // Legacy path only: wildcard barge-in. The production voice
+                // pipeline tags cancellations with the active turn id so a
+                // stale onset cannot idle a newer turn.
+                self.events.barge_in_tx.send(0).ok();
                 // Barge-in cancels the LLM request, the SentenceSplitter and
                 // TTS (queue + playback) — never the STT/VAD pipeline: the
                 // utterance that just started keeps accumulating here.
@@ -1835,7 +1835,7 @@ mod tests {
         assert_eq!(
             f.barge_in_rx.try_recv().ok(),
             Some(0),
-            "barge-in must fire with the interrupted epoch"
+            "barge-in must fire with the wildcard cancel id"
         );
         assert_eq!(f.ctx.utterance_epoch(), 1);
         assert_eq!(f.ctx.active_segment_seq(), 7);
@@ -1975,7 +1975,7 @@ mod tests {
         f.ctx
             .handle(SpeechEvent::SpeechStart { segment_seq: 2 }, &[0.1; 1600])
             .await;
-        assert_eq!(f.barge_in_rx.try_recv().ok(), Some(1));
+        assert_eq!(f.barge_in_rx.try_recv().ok(), Some(0));
         f.ctx
             .handle(
                 SpeechEvent::SpeechEnd {

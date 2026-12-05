@@ -8,14 +8,20 @@ There is no inter-service communication; everything runs in-process.
 
 ```
 Microphone → AudioCapture (CPAL)
-           → SttProvider (trait: WhisperSttProvider or ParakeetSttProvider)
-             → Silero VAD (shared across providers)
-             → Whisper transcription (whisper-cpp-plus) OR Parakeet TDT (ONNX)
-           → LLM (OpenAI-compatible SSE streaming)
-           → SentenceSplitter    ← fires per sentence as tokens arrive
-           → TTS synthesizer     ← AvSpeech or Kokoro; sentence N overlaps playback of N-1
+           → crates/asr (local Silero VAD + one Nemotron REST request per utterance)
+             ├─ SpeechStart  ──► VoiceController: barge-in + Listening
+             ├─ UtteranceReady(complete PCM)
+             └─ SpeechEnd(final) ──► VoiceController: turn gating
+           → llm_task (OpenAI-compatible SSE streaming + tools + session/DB)
+           → sen_task (SentenceSplitter; fires per sentence as tokens arrive)
+           → tts_task (AvSpeech/Kokoro/OpenAI; sentence N overlaps playback of N-1)
            → AudioOutput (CPAL)
 ```
+
+The hot path is linear and Pipecat-style. `src/voice/` owns the pipeline wiring:
+`VoiceController` turns STT events into exactly one accepted transcript per
+utterance, then the existing LLM/sentence/TTS actors run the response. Barge-in
+is tagged with the turn it cancels so a stale onset cannot idle a newer turn.
 
 All GPU/CPU-heavy work runs in `tokio::task::spawn_blocking` threads so the async event
 loop stays unblocked.
@@ -26,12 +32,15 @@ loop stays unblocked.
 
 ```
 src/
-├── main.rs                    # Pipeline orchestration, pipeline tasks, VAD loop
+├── main.rs                    # Process wiring, audio loop, TUI/Control services
 ├── lib.rs                     # Library exports
 ├── config.rs                  # All config (env-var driven)
+├── voice/
+│   ├── mod.rs                 # VoicePipeline::start + stage wiring
+│   └── controller.rs          # STT events → barge-in + one transcript per turn
 ├── daemon.rs                  # InferenceDaemon — proactive suggestions
 ├── eyes.rs                    # EYES visual awareness daemon
-├── e2e_tests.rs               # End-to-end tests
+├── e2e_tests.rs               # End-to-end tests (legacy harness, test-only)
 │
 ├── audio/
 │   ├── mod.rs
@@ -61,15 +70,15 @@ src/
 │   ├── piper.rs               # PiperTts — reference only, not integrated
 │   └── sentence.rs            # SentenceSplitter — buffers tokens; emits on punctuation
 │
-├── pipeline/
-│   ├── mod.rs
-│   ├── fsm.rs                 # PipelineState FSM (Idle/Listening/Thinking/Speaking/Paused)
-│   ├── state.rs               # PipelineEvents channel types
-│   ├── frames.rs              # PipelineFrame — utterance data carrier
-│   ├── llm_task.rs            # LLM streaming task (per utterance)
-│   ├── sen_task.rs            # Sentence splitting task
-│   ├── tts_task.rs            # TTS synthesis + playback task
-│   └── consolidation.rs       # Context consolidation (summarization)
+crates/seneschal-core/src/pipeline/
+├── mod.rs
+├── fsm.rs                 # PipelineState FSM (Idle/Listening/Thinking/Speaking/Paused)
+├── state.rs               # PipelineEvents channel types
+├── frames.rs              # PipelineFrame — utterance data carrier
+├── llm_task.rs            # LLM streaming task (per turn; tools + session/DB)
+├── sen_task.rs            # Sentence splitting task
+├── tts_task.rs            # TTS synthesis + playback task
+└── consolidation.rs       # Context consolidation (summarization)
 │
 ├── tools/                     # Tool registry + individual tool implementations
 │   ├── mod.rs                 # ToolRegistry, Tool trait
@@ -149,7 +158,7 @@ All its public methods are marked `#[allow(dead_code)]`. It is kept for referenc
 ### STT — Queue-backed Nemotron
 
 Location: `crates/asr/`; pipeline-side event disposition in
-`src/audio_events.rs`.
+`src/voice/controller.rs`.
 
 The default runtime is one local VAD and an independent HTTP request per
 utterance:
@@ -215,10 +224,9 @@ output before tokens reach TTS or tool detection.
 
 ## Pipeline FSM
 
-Location: `src/pipeline/`
+Location: `crates/seneschal-core/src/pipeline/` + `src/voice/`
 
-The pipeline is implemented as a finite state machine with per-utterance tasks.
-Each utterance gets a unique `utterance_id` tracked through all states.
+The pipeline is a linear chain of actors with a single `PipelineState` FSM:
 
 ```rust
 pub enum PipelineState {
@@ -230,18 +238,26 @@ pub enum PipelineState {
 }
 ```
 
-State is held in a `watch::Sender<PipelineState>`. Each task that owns a transition
-writes directly with no central coordinator on the hot path. Observers (TUI, Control API)
-subscribe via `watch::Receiver::changed()`.
+State is held in a `watch::Sender<PipelineState>`. Each actor writes the
+transitions it owns (controller: Listening/Idle on rejected turns; LLM:
+Thinking; TTS: Speaking/Idle; consolidation: Paused). Observers (TUI, Control
+API) subscribe via `watch::Receiver::changed()`.
 
-Per-utterance tasks:
-- `llm_task` — streams tokens from `OpenAIClient`, detects tools, feeds SentenceSplitter
-- `sen_task` — token buffering and sentence boundary detection
-- `tts_task` — synthesis and playback via `TtsEngine` + `AudioOutput`
-- `consolidation_task` — context summarization when history grows too large
+Actors:
+- `VoiceController` (`src/voice/controller.rs`) — consumes
+  `SpeechEvent`s, decides whether a final becomes a user turn, applies
+  speaker/mode/wake-word gating, and requests barge-in at the acoustic onset.
+- `llm_task` — streams tokens from the OpenAI-compatible client, detects
+  tools, persists the session, and emits `PipelineFrame::LLMToken` /
+  `LLMResponseDone`.
+- `sen_task` — token buffering and sentence boundary detection.
+- `tts_task` — synthesis and playback via `TtsEngine` + `AudioOutput`.
+- `consolidation_task` — context summarization when history grows too large.
 
-`PipelineFrame` carries utterance data (transcript, LLM response, tools used) between tasks.
-`PipelineEvents` is the channel type for inter-task communication.
+`PipelineFrame` carries utterance data between actors. `PipelineEvents` carries
+the barge-in broadcast; the payload is the turn id being cancelled (`0` = manual
+wildcard, `u64::MAX` = no active turn). Reusing the turn id is what keeps a
+late onset broadcast from cancelling a turn that started afterwards.
 
 ---
 
@@ -307,14 +323,13 @@ Recommended ports: `WS_PORT=9090`, `CONTROL_PORT=9001`. Control binds `0.0.0.0`.
 
 ```
 SpeechStart  (local VAD, at the acoustic onset)
-  ├─ barge-in: if pipeline running → broadcast cancel (LLM request + TTS
-     queue/playback + splitter + filler); STT/VAD and queued utterances
-     are never cancelled
+  ├─ VoiceController: barge-in (turn-tagged) + TUI/FSM Listening
   └─ UtteranceReady(seq, complete PCM) → FIFO ASR queue
 
-SpeechEnd(transcript)
-  ├─ wait until no newer speech is open, dispatch results in acoustic order
-  ├─ spawn llm_task(transcript, ...)
+SpeechEnd(final)
+  ├─ VoiceController: NoSpeechGate + speaker/mode/wake-word gate
+  ├─ queue the final until the user is no longer speaking; drain in acoustic order
+  ├─ PipelineFrame::TranscriptReady → llm_task
   │   ├─ OpenAIClient.stream(messages, tools)
   │   ├─ sen_task buffers tokens, emits on punctuation
   │   └─ tts_task.synthesize(sentence) → AudioOutput.play_blocking()
@@ -322,14 +337,30 @@ SpeechEnd(transcript)
   └─ spawn maybe_consolidate()
 ```
 
+Partials and shadow reports never reach the LLM in the production path; only an
+authoritative `SpeechEnd` (or typed abort) closes a segment.
+
 ### Barge-in
 
 The moment `SpeechStart` fires (the acoustic onset, first speech probe), while a response is active:
-1. `events.barge_in_tx.send(utterance_id)` — broadcast to all pipeline tasks via `tokio::sync::broadcast`
+1. `VoiceController` broadcasts the id of the LLM turn being cancelled
+   (`0` = manual Control wildcard, `u64::MAX` = no active turn)
 2. Each task's `cancel_rx.recv()` triggers inside its `tokio::select!` loop
-3. **LLM task**: cancels a request that is in flight — including one just sent (the HTTP round-trip is raced against `cancel_rx`, not awaited unguarded) — aborts the stream handle, drops the token receiver, breaks the tool loop. A running foreground tool call is abandoned; a **deep-worker task already dispatched keeps running** (only a pending `run_deep_task` launch is skipped).
-4. **SEN task**: drains remaining tokens from `llm_rx`, resets the `SentenceSplitter`, flushes buffered state
-5. **TTS task**: `cancel_rx` is polled on **every** loop iteration (sentences are no longer drained via an unguarded `try_recv`), so it sets `play_cancel.store(true, SeqCst)` so the CPAL callback stops writing audio, drains the whole queued response, and resets `play_cancel` back to `false`. The per-sentence synthesis subscribes to `barge_in_tx` *before* it starts, so a barge-in during synthesis is honored (a cancel already pending when synthesis ends aborts playback).
+3. **LLM task**: ignores broadcasts that do not match its current turn id;
+   for a matching one it cancels a request that is in flight — including one
+   just sent (the HTTP round-trip is raced against `cancel_rx`, not awaited
+   unguarded) — aborts the stream handle, drops the token receiver, breaks the
+   tool loop. A running foreground tool call is abandoned; a **deep-worker
+   task already dispatched keeps running** (only a pending `run_deep_task`
+   launch is skipped).
+4. **SEN task**: drains remaining tokens from `llm_rx`, resets the
+   `SentenceSplitter`, flushes buffered state
+5. **TTS task**: a matching cancel sets `play_cancel.store(true, SeqCst)` so
+   the CPAL callback stops writing audio, drains the whole queued response, and
+   resets `play_cancel` back to `false`. A stale broadcast (the turn id no
+   longer matches the FSM) only clears the eager `play_cancel` request; it does
+   not drop a newer response. The per-sentence synthesis subscribes to
+   `barge_in_tx` *before* it starts, so a barge-in during synthesis is honored.
 6. **Filler**: the background "processing" tone is stopped.
 7. **STT/VAD are never cancelled**: the utterance that just started keeps accumulating, its ASR request/queue position is preserved, and every closed segment eventually produces a final or typed abort.
 

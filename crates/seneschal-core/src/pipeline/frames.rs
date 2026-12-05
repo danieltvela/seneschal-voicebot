@@ -2,13 +2,21 @@
 ///
 /// Internal to the Rust pipeline: it never crosses the Control/Desktop wire
 /// schema. Legacy frames keep the historical pending-user append/reconcile
-/// heuristic in `llm_task`; agent-owned frames carry text already merged by the
-/// turn assembler, so they always start a distinct user message.
+/// heuristic in `llm_task`; controller-owned and agent-owned frames carry text
+/// that is already final for this turn, so they always start a distinct user
+/// message.
+/// Controller-owned turn ids live above this bit. The LLM actor reserves
+/// lower values for its own counter (text/system frames and legacy callers),
+/// and `0` remains the manual barge-in wildcard.
+pub const CONTROLLED_TURN_BASE: u64 = 1 << 63;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DispatchOrigin {
-    /// One acoustic segment per turn (policy disabled / production default).
+    /// Legacy `AudioEvents` frames: may append to a pending user message.
     #[default]
     Legacy,
+    /// The production `VoiceController`: every accepted final is its own turn.
+    VoiceController,
     /// A logical turn assembled across one or more acoustic segments.
     AgentOwned,
 }
@@ -21,9 +29,9 @@ pub enum DispatchOrigin {
 pub enum PipelineFrame {
     /// STT completed: transcript ready for the LLM actor.
     ///
-    /// For voice frames `utterance_id` is the assembler's logical turn ID
-    /// (`crates/seneschal-core/src/pipeline/turn_assembler.rs`), distinct from
-    /// the provider's acoustic `segment_seq` and from barge-in epochs.
+    /// The production controller mints a monotonic turn id in the high
+    /// namespace; the LLM actor reuses it (and reserves `0` for text/system
+    /// frames) so barge-in cancellation can be correlated end to end.
     TranscriptReady {
         utterance_id: u64,
         text: String,

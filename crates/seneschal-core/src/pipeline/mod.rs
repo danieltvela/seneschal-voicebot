@@ -13,7 +13,7 @@ pub use consolidation::{
     build_system_prompt, check_system_prompt_saturation, consolidation_task,
     run_consolidation_cycle,
 };
-pub use frames::{DispatchOrigin, PipelineFrame};
+pub use frames::{CONTROLLED_TURN_BASE, DispatchOrigin, PipelineFrame};
 #[allow(unused_imports)]
 pub use fsm::{PauseReason, PipelineState};
 pub use llm_task::{llm_task, truncate_chars};

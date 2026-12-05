@@ -7,10 +7,14 @@
 // analysis → seneschal_extras::analysis
 // audio → seneschal_core::audio
 
+// Legacy speech-event handler: kept only as a test fixture for the old
+// assembler/partial contracts. It is not part of the production binary.
+#[cfg(test)]
 mod audio_events;
 mod config;
 mod db;
 mod eot_capture;
+mod voice;
 // dream → seneschal_memory::dream
 // llm → seneschal_core::llm
 // memory → seneschal_core::memory
@@ -28,7 +32,7 @@ use anyhow::{Context, Result};
 use async_channel::bounded;
 use seneschal_common::tools::PromptBuildState;
 use seneschal_worker::AgentDelegate;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -38,6 +42,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, SeneschalEnv};
 use crate::db::{Database, Memory};
+use crate::voice::{VoiceInput, VoicePipelineDeps, start as start_voice_pipeline};
 use asr::create_provider;
 use seneschal_agents::agent_session::VisibleSessionManager;
 use seneschal_agents::herdr_session::HerdrSessionManager;
@@ -50,14 +55,12 @@ use seneschal_common::{PermissionGate, find_allow_option_id};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::audio_capture::{AudioCapture, AudioChunk, AudioLevels};
 use seneschal_core::audio::audio_transform::resample_nearest;
-use seneschal_core::audio::buffer::AudioBuffer;
 use seneschal_core::audio::output::AudioOutput;
 use seneschal_core::audio::speaker::SpeakerVerifier;
 use seneschal_core::llm::LlmSession;
 use seneschal_core::pipeline::{
     PipelineEvents, PipelineFrame, PipelineState, build_system_prompt,
-    check_system_prompt_saturation, consolidation_task, llm_task, run_consolidation_cycle,
-    sen_task, tts_task,
+    check_system_prompt_saturation, consolidation_task, run_consolidation_cycle,
 };
 use seneschal_core::profile::ProfileFact;
 use seneschal_core::stt::{NoSpeechGate, SpeechEvent, SttProvider};
@@ -103,7 +106,7 @@ fn openai_tts_config(config: &Config) -> OpenAiTtsConfig {
 }
 
 const AUDIO_CHANNEL_CAPACITY: usize = 200;
-const MAX_SPEECH_BUFFER_SECS: u32 = 30;
+
 // MIN_SPEECH_DURATION_MS moved to audio_events (its only user).
 
 // When the `avspeech` feature is enabled, the main thread must run CFRunLoop
@@ -1356,31 +1359,7 @@ async fn async_main() -> Result<()> {
 
     let (stt_tx, mut stt_rx) = mpsc::channel::<SpeechEvent>(32);
 
-    let mut speech_buffer = AudioBuffer::new(source_sample_rate, MAX_SPEECH_BUFFER_SECS);
-    let mut t_speech_start: Option<Instant> = None;
-    // Seq of the last VAD-committed segment processed from STT. A SpeechEnd
-    // with a different seq is stale (a barge-in opened a newer utterance) and
-    // is dropped (contract P2, doc/stt-contract.md).
-    let mut active_segment_seq: u64 = 0;
-    // Persists across per-batch `AudioEvents` values: filters stale,
-    // duplicate-revision and post-final partial diagnostics (issue #28).
-    let mut partial_diagnostic_gate = seneschal_core::stt::PartialDiagnosticGate::new();
-    // Owns logical user turns across one or more acoustic segments (issue #43).
-    // Legacy is the production default; #44 owns detector-driven activation.
-    let mut turn_assembler = seneschal_core::pipeline::TurnAssembler::legacy();
-    // Per-segment onset/audio ownership for late authoritative finals.
-    let mut segment_audio = audio_events::SegmentAudioStore::new();
-    // Queue-backed Nemotron: complete PCM, and results waiting for all
-    // acoustic closes to become terminal. Legacy providers leave these empty.
-    let mut utterance_audio: BTreeMap<u64, Arc<Vec<f32>>> = BTreeMap::new();
-    let mut owned_finals: BTreeMap<
-        u64,
-        (seneschal_core::stt::TranscriptionQuality, Arc<Vec<f32>>),
-    > = BTreeMap::new();
-
     let turn_commit_counter = Arc::new(AtomicU64::new(0));
-    let mut last_cleared_commit: u64 = 0;
-    let mut speech_buffer_start_offset: usize = 0;
 
     let non_user_streak = Arc::new(Mutex::new(0u8));
     let last_speech_at = Arc::new(Mutex::new(Instant::now()));
@@ -1562,16 +1541,6 @@ async fn async_main() -> Result<()> {
             }
         });
     }
-
-    #[cfg(feature = "tui")]
-    let tui_tx_llm: Option<seneschal_common::tui_events::TuiEventTx> = Some(tui_tx.clone());
-    #[cfg(not(feature = "tui"))]
-    let tui_tx_llm: Option<seneschal_common::tui_events::TuiEventTx> = None;
-
-    #[cfg(feature = "tui")]
-    let tui_tx_tts: Option<seneschal_common::tui_events::TuiEventTx> = Some(tui_tx.clone());
-    #[cfg(not(feature = "tui"))]
-    let tui_tx_tts: Option<seneschal_common::tui_events::TuiEventTx> = None;
 
     // ── Stuck-state watchdog task (issue #220, defense in depth) ────────────
     // Every `STUCK_STATE_POLL_SECS`, check the TUI state tracker: if the bar
@@ -1887,107 +1856,59 @@ async fn async_main() -> Result<()> {
     // `permission_gate` is created earlier (right after Config::from_env) so
     // it can be shared with the tool/agent setup that runs before this point.
 
-    let utterance_epoch = Arc::new(AtomicU64::new(0));
+    // ── Voice pipeline: controller → LLM → sentences → TTS ────────────────
+    // The hot path is linear now. `main.rs` only feeds STT events/audio into
+    // `voice_input_tx`; the producer of `transcript_tx` is shared with the
+    // TUI/Control paths for text input and notifications.
+    #[cfg(feature = "tui")]
+    let pipeline_tui_tx = Some(tui_tx.clone());
+    #[cfg(not(feature = "tui"))]
+    let pipeline_tui_tx: Option<seneschal_common::tui_events::TuiEventTx> = None;
+    #[cfg(feature = "control")]
+    let pipeline_control = Some(control_broadcast.clone());
+    #[cfg(not(feature = "control"))]
+    let pipeline_control: Option<seneschal_common::ControlBroadcast> = None;
 
-    // ── Sentences channel: sen_task + llm_task(errors) → tts_task ───────────
-    let (sentences_tx, sentences_rx) = tokio::sync::mpsc::channel::<PipelineFrame>(64);
-    // ── LLM token channel: llm_task → sen_task ────────────────────────────────
-    let (llm_tx, llm_rx) = tokio::sync::mpsc::channel::<PipelineFrame>(256);
-    // ── Transcript channel: audio loop + proactive → llm_task ────────────────
-    let (transcript_tx, transcript_rx) = tokio::sync::mpsc::channel::<PipelineFrame>(16);
+    let pipeline = start_voice_pipeline(VoicePipelineDeps {
+        events: Arc::clone(&events),
+        state_tx: Arc::clone(&pipeline_state_tx),
+        state_rx: pipeline_state_rx.clone(),
+        tui_tx: pipeline_tui_tx,
+        control_broadcast: pipeline_control,
+        llm_session: Arc::clone(&llm_session),
+        llm_client: llm_client.clone(),
+        db: db.clone(),
+        session_id,
+        tools: Arc::clone(&tools),
+        turn_commit_counter: Arc::clone(&turn_commit_counter),
+        proactive_tx: proactive_tx.clone(),
+        filler_controller: Arc::clone(&filler_controller),
+        llm_temperature: config.llm_temperature,
+        llm_thinking: config.llm_thinking,
+        t_llm_post_send: Arc::clone(&t_llm_post_send),
+        tts: Arc::clone(&tts),
+        tts_sample_rate,
+        audio_output: Arc::clone(&audio_output),
+        play_cancel: Arc::clone(&play_cancel),
+        tts_muted: Arc::clone(&tts_muted),
+        remote_tts_tx: Arc::clone(&remote_tts_tx),
+        announcement_window: Arc::clone(&announcement_window),
+        conv_mode: Arc::clone(&conv_mode),
+        ambient_buffer: Arc::clone(&ambient_buffer),
+        no_speech_gate: no_speech_gate.clone(),
+        identity_analyzer: identity_analyzer.clone(),
+        config: config.clone(),
+        hot_settings: Arc::clone(&hot_settings),
+        t_vad_end: Arc::clone(&t_vad_end),
+        last_speech_at: Arc::clone(&last_speech_at),
+        non_user_streak: Arc::clone(&non_user_streak),
+        // `VoiceInput::Audio` is the downmixed/resampled mono signal, i.e. at
+        // `config.sample_rate`, not the raw capture rate.
+        source_sample_rate: config.sample_rate,
+    });
+    let voice_input_tx = pipeline.input_tx;
+    let transcript_tx = pipeline.transcript_tx;
 
-    // ── Spawn permanent pipeline tasks ────────────────────────────────────────
-    {
-        let events_c = Arc::clone(&events);
-        let pipeline_state_tx_c = Arc::clone(&pipeline_state_tx);
-        let pipeline_state_rx_c = pipeline_state_rx.clone();
-        let sentences_tx_c = sentences_tx.clone();
-        let llm_tx_c = llm_tx.clone();
-        let t_llm_post_send_c = Arc::clone(&t_llm_post_send);
-        let llm_session_c = Arc::clone(&llm_session);
-        let llm_client_c = llm_client.clone();
-        let db_c = db.clone();
-        let tools_c = Arc::clone(&tools);
-        let turn_commit_c = Arc::clone(&turn_commit_counter);
-        let proactive_tx_c = proactive_tx.clone();
-        let filler_controller_c = Arc::clone(&filler_controller);
-        let llm_temperature = config.llm_temperature;
-        let llm_thinking = config.llm_thinking;
-        #[cfg(feature = "control")]
-        let control_broadcast_llm = Some(control_broadcast.clone());
-        #[cfg(not(feature = "control"))]
-        let control_broadcast_llm = None;
-        tokio::spawn(async move {
-            llm_task(
-                events_c,
-                pipeline_state_tx_c,
-                pipeline_state_rx_c,
-                sentences_tx_c,
-                llm_tx_c,
-                transcript_rx,
-                t_llm_post_send_c,
-                llm_session_c,
-                llm_client_c,
-                db_c,
-                session_id,
-                tools_c,
-                turn_commit_c,
-                proactive_tx_c,
-                filler_controller_c,
-                llm_temperature,
-                llm_thinking,
-                tui_tx_llm,
-                control_broadcast_llm,
-            )
-            .await;
-        });
-    }
-    {
-        let events_c = Arc::clone(&events);
-        let sentences_c = sentences_tx.clone();
-        let t_vad_end_c = Arc::clone(&t_vad_end);
-        let t_llm_post_send_c = Arc::clone(&t_llm_post_send);
-        tokio::spawn(async move {
-            sen_task(
-                events_c,
-                llm_rx,
-                sentences_c,
-                t_vad_end_c,
-                t_llm_post_send_c,
-            )
-            .await;
-        });
-    }
-    {
-        let events_c = Arc::clone(&events);
-        let pipeline_state_tx_c = Arc::clone(&pipeline_state_tx);
-        let t_vad_end_c = Arc::clone(&t_vad_end);
-        let tts_c = Arc::clone(&tts);
-        let audio_out_c = Arc::clone(&audio_output);
-        let play_cancel_c = Arc::clone(&play_cancel);
-        let tts_muted_c = Arc::clone(&tts_muted);
-        let announcement_window_c = Arc::clone(&announcement_window);
-        let remote_tts_tx_c = Arc::clone(&remote_tts_tx);
-        tokio::spawn(async move {
-            let has_audio_device = audio_out_c.has_device();
-            tts_task(
-                events_c,
-                pipeline_state_tx_c,
-                t_vad_end_c,
-                sentences_rx,
-                tts_c,
-                audio_out_c,
-                tts_sample_rate,
-                play_cancel_c,
-                tts_muted_c,
-                has_audio_device,
-                tui_tx_tts,
-                announcement_window_c,
-                remote_tts_tx_c,
-            )
-            .await;
-        });
-    }
     {
         let events_c = Arc::clone(&events);
         let pipeline_state_tx_c = Arc::clone(&pipeline_state_tx);
@@ -2267,777 +2188,731 @@ async fn async_main() -> Result<()> {
     let mut eot_capture =
         eot_capture::EotCapture::from_env().context("EOT recording configuration is incomplete")?;
     tokio::select! {
-                _ = async {
-                    loop {
-                        // Inject pending agent results when AnnouncementWindow allows it.
-                        let maybe_announcement = announcement_window.lock().unwrap().pop_announcement();
-                        if let Some(announcement) = maybe_announcement {
-                            // issue #221: the announcement previously injected the FULL
-                            // rewritten task into the LLM history (a third copy — the
-                            // tool-call args and this one already carry it). Keep the
-                            // announcement to a short task label (≤80 chars) + the
-                            // result, which is enough for the model to announce it
-                            // naturally without dragging the whole task around.
-                            let task_short =
-                                seneschal_core::pipeline::truncate_chars(&announcement.task, 80);
-                            let notification = seneschal_common::i18n::get_notification("background_task_done", &config.language)
-                                .replace("{task}", &task_short)
-                                .replace("{result}", &announcement.result);
-                            transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
-                        }
+            _ = async {
+                loop {
+                    // Inject pending agent results when AnnouncementWindow allows it.
+                    let maybe_announcement = announcement_window.lock().unwrap().pop_announcement();
+                    if let Some(announcement) = maybe_announcement {
+                        // issue #221: the announcement previously injected the FULL
+                        // rewritten task into the LLM history (a third copy — the
+                        // tool-call args and this one already carry it). Keep the
+                        // announcement to a short task label (≤80 chars) + the
+                        // result, which is enough for the model to announce it
+                        // naturally without dragging the whole task around.
+                        let task_short =
+                            seneschal_core::pipeline::truncate_chars(&announcement.task, 80);
+                        let notification = seneschal_common::i18n::get_notification("background_task_done", &config.language)
+                            .replace("{task}", &task_short)
+                            .replace("{result}", &announcement.result);
+                        transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
+                    }
 
-                        let chunk: AudioChunk = tokio::select! {
-                            result = rx.recv() => match result {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    error!(target: "audio", "Audio channel closed: {}", e);
-                                    #[cfg(feature = "tui")]
-                                    tui_tx.send(seneschal_tui::events::TuiEvent::Error(format!("Audio channel closed: {e}"))).ok();
-                                    break;
-                                }
-                            },
-                            Some(event) = proactive_rx.recv() => {
-                                match event {
-        ProactiveEvent::AgentResult {
-                                        task,
-                                        result,
-                                        tool_call_id,
-                                        correlation_id,
-                                    } => {
-                                        // Stop background processing sound
-                                        filler_controller.stop();
+                    let chunk: AudioChunk = tokio::select! {
+                        result = rx.recv() => match result {
+                            Ok(c) => c,
+                            Err(e) => {
+                                error!(target: "audio", "Audio channel closed: {}", e);
+                                #[cfg(feature = "tui")]
+                                tui_tx.send(seneschal_tui::events::TuiEvent::Error(format!("Audio channel closed: {e}"))).ok();
+                                break;
+                            }
+                        },
+                        Some(event) = proactive_rx.recv() => {
+                            match event {
+    ProactiveEvent::AgentResult {
+                                    task,
+                                    result,
+                                    tool_call_id,
+                                    correlation_id,
+                                } => {
+                                    // Stop background processing sound
+                                    filler_controller.stop();
 
-                                        // Only real results (no tool_call_id) are shown as agent-task
-                                        // completion/failed. The `bg_` placeholder from a background
-                                        // tool call arrives as its own event, and the gray Tool row
-                                        // already shows the delegation ack.
-                                        let is_real = tool_call_id.is_none();
-                                        if is_real {
-                                            let task_key = if correlation_id.is_empty() {
-                                                task.clone()
-                                            } else {
-                                                correlation_id.clone()
-                                            };
-                                            const ERROR_PREFIXES: &[&str] = &[
-                                                "ACP error:",
-                                                "ACP spawn error:",
-                                                "ACP init error:",
-                                                "ACP send error:",
-                                                "Agent error:",
-                                                "Deep worker error:",
-                                                "Deep worker timeout",
-                                                "Hermes",
-                                                "Visible session error:",
-                                                "Visible agent send error:",
-                                                "OpenCode session error:",
-                                            ];
-                                            let is_error = ERROR_PREFIXES
-                                                .iter()
-                                                .any(|p| result.starts_with(p));
-                                            #[cfg(feature = "tui")]
-                                            {
-                                                if is_error {
-                                                    tui_tx
-                                                        .send(seneschal_tui::events::TuiEvent::AgentTaskFailed {
-                                                            task_id: task_key.clone(),
-                                                            message: result.clone(),
-                                                        })
-                                                        .ok();
-                                                } else {
-                                                    tui_tx
-                                                        .send(
-                                                            seneschal_tui::events::TuiEvent::AgentTaskCompleted {
-                                                                task_id: task_key.clone(),
-                                                                objective: task.clone(),
-                                                                result: result.clone(),
-                                                            },
-                                                        )
-                                                        .ok();
-                                                }
-                                            }
-                                            #[cfg(feature = "control")]
-                                            {
-                                                use seneschal_control::control::broadcast::ControlEvent;
-                                                const MAX_RESULT: usize = 32 * 1024;
-                                                let wire_result = if result.len() > MAX_RESULT {
-                                                    format!(
-                                                        "{}…[truncated]",
-                                                        &result[..MAX_RESULT]
-                                                    )
-                                                } else {
-                                                    result.clone()
-                                                };
-                                                let ctrl_ev = if is_error {
-                                                    ControlEvent::AgentTaskFailed {
-                                                        task_id: task_key,
-                                                        message: wire_result,
-                                                    }
-                                                } else {
-                                                    ControlEvent::AgentTaskCompleted {
-                                                        task_id: task_key,
-                                                        objective: task.clone(),
-                                                        result: wire_result,
-                                                    }
-                                                };
-                                                control_broadcast.send(ctrl_ev);
-                                            }
-                                        }
-
-                                        if let Some(id) = tool_call_id {
-                                            // Background tools (id starts with "bg_"): do NOT persist
-                                            // the placeholder tool result to session/DB, and do NOT
-                                            // send a PipelineFrame::AgentResult. The model already
-                                            // emitted an ack text and the pipeline has ended cleanly.
-                                            // The actual agent result will arrive later as a separate
-                                            // ProactiveEvent::AgentResult (without tool_call_id) and
-                                            // be delivered as an announcement.
-                                            let is_background = id.starts_with("bg_");
-                                            if !is_background {
-                                                let tool_msg = serde_json::json!({
-                                                    "role": "tool",
-                                                    "tool_call_id": id,
-                                                    "content": result,
-                                                });
-                                                {
-                                                    let mut s = llm_session.lock().unwrap();
-                                                    s.add_tool_exchange(vec![tool_msg.clone()]);
-                                                }
-                                                {
-                                                    let db_c = db.clone();
-                                                    let exchange = vec![tool_msg];
-                                                    tokio::spawn(async move {
-                                                        if let Err(e) = db_c.save_tool_exchanges(session_id, &exchange).await {
-                                                            warn!(target: "db", "Failed to save tool_result exchange: {}", e);
-                                                        }
-                                                    });
-                                                }
-                                                // Channel buffers this if llm_task is busy; it will pick it up when idle.
-                                                transcript_tx.send(PipelineFrame::AgentResult {
-                                                    task,
-                                                    result,
-                                                    tool_call_id: Some(id),
-                                                }).await.ok();
-                                            }
+                                    // Only real results (no tool_call_id) are shown as agent-task
+                                    // completion/failed. The `bg_` placeholder from a background
+                                    // tool call arrives as its own event, and the gray Tool row
+                                    // already shows the delegation ack.
+                                    let is_real = tool_call_id.is_none();
+                                    if is_real {
+                                        let task_key = if correlation_id.is_empty() {
+                                            task.clone()
                                         } else {
-                                            announcement_window.lock().unwrap().queue_announcement(task, result);
-                                        }
-                                    }
-                                    ProactiveEvent::InferenceDaemon { .. } => {}
-                                    ProactiveEvent::L1Saturated { total_chars, threshold } => {
-                                        let prompt = seneschal_common::i18n::get_notification("l1_saturated", &config.language)
-                                            .replace("{total_chars}", &total_chars.to_string())
-                                            .replace("{threshold}", &threshold.to_string());
-                                        transcript_tx.send(PipelineFrame::SystemNotification { text: prompt }).await.ok();
-                                    }
-                                    ProactiveEvent::AgentQuestion { task_id, agent_name, question, options, response_tx } => {
-                                        // ── Mode "full" (issue #167) ────────────────────────
-                                        // Auto-approve without enqueuing or speaking. Mirrors
-                                        // qwen-audio-agent's `permissionMode === 'full'` and the
-                                        // `acp_agent_chat` test binary's `PermissionMode::Auto`.
-                                        if config.permission_mode == "full" {
-                                            let option_id = find_allow_option_id(&options)
-                                                .unwrap_or_else(|| "cancelled".to_string());
-                                            info!(
-                                                target: "acp",
-                                                "Auto-allowing permission (full mode) task={task_id} agent={agent_name} → {option_id}",
-                                            );
-                                            let _ = response_tx.send(option_id.clone());
-                                            #[cfg(feature = "control")]
-                                            control_broadcast.send(
-                                                seneschal_control::control::broadcast::ControlEvent::AgentPermissionResolved {
-                                                    task_id: task_id.clone(),
-                                                    option_id,
-                                                },
-                                            );
-                                            continue;
-                                        }
-
-                                        #[cfg(feature = "tui")]
-                                        {
-                                            let display_opts: Vec<String> = options
-                                                .iter()
-                                                .map(|o| o.display_label())
-                                                .collect();
-                                            tui_tx
-                                                .send(
-                                                    seneschal_tui::events::TuiEvent::AgentTaskPermissionRequested {
-                                                        task_id: task_id.clone(),
-                                                        agent_name: agent_name.clone(),
-                                                        description: question.clone(),
-                                                        options: display_opts,
-                                                    },
-                                                )
-                                                .ok();
-                                        }
-                                        #[cfg(feature = "control")]
-                                        control_broadcast.send(
-                                            seneschal_control::control::broadcast::ControlEvent::AgentPermissionRequested {
-                                                task_id: task_id.clone(),
-                                                agent_name: agent_name.clone(),
-                                                description: question.clone(),
-                                                options: options.clone(),
-                                            },
-                                        );
-
-                                        if pipeline_state_rx.borrow().is_busy() {
-                                            events.barge_in_tx.send(0).ok();
-                                            announcement_window.lock().unwrap().interrupt();
-                                        }
-                                        let opts_str = options
-                                            .iter()
-                                            .map(|o| o.display_label())
-                                            .collect::<Vec<_>>()
-                                            .join(" / ");
-                                        let prompt_template = seneschal_common::i18n::get_notification(
-                                            "acp_permission",
-                                            &config.language,
-                                        );
-                                        let spoken_prompt = prompt_template
-                                            .replace("{question}", &question)
-                                            .replace("{opts_str}", &opts_str);
-
-                                        // Mint the permission id (also used as scope) and enqueue.
-                                        let authorization_id = permission_gate.enqueue(
-                                            task_id,
-                                            agent_name,
-                                            question.clone(),
-                                            options,
-                                            response_tx,
-                                        );
-
-                                        // Compose the LLM-visible notification: the natural
-                                        // spoken prompt PLUS the `<backend_permission_request>`
-                                        // block with the authorization_id so the LLM can call
-                                        // `respond_agent_permission` after hearing the user.
-                                        // The model sees the id but won't read it aloud (it
-                                        // generates its own natural question from `spoken_prompt`).
-                                        let llm_prompt = format!(
-                                            "{spoken_prompt}\n\n\
-                                             <backend_permission_request>\n\
-                                             authorization_id={authorization_id}\n\
-                                             operation={question}\n\
-                                             </backend_permission_request>\n\n\
-                                             Cuando el usuario responda en esta vuelta, llama a\n\
-                                             la herramienta `respond_agent_permission` con ese\n\
-                                             `authorization_id` y la `decision` que corresponda\n\
-                                             (`always` si consintió, `reject` si rechazó)."
-                                        );
-                                        transcript_tx
-                                            .send(PipelineFrame::SystemNotification { text: llm_prompt })
-                                            .await
-                                            .ok();
-                                    }
-                                    ProactiveEvent::PluginSwitch { .. } => {
-                                        // No-op: handled via dedicated plugin_switch_rx channel
-                                    }
-                                    ProactiveEvent::DeviceConnected => {
-                                        // Audio device present and capture idle —
-                                        // (re)start capture, swap output, and greet
-                                        // at most once per session.
-                                        info!(target: "audio", "DeviceConnected received — starting audio pipeline");
-                                        // A dead stream leaves a ZOMBIE handle here:
-                                        // err_fn clears capture_active on stream
-                                        // errors (POLLERR-class ones log only at
-                                        // TRACE), but nothing drops the Stream, so the
-                                        // old `capture_stream.is_none()` guard could
-                                        // never rebuild → permanent deafness. Rebuild
-                                        // whenever capture is not actually running.
-                                        if !capture_active.load(Ordering::SeqCst) {
-                                            // Dropping joins the old audio thread, so
-                                            // its stale err_fn cannot clear the flag
-                                            // after the new stream starts.
-                                            capture_stream = None;
-                                            match AudioCapture::new(config.audio_input_device.as_deref()) {
-                                                Ok(ac) => {
-                                                    source_sample_rate = ac.sample_rate();
-                                                    speech_buffer = AudioBuffer::new(source_sample_rate, MAX_SPEECH_BUFFER_SECS);
-                                                    info!(target: "audio", "Audio input connected: {}Hz", source_sample_rate);
-                                                    match ac.start_capture(tx.clone(), samples_per_chunk, Some(Arc::clone(&capture_active))) {
-                                                        Ok(stream) => {
-                                                            capture_active.store(true, Ordering::SeqCst);
-                                                            capture_stream = Some(stream);
-                                                            #[cfg(feature = "control")]
-                                                            {
-                                                                *capture_error.lock().unwrap() = None;
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            error!(target: "audio", "Failed to start audio capture on device connect: {}", e);
-                                                            #[cfg(feature = "control")]
-                                                            {
-                                                                *capture_error.lock().unwrap() = Some(format!("{e:#}"));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    error!(target: "audio", "Failed to create audio capture on device connect: {}", e);
-                                                    #[cfg(feature = "control")]
-                                                    {
-                                                        *capture_error.lock().unwrap() = Some(format!("{e:#}"));
-                                                    }
-                                                }
-                                            }
-                                            // Swap output device (spawn_blocking — may wait for in-flight playback)
-                                            let out = Arc::clone(&audio_output);
-                                            let out_name = config.audio_output_device.clone();
-                                            tokio::task::spawn_blocking(move || out.swap_device(out_name.as_deref()))
-                                                .await
-                                                .ok();
-                                        }
-                                        // Send the full greeting exactly once, only once capture is actually running.
-                                        if !startup_greeted && capture_stream.is_some() {
-                                            let key = if is_first_launch { "first_launch" } else { "startup" };
-                                            let notification = seneschal_common::i18n::get_notification(key, &config.language);
-                                            let notification = if is_first_launch {
-                                                notification.to_string()
-                                            } else {
-                                                let now = chrono::Local::now();
-                                                let time_str = now.format("%H:%M").to_string();
-                                                let date_str = now.format("%d/%m/%Y").to_string();
-                                                notification
-                                                    .replace("{time_str}", &time_str)
-                                                    .replace("{date_str}", &date_str)
-                                            };
-                                            transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
-                                            startup_greeted = true;
-                                        }
-                                    }
-                                    ProactiveEvent::AgentMilestone { agent_name: _, milestone, .. } => {
-                                        // Heuristic ES/EN substring mapping is known quality debt (design #190).
-                                        let milestone_text = milestone.clone();
-                                        let lower = milestone_text.to_lowercase();
-                                        let kind = if lower.contains("ejecución")
-                                            || lower.contains("running")
-                                            || lower.contains("procesando")
-                                        {
-                                            "running"
-                                        } else if lower.contains("finalizando")
-                                            || lower.contains("organizando")
-                                            || lower.contains("complet")
-                                        {
-                                            "finalizing"
-                                        } else if lower.contains("delegación")
-                                            || lower.contains("delegated")
-                                            || lower.contains("proyecto")
-                                        {
-                                            "delegated"
-                                        } else {
-                                            "running"
+                                            correlation_id.clone()
                                         };
+                                        const ERROR_PREFIXES: &[&str] = &[
+                                            "ACP error:",
+                                            "ACP spawn error:",
+                                            "ACP init error:",
+                                            "ACP send error:",
+                                            "Agent error:",
+                                            "Deep worker error:",
+                                            "Deep worker timeout",
+                                            "Hermes",
+                                            "Visible session error:",
+                                            "Visible agent send error:",
+                                            "OpenCode session error:",
+                                        ];
+                                        let is_error = ERROR_PREFIXES
+                                            .iter()
+                                            .any(|p| result.starts_with(p));
                                         #[cfg(feature = "tui")]
                                         {
-                                            let tui_ev = match kind {
-                                                "finalizing" => {
-                                                    seneschal_tui::events::TuiEvent::AgentTaskFinalizing {
-                                                        task_id: milestone_text.clone(),
-                                                        objective: milestone_text.clone(),
-                                                    }
-                                                }
-                                                "delegated" => {
-                                                    seneschal_tui::events::TuiEvent::AgentTaskDelegated {
-                                                        task_id: milestone_text.clone(),
-                                                        objective: milestone_text.clone(),
-                                                    }
-                                                }
-                                                _ => seneschal_tui::events::TuiEvent::AgentTaskRunning {
-                                                    task_id: milestone_text.clone(),
-                                                    objective: milestone_text.clone(),
-                                                },
-                                            };
-                                            tui_tx.send(tui_ev).ok();
+                                            if is_error {
+                                                tui_tx
+                                                    .send(seneschal_tui::events::TuiEvent::AgentTaskFailed {
+                                                        task_id: task_key.clone(),
+                                                        message: result.clone(),
+                                                    })
+                                                    .ok();
+                                            } else {
+                                                tui_tx
+                                                    .send(
+                                                        seneschal_tui::events::TuiEvent::AgentTaskCompleted {
+                                                            task_id: task_key.clone(),
+                                                            objective: task.clone(),
+                                                            result: result.clone(),
+                                                        },
+                                                    )
+                                                    .ok();
+                                            }
                                         }
                                         #[cfg(feature = "control")]
                                         {
                                             use seneschal_control::control::broadcast::ControlEvent;
-                                            let ctrl_ev = match kind {
-                                                "finalizing" => ControlEvent::AgentTaskFinalizing {
-                                                    task_id: milestone_text.clone(),
-                                                    objective: milestone_text.clone(),
-                                                },
-                                                "delegated" => ControlEvent::AgentTaskDelegated {
-                                                    task_id: milestone_text.clone(),
-                                                    objective: milestone_text.clone(),
-                                                },
-                                                _ => ControlEvent::AgentTaskRunning {
-                                                    task_id: milestone_text.clone(),
-                                                    objective: milestone_text.clone(),
-                                                },
+                                            const MAX_RESULT: usize = 32 * 1024;
+                                            let wire_result = if result.len() > MAX_RESULT {
+                                                format!(
+                                                    "{}…[truncated]",
+                                                    &result[..MAX_RESULT]
+                                                )
+                                            } else {
+                                                result.clone()
+                                            };
+                                            let ctrl_ev = if is_error {
+                                                ControlEvent::AgentTaskFailed {
+                                                    task_id: task_key,
+                                                    message: wire_result,
+                                                }
+                                            } else {
+                                                ControlEvent::AgentTaskCompleted {
+                                                    task_id: task_key,
+                                                    objective: task.clone(),
+                                                    result: wire_result,
+                                                }
                                             };
                                             control_broadcast.send(ctrl_ev);
                                         }
-
-                                        // Speak the milestone text via TTS so the user hears progress.
-                                        if !pipeline_state_rx.borrow().is_busy() {
-                                            transcript_tx
-                                                .send(PipelineFrame::SystemNotification {
-                                                    text: milestone,
-                                                })
-                                                .await
-                                                .ok();
-                                        } else {
-                                            debug!(target: "pipeline", "AgentMilestone skipped (pipeline busy): {milestone}");
-                                        }
                                     }
-                                    ProactiveEvent::McpNotification { server_name, method, params } => {
+
+                                    if let Some(id) = tool_call_id {
+                                        // Background tools (id starts with "bg_"): do NOT persist
+                                        // the placeholder tool result to session/DB, and do NOT
+                                        // send a PipelineFrame::AgentResult. The model already
+                                        // emitted an ack text and the pipeline has ended cleanly.
+                                        // The actual agent result will arrive later as a separate
+                                        // ProactiveEvent::AgentResult (without tool_call_id) and
+                                        // be delivered as an announcement.
+                                        let is_background = id.starts_with("bg_");
+                                        if !is_background {
+                                            let tool_msg = serde_json::json!({
+                                                "role": "tool",
+                                                "tool_call_id": id,
+                                                "content": result,
+                                            });
+                                            {
+                                                let mut s = llm_session.lock().unwrap();
+                                                s.add_tool_exchange(vec![tool_msg.clone()]);
+                                            }
+                                            {
+                                                let db_c = db.clone();
+                                                let exchange = vec![tool_msg];
+                                                tokio::spawn(async move {
+                                                    if let Err(e) = db_c.save_tool_exchanges(session_id, &exchange).await {
+                                                        warn!(target: "db", "Failed to save tool_result exchange: {}", e);
+                                                    }
+                                                });
+                                            }
+                                            // Channel buffers this if llm_task is busy; it will pick it up when idle.
+                                            transcript_tx.send(PipelineFrame::AgentResult {
+                                                task,
+                                                result,
+                                                tool_call_id: Some(id),
+                                            }).await.ok();
+                                        }
+                                    } else {
+                                        announcement_window.lock().unwrap().queue_announcement(task, result);
+                                    }
+                                }
+                                ProactiveEvent::InferenceDaemon { .. } => {}
+                                ProactiveEvent::L1Saturated { total_chars, threshold } => {
+                                    let prompt = seneschal_common::i18n::get_notification("l1_saturated", &config.language)
+                                        .replace("{total_chars}", &total_chars.to_string())
+                                        .replace("{threshold}", &threshold.to_string());
+                                    transcript_tx.send(PipelineFrame::SystemNotification { text: prompt }).await.ok();
+                                }
+                                ProactiveEvent::AgentQuestion { task_id, agent_name, question, options, response_tx } => {
+                                    // ── Mode "full" (issue #167) ────────────────────────
+                                    // Auto-approve without enqueuing or speaking. Mirrors
+                                    // qwen-audio-agent's `permissionMode === 'full'` and the
+                                    // `acp_agent_chat` test binary's `PermissionMode::Auto`.
+                                    if config.permission_mode == "full" {
+                                        let option_id = find_allow_option_id(&options)
+                                            .unwrap_or_else(|| "cancelled".to_string());
                                         info!(
-                                            target: "mcp",
-                                            "Notification from MCP server '{server_name}': {method} {params}"
+                                            target: "acp",
+                                            "Auto-allowing permission (full mode) task={task_id} agent={agent_name} → {option_id}",
                                         );
+                                        let _ = response_tx.send(option_id.clone());
                                         #[cfg(feature = "control")]
                                         control_broadcast.send(
-                                            seneschal_control::control::broadcast::ControlEvent::McpNotification {
-                                                server_name: server_name.clone(),
-                                                method: method.clone(),
-                                                params: params.clone(),
+                                            seneschal_control::control::broadcast::ControlEvent::AgentPermissionResolved {
+                                                task_id: task_id.clone(),
+                                                option_id,
                                             },
                                         );
+                                        continue;
                                     }
-                                }
-                                continue;
-                            },
-                            Some(switch_event) = plugin_switch_rx.recv() => {
-                                // Queue switch event — apply between turns only
-                                pending_plugin_switch = Some(switch_event);
-                                continue;
-                            },
-                            Some(test_request) = audio_test_rx.recv(), if active_audio_test.is_none() => {
-                                #[cfg(feature = "control")]
-                                {
-                                    let recorder = audio_diagnostics::AudioTestRecorder::new(
-                                        test_request.kind,
-                                        test_request.duration_secs,
-                                        config.sample_rate,
-                                    );
-                                    info!(target: "audio", "Audio diagnostic started ({:?}, {}s)", test_request.kind, test_request.duration_secs);
-                                    active_audio_test = Some((recorder, test_request));
-                                }
-                                #[cfg(not(feature = "control"))]
-                                ignore_audio_test(test_request);
-                                continue;
-                            },
-                            Some(event) = stt_rx.recv(), if stt_events_async => {
-                                let mut audio_events = audio_events::AudioEvents {
-                                    t_speech_start: &mut t_speech_start,
-                                    active_segment_seq: &mut active_segment_seq,
-                                    last_cleared_commit: &mut last_cleared_commit,
-                                    speech_buffer: &mut speech_buffer,
-                                    speech_buffer_start_offset: &mut speech_buffer_start_offset,
-                                    source_sample_rate,
-                                    config: &config,
-                                    events: Arc::clone(&events),
-                                    utterance_epoch: Arc::clone(&utterance_epoch),
-                                    turn_commit_counter: Arc::clone(&turn_commit_counter),
-                                    t_vad_end: Arc::clone(&t_vad_end),
-                                    last_speech_at: Arc::clone(&last_speech_at),
-                                    non_user_streak: Arc::clone(&non_user_streak),
-                                    conv_mode: Arc::clone(&conv_mode),
-                                    ambient_buffer: Arc::clone(&ambient_buffer),
-                                    announcement_window: Arc::clone(&announcement_window),
-                                    no_speech_gate: no_speech_gate.clone(),
-                                    transcript_tx: transcript_tx.clone(),
-                                    identity_analyzer: identity_analyzer.clone(),
-                                    filler_controller: Some(Arc::clone(&filler_controller)),
-                                    play_cancel: Arc::clone(&play_cancel),
-                                    #[cfg(feature = "control")]
-                                    control_broadcast: Some(control_broadcast.clone()),
-                                    #[cfg(not(feature = "control"))]
-                                    control_broadcast: None,
-                                    partial_gate: &mut partial_diagnostic_gate,
-                                    turn_assembler: &mut turn_assembler,
-                                    segment_audio: &mut segment_audio,
-                                    utterance_audio: &mut utterance_audio,
-                                    owned_finals: &mut owned_finals,
-                                    async_stt: stt_events_async,
+
                                     #[cfg(feature = "tui")]
-                                    tui_tx: tui_tx.clone(),
-                                };
-                                audio_events.handle(event, &[]).await;
-                                continue;
-                            },
-                        };
+                                    {
+                                        let display_opts: Vec<String> = options
+                                            .iter()
+                                            .map(|o| o.display_label())
+                                            .collect();
+                                        tui_tx
+                                            .send(
+                                                seneschal_tui::events::TuiEvent::AgentTaskPermissionRequested {
+                                                    task_id: task_id.clone(),
+                                                    agent_name: agent_name.clone(),
+                                                    description: question.clone(),
+                                                    options: display_opts,
+                                                },
+                                            )
+                                            .ok();
+                                    }
+                                    #[cfg(feature = "control")]
+                                    control_broadcast.send(
+                                        seneschal_control::control::broadcast::ControlEvent::AgentPermissionRequested {
+                                            task_id: task_id.clone(),
+                                            agent_name: agent_name.clone(),
+                                            description: question.clone(),
+                                            options: options.clone(),
+                                        },
+                                    );
 
-                        // Process pending plugin switch when pipeline is idle
-                        if !pipeline_state_rx.borrow().is_busy()
-                            && let Some(switch_event) = pending_plugin_switch.take()
-                        {
-                             match switch_event {
-                                PluginSwitchEvent::Activate { plugin_id } => {
-                                    if let Some(activated) = plugin_manager.activate(
-                                        &plugin_id,
-                                        OriginalConfigSnapshot::from_config(&config),
-                                    ) {
-                                        // Issue #236: plugin tools live in the worker
-                                        // pool when the deep worker is enabled —
-                                        // unregister/register there.
-                                        let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
-                                            Some(ctx) => Arc::clone(&ctx.tools),
-                                            None => Arc::clone(&tools),
-                                        };
-                                        // Cleanup previous plugin's tools
-                                        for name in &activated.previous_tool_names {
-                                            target_reg.lock().unwrap().unregister(name);
-                                        }
-                                        for name in &activated.previous_agent_names {
-                                            target_reg.lock().unwrap().unregister(name);
-                                        }
-                                        // Drop previous MCP servers (they die when handle is dropped)
-                                        plugin_runtime_spawned_mcp = None;
+                                    if pipeline_state_rx.borrow().is_busy() {
+                                        events.barge_in_tx.send(0).ok();
+                                        announcement_window.lock().unwrap().interrupt();
+                                    }
+                                    let opts_str = options
+                                        .iter()
+                                        .map(|o| o.display_label())
+                                        .collect::<Vec<_>>()
+                                        .join(" / ");
+                                    let prompt_template = seneschal_common::i18n::get_notification(
+                                        "acp_permission",
+                                        &config.language,
+                                    );
+                                    let spoken_prompt = prompt_template
+                                        .replace("{question}", &question)
+                                        .replace("{opts_str}", &opts_str);
 
-                                        // Spawn new MCP servers and register tools
-                                        if !activated.mcp_servers.is_empty() {
-                                            let (clients, proxies, names) =
-                                                SpawnedMcpServers::spawn_clients(&activated.mcp_servers).await;
-                                            let spawned = {
-                                                let mut tools_guard = target_reg.lock().unwrap();
-                                                SpawnedMcpServers::from_parts(
-                                                    clients,
-                                                    proxies,
-                                                    names,
-                                                    &mut tools_guard,
-                                                )
-                                            };
-                                            plugin_runtime_spawned_mcp = Some(spawned);
-                                        }
+                                    // Mint the permission id (also used as scope) and enqueue.
+                                    let authorization_id = permission_gate.enqueue(
+                                        task_id,
+                                        agent_name,
+                                        question.clone(),
+                                        options,
+                                        response_tx,
+                                    );
 
-                                        // Rebuild system prompt with new plugin sections
-                                        let p_sections = build_plugin_prompt_section(&[&activated.prompt]);
-                                        if let Some(ctx) = &deep_worker {
-                                            // Voice stays lean; the worker gets the
-                                            // fresh plugin sections (issue #236).
-                                            let mut sections = deep_worker_delegate.agents_section();
-                                            sections.push_str(&build_plugin_prompt_section_text(&p_sections));
-                                            ctx.engine.set_extra_sections(sections);
+                                    // Compose the LLM-visible notification: the natural
+                                    // spoken prompt PLUS the `<backend_permission_request>`
+                                    // block with the authorization_id so the LLM can call
+                                    // `respond_agent_permission` after hearing the user.
+                                    // The model sees the id but won't read it aloud (it
+                                    // generates its own natural question from `spoken_prompt`).
+                                    let llm_prompt = format!(
+                                        "{spoken_prompt}\n\n\
+                                         <backend_permission_request>\n\
+                                         authorization_id={authorization_id}\n\
+                                         operation={question}\n\
+                                         </backend_permission_request>\n\n\
+                                         Cuando el usuario responda en esta vuelta, llama a\n\
+                                         la herramienta `respond_agent_permission` con ese\n\
+                                         `authorization_id` y la `decision` que corresponda\n\
+                                         (`always` si consintió, `reject` si rechazó)."
+                                    );
+                                    transcript_tx
+                                        .send(PipelineFrame::SystemNotification { text: llm_prompt })
+                                        .await
+                                        .ok();
+                                }
+                                ProactiveEvent::PluginSwitch { .. } => {
+                                    // No-op: handled via dedicated plugin_switch_rx channel
+                                }
+                                ProactiveEvent::DeviceConnected => {
+                                    // Audio device present and capture idle —
+                                    // (re)start capture, swap output, and greet
+                                    // at most once per session.
+                                    info!(target: "audio", "DeviceConnected received — starting audio pipeline");
+                                    // A dead stream leaves a ZOMBIE handle here:
+                                    // err_fn clears capture_active on stream
+                                    // errors (POLLERR-class ones log only at
+                                    // TRACE), but nothing drops the Stream, so the
+                                    // old `capture_stream.is_none()` guard could
+                                    // never rebuild → permanent deafness. Rebuild
+                                    // whenever capture is not actually running.
+                                    if !capture_active.load(Ordering::SeqCst) {
+                                        // Dropping joins the old audio thread, so
+                                        // its stale err_fn cannot clear the flag
+                                        // after the new stream starts.
+                                        capture_stream = None;
+                                        match AudioCapture::new(config.audio_input_device.as_deref()) {
+                                            Ok(ac) => {
+                                                source_sample_rate = ac.sample_rate();
+                                                info!(target: "audio", "Audio input connected: {}Hz", source_sample_rate);
+                                                match ac.start_capture(tx.clone(), samples_per_chunk, Some(Arc::clone(&capture_active))) {
+                                                    Ok(stream) => {
+                                                        capture_active.store(true, Ordering::SeqCst);
+                                                        capture_stream = Some(stream);
+                                                        #[cfg(feature = "control")]
+                                                        {
+                                                            *capture_error.lock().unwrap() = None;
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        error!(target: "audio", "Failed to start audio capture on device connect: {}", e);
+                                                        #[cfg(feature = "control")]
+                                                        {
+                                                            *capture_error.lock().unwrap() = Some(format!("{e:#}"));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                error!(target: "audio", "Failed to create audio capture on device connect: {}", e);
+                                                #[cfg(feature = "control")]
+                                                {
+                                                    *capture_error.lock().unwrap() = Some(format!("{e:#}"));
+                                                }
+                                            }
                                         }
-                                        let voice_sections = if deep_worker.is_some() {
-                                            PluginPromptSections::default()
+                                        // Swap output device (spawn_blocking — may wait for in-flight playback)
+                                        let out = Arc::clone(&audio_output);
+                                        let out_name = config.audio_output_device.clone();
+                                        tokio::task::spawn_blocking(move || out.swap_device(out_name.as_deref()))
+                                            .await
+                                            .ok();
+                                    }
+                                    // Send the full greeting exactly once, only once capture is actually running.
+                                    if !startup_greeted && capture_stream.is_some() {
+                                        let key = if is_first_launch { "first_launch" } else { "startup" };
+                                        let notification = seneschal_common::i18n::get_notification(key, &config.language);
+                                        let notification = if is_first_launch {
+                                            notification.to_string()
                                         } else {
-                                            p_sections
+                                            let now = chrono::Local::now();
+                                            let time_str = now.format("%H:%M").to_string();
+                                            let date_str = now.format("%d/%m/%Y").to_string();
+                                            notification
+                                                .replace("{time_str}", &time_str)
+                                                .replace("{date_str}", &date_str)
                                         };
-                                        // The voice prompt's tool section always
-                                        // reflects the VOICE registry.
-                                        let tool_sec = tools.lock().unwrap().system_prompt_section();
-                                        let new_sys_prompt = build_system_prompt(
-                                            &config.llm_system_prompt,
-                                            config.primary_wake_word(),
-                                            &profile_facts,
-                                            &memories,
-                                            &agent_section,
-                                            &tool_sec,
-                                            &immutable_rules,
-                                            &voice_sections,
-                                        );
-                                        llm_session.lock().unwrap().set_system_prompt(new_sys_prompt);
-                                        plugin_runtime_active_id = Some(plugin_id);
-
-                                        info!(target: "pipeline", plugin = %activated.id, "Plugin activated between turns");
+                                        transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
+                                        startup_greeted = true;
                                     }
                                 }
-                                PluginSwitchEvent::Deactivate => {
-                                    if let Some(deactivated) = plugin_manager.deactivate(
-                                        OriginalConfigSnapshot::from_config(&config),
-                                    ) {
-                                        let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
-                                            Some(ctx) => Arc::clone(&ctx.tools),
-                                            None => Arc::clone(&tools),
+                                ProactiveEvent::AgentMilestone { agent_name: _, milestone, .. } => {
+                                    // Heuristic ES/EN substring mapping is known quality debt (design #190).
+                                    let milestone_text = milestone.clone();
+                                    let lower = milestone_text.to_lowercase();
+                                    let kind = if lower.contains("ejecución")
+                                        || lower.contains("running")
+                                        || lower.contains("procesando")
+                                    {
+                                        "running"
+                                    } else if lower.contains("finalizando")
+                                        || lower.contains("organizando")
+                                        || lower.contains("complet")
+                                    {
+                                        "finalizing"
+                                    } else if lower.contains("delegación")
+                                        || lower.contains("delegated")
+                                        || lower.contains("proyecto")
+                                    {
+                                        "delegated"
+                                    } else {
+                                        "running"
+                                    };
+                                    #[cfg(feature = "tui")]
+                                    {
+                                        let tui_ev = match kind {
+                                            "finalizing" => {
+                                                seneschal_tui::events::TuiEvent::AgentTaskFinalizing {
+                                                    task_id: milestone_text.clone(),
+                                                    objective: milestone_text.clone(),
+                                                }
+                                            }
+                                            "delegated" => {
+                                                seneschal_tui::events::TuiEvent::AgentTaskDelegated {
+                                                    task_id: milestone_text.clone(),
+                                                    objective: milestone_text.clone(),
+                                                }
+                                            }
+                                            _ => seneschal_tui::events::TuiEvent::AgentTaskRunning {
+                                                task_id: milestone_text.clone(),
+                                                objective: milestone_text.clone(),
+                                            },
                                         };
-                                        // Unregister plugin tools
-                                        for name in &deactivated.tool_names {
-                                            target_reg.lock().unwrap().unregister(name);
-                                        }
-                                        for name in &deactivated.agent_names {
-                                            target_reg.lock().unwrap().unregister(name);
-                                        }
-                                        // Drop MCP servers
-                                        plugin_runtime_spawned_mcp = None;
-
-                                        // Rebuild system prompt without plugin sections
-                                        let empty_sections = PluginPromptSections::default();
-                                        if let Some(ctx) = &deep_worker {
-                                            ctx.engine
-                                                .set_extra_sections(deep_worker_delegate.agents_section());
-                                        }
-                                        // The voice prompt's tool section always
-                                        // reflects the VOICE registry.
-                                        let tool_sec = tools.lock().unwrap().system_prompt_section();
-                                        let new_sys_prompt = build_system_prompt(
-                                            &config.llm_system_prompt,
-                                            config.primary_wake_word(),
-                                            &profile_facts,
-                                            &memories,
-                                            &agent_section,
-                                            &tool_sec,
-                                            &immutable_rules,
-                                            &empty_sections,
-                                        );
-                                        llm_session.lock().unwrap().set_system_prompt(new_sys_prompt);
-
-                                        info!(target: "pipeline", plugin = %deactivated.id, "Plugin deactivated between turns");
+                                        tui_tx.send(tui_ev).ok();
                                     }
+                                    #[cfg(feature = "control")]
+                                    {
+                                        use seneschal_control::control::broadcast::ControlEvent;
+                                        let ctrl_ev = match kind {
+                                            "finalizing" => ControlEvent::AgentTaskFinalizing {
+                                                task_id: milestone_text.clone(),
+                                                objective: milestone_text.clone(),
+                                            },
+                                            "delegated" => ControlEvent::AgentTaskDelegated {
+                                                task_id: milestone_text.clone(),
+                                                objective: milestone_text.clone(),
+                                            },
+                                            _ => ControlEvent::AgentTaskRunning {
+                                                task_id: milestone_text.clone(),
+                                                objective: milestone_text.clone(),
+                                            },
+                                        };
+                                        control_broadcast.send(ctrl_ev);
+                                    }
+
+                                    // Speak the milestone text via TTS so the user hears progress.
+                                    if !pipeline_state_rx.borrow().is_busy() {
+                                        transcript_tx
+                                            .send(PipelineFrame::SystemNotification {
+                                                text: milestone,
+                                            })
+                                            .await
+                                            .ok();
+                                    } else {
+                                        debug!(target: "pipeline", "AgentMilestone skipped (pipeline busy): {milestone}");
+                                    }
+                                }
+                                ProactiveEvent::McpNotification { server_name, method, params } => {
+                                    info!(
+                                        target: "mcp",
+                                        "Notification from MCP server '{server_name}': {method} {params}"
+                                    );
+                                    #[cfg(feature = "control")]
+                                    control_broadcast.send(
+                                        seneschal_control::control::broadcast::ControlEvent::McpNotification {
+                                            server_name: server_name.clone(),
+                                            method: method.clone(),
+                                            params: params.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        },
+                        Some(switch_event) = plugin_switch_rx.recv() => {
+                            // Queue switch event — apply between turns only
+                            pending_plugin_switch = Some(switch_event);
+                            continue;
+                        },
+                        Some(test_request) = audio_test_rx.recv(), if active_audio_test.is_none() => {
+                            #[cfg(feature = "control")]
+                            {
+                                let recorder = audio_diagnostics::AudioTestRecorder::new(
+                                    test_request.kind,
+                                    test_request.duration_secs,
+                                    config.sample_rate,
+                                );
+                                info!(target: "audio", "Audio diagnostic started ({:?}, {}s)", test_request.kind, test_request.duration_secs);
+                                active_audio_test = Some((recorder, test_request));
+                            }
+                            #[cfg(not(feature = "control"))]
+                            ignore_audio_test(test_request);
+                            continue;
+                        },
+                        Some(event) = stt_rx.recv(), if stt_events_async => {
+                            if voice_input_tx
+                                .send(VoiceInput::Speech(event))
+                                .await
+                                .is_err()
+                            {
+                                warn!(target: "voice", "Voice pipeline input closed");
+                            }
+                            continue;
+                        },
+                    };
+
+                    // Process pending plugin switch when pipeline is idle
+                    if !pipeline_state_rx.borrow().is_busy()
+                        && let Some(switch_event) = pending_plugin_switch.take()
+                    {
+                         match switch_event {
+                            PluginSwitchEvent::Activate { plugin_id } => {
+                                if let Some(activated) = plugin_manager.activate(
+                                    &plugin_id,
+                                    OriginalConfigSnapshot::from_config(&config),
+                                ) {
+                                    // Issue #236: plugin tools live in the worker
+                                    // pool when the deep worker is enabled —
+                                    // unregister/register there.
+                                    let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
+                                        Some(ctx) => Arc::clone(&ctx.tools),
+                                        None => Arc::clone(&tools),
+                                    };
+                                    // Cleanup previous plugin's tools
+                                    for name in &activated.previous_tool_names {
+                                        target_reg.lock().unwrap().unregister(name);
+                                    }
+                                    for name in &activated.previous_agent_names {
+                                        target_reg.lock().unwrap().unregister(name);
+                                    }
+                                    // Drop previous MCP servers (they die when handle is dropped)
+                                    plugin_runtime_spawned_mcp = None;
+
+                                    // Spawn new MCP servers and register tools
+                                    if !activated.mcp_servers.is_empty() {
+                                        let (clients, proxies, names) =
+                                            SpawnedMcpServers::spawn_clients(&activated.mcp_servers).await;
+                                        let spawned = {
+                                            let mut tools_guard = target_reg.lock().unwrap();
+                                            SpawnedMcpServers::from_parts(
+                                                clients,
+                                                proxies,
+                                                names,
+                                                &mut tools_guard,
+                                            )
+                                        };
+                                        plugin_runtime_spawned_mcp = Some(spawned);
+                                    }
+
+                                    // Rebuild system prompt with new plugin sections
+                                    let p_sections = build_plugin_prompt_section(&[&activated.prompt]);
+                                    if let Some(ctx) = &deep_worker {
+                                        // Voice stays lean; the worker gets the
+                                        // fresh plugin sections (issue #236).
+                                        let mut sections = deep_worker_delegate.agents_section();
+                                        sections.push_str(&build_plugin_prompt_section_text(&p_sections));
+                                        ctx.engine.set_extra_sections(sections);
+                                    }
+                                    let voice_sections = if deep_worker.is_some() {
+                                        PluginPromptSections::default()
+                                    } else {
+                                        p_sections
+                                    };
+                                    // The voice prompt's tool section always
+                                    // reflects the VOICE registry.
+                                    let tool_sec = tools.lock().unwrap().system_prompt_section();
+                                    let new_sys_prompt = build_system_prompt(
+                                        &config.llm_system_prompt,
+                                        config.primary_wake_word(),
+                                        &profile_facts,
+                                        &memories,
+                                        &agent_section,
+                                        &tool_sec,
+                                        &immutable_rules,
+                                        &voice_sections,
+                                    );
+                                    llm_session.lock().unwrap().set_system_prompt(new_sys_prompt);
+                                    plugin_runtime_active_id = Some(plugin_id);
+
+                                    info!(target: "pipeline", plugin = %activated.id, "Plugin activated between turns");
+                                }
+                            }
+                            PluginSwitchEvent::Deactivate => {
+                                if let Some(deactivated) = plugin_manager.deactivate(
+                                    OriginalConfigSnapshot::from_config(&config),
+                                ) {
+                                    let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
+                                        Some(ctx) => Arc::clone(&ctx.tools),
+                                        None => Arc::clone(&tools),
+                                    };
+                                    // Unregister plugin tools
+                                    for name in &deactivated.tool_names {
+                                        target_reg.lock().unwrap().unregister(name);
+                                    }
+                                    for name in &deactivated.agent_names {
+                                        target_reg.lock().unwrap().unregister(name);
+                                    }
+                                    // Drop MCP servers
+                                    plugin_runtime_spawned_mcp = None;
+
+                                    // Rebuild system prompt without plugin sections
+                                    let empty_sections = PluginPromptSections::default();
+                                    if let Some(ctx) = &deep_worker {
+                                        ctx.engine
+                                            .set_extra_sections(deep_worker_delegate.agents_section());
+                                    }
+                                    // The voice prompt's tool section always
+                                    // reflects the VOICE registry.
+                                    let tool_sec = tools.lock().unwrap().system_prompt_section();
+                                    let new_sys_prompt = build_system_prompt(
+                                        &config.llm_system_prompt,
+                                        config.primary_wake_word(),
+                                        &profile_facts,
+                                        &memories,
+                                        &agent_section,
+                                        &tool_sec,
+                                        &immutable_rules,
+                                        &empty_sections,
+                                    );
+                                    llm_session.lock().unwrap().set_system_prompt(new_sys_prompt);
+
+                                    info!(target: "pipeline", plugin = %deactivated.id, "Plugin deactivated between turns");
                                 }
                             }
                         }
+                    }
 
-                        let mono: Vec<f32> = if chunk.channels > 1 {
-                            chunk.samples
-                                .chunks(chunk.channels as usize)
-                                .map(|f| f.iter().sum::<f32>() / chunk.channels as f32)
-                                .collect()
-                        } else {
-                            chunk.samples
-                        };
-                        let mono = resample_nearest(&mono, chunk.sample_rate, config.sample_rate);
+                    let mono: Vec<f32> = if chunk.channels > 1 {
+                        chunk.samples
+                            .chunks(chunk.channels as usize)
+                            .map(|f| f.iter().sum::<f32>() / chunk.channels as f32)
+                            .collect()
+                    } else {
+                        chunk.samples
+                    };
+                    let mono = resample_nearest(&mono, chunk.sample_rate, config.sample_rate);
 
-                        // Passive EOT tap: exactly the signal STT consumes,
-                        // before any diagnostic/gate branch (issue #42).
-                        if let Some(capture) = eot_capture.as_mut() {
-                            capture.feed(&mono);
-                        }
+                    // Passive EOT tap: exactly the signal STT consumes,
+                    // before any diagnostic/gate branch (issue #42).
+                    if let Some(capture) = eot_capture.as_mut() {
+                        capture.feed(&mono);
+                    }
 
-                        // Live input level for the desktop VU meter (issue #34).
-                        // Computed after downmix/resample so it matches the exact
-                        // signal the STT consumes; the broadcast send is non-blocking.
-                        let levels = AudioLevels::compute(&mono);
-                        #[cfg(feature = "control")]
-                        control_broadcast.send(seneschal_control::control::broadcast::ControlEvent::AudioLevel {
-                            rms: levels.rms,
-                            peak: levels.peak,
-                        });
+                    // Live input level for the desktop VU meter (issue #34).
+                    // Computed after downmix/resample so it matches the exact
+                    // signal the STT consumes; the broadcast send is non-blocking.
+                    let levels = AudioLevels::compute(&mono);
+                    #[cfg(feature = "control")]
+                    control_broadcast.send(seneschal_control::control::broadcast::ControlEvent::AudioLevel {
+                        rms: levels.rms,
+                        peak: levels.peak,
+                    });
 
-                        #[cfg(feature = "control")]
-                        if active_audio_test.is_some() {
-                            let (mut recorder, request) = active_audio_test.take().expect("active audio test");
-                            if !recorder.record(&mono) {
-                                active_audio_test = Some((recorder, request));
-                                continue;
-                            }
-
-                            let (mut result, samples) = recorder.finish();
-                            let outcome = match request.kind {
-                                seneschal_control::control::audio::AudioTestKind::Mic => {
-                                    let provider = stt_provider.provider_name().to_string();
-                                    match tokio::task::block_in_place(|| {
-                                        stt_provider.transcribe_complete(&samples)
-                                    }) {
-                                        Ok(quality) => {
-                                            result.transcript = Some(quality.text.trim().to_string());
-                                            result.provider = Some(provider);
-                                            Ok(result)
-                                        }
-                                        Err(error) => Err(
-                                            seneschal_control::control::audio::AudioTestError::new(
-                                                seneschal_control::control::audio::AudioTestErrorCode::ProviderError,
-                                                format!("STT transcription failed: {error:#}"),
-                                            ),
-                                        ),
-                                    }
-                                }
-                                seneschal_control::control::audio::AudioTestKind::Loopback => {
-                                    let output = Arc::clone(&audio_output);
-                                    let cancel = Arc::new(AtomicBool::new(false));
-                                    let playback = tokio::task::spawn_blocking(move || {
-                                        output.play_blocking(&samples, config.sample_rate, &cancel)
-                                    });
-                                    match playback.await {
-                                        Ok(Ok(())) => Ok(result),
-                                        Ok(Err(error)) => Err(
-                                            seneschal_control::control::audio::AudioTestError::new(
-                                                seneschal_control::control::audio::AudioTestErrorCode::OutputUnavailable,
-                                                format!("Loopback playback failed: {error:#}"),
-                                            ),
-                                        ),
-                                        Err(error) => Err(
-                                            seneschal_control::control::audio::AudioTestError::new(
-                                                seneschal_control::control::audio::AudioTestErrorCode::OutputUnavailable,
-                                                format!("Loopback task failed: {error}"),
-                                            ),
-                                        ),
-                                    }
-                                }
-                            };
-                            let _ = request.reply.send(outcome);
-
-                            // The capture channel buffered the recording window;
-                            // resume on fresh audio so stale speech cannot become
-                            // a normal utterance.
-                            while rx.try_recv().is_ok() {}
-                            while stt_rx.try_recv().is_ok() {}
+                    #[cfg(feature = "control")]
+                    if active_audio_test.is_some() {
+                        let (mut recorder, request) = active_audio_test.take().expect("active audio test");
+                        if !recorder.record(&mono) {
+                            active_audio_test = Some((recorder, request));
                             continue;
                         }
 
-                        if let Err(error) = stt_provider.process_audio(&mono, &stt_tx).await {
-                            warn!(target: "stt", "STT audio hand-off failed: {error:#}");
-                        }
-
-                        // Collect pending STT events, then process each one.
-                        // Using a Vec + for loop allows .await inside SpeechEnd handling.
-                        let pending_events: Vec<SpeechEvent> = std::iter::from_fn(|| stt_rx.try_recv().ok()).collect();
-                        let mut audio_events = audio_events::AudioEvents {
-                            t_speech_start: &mut t_speech_start,
-                            active_segment_seq: &mut active_segment_seq,
-                            last_cleared_commit: &mut last_cleared_commit,
-                            speech_buffer: &mut speech_buffer,
-                            speech_buffer_start_offset: &mut speech_buffer_start_offset,
-                            source_sample_rate,
-                            config: &config,
-                            events: Arc::clone(&events),
-                            utterance_epoch: Arc::clone(&utterance_epoch),
-                            turn_commit_counter: Arc::clone(&turn_commit_counter),
-                            t_vad_end: Arc::clone(&t_vad_end),
-                            last_speech_at: Arc::clone(&last_speech_at),
-                            non_user_streak: Arc::clone(&non_user_streak),
-                            conv_mode: Arc::clone(&conv_mode),
-                            ambient_buffer: Arc::clone(&ambient_buffer),
-                            announcement_window: Arc::clone(&announcement_window),
-                            no_speech_gate: no_speech_gate.clone(),
-                            transcript_tx: transcript_tx.clone(),
-                            identity_analyzer: identity_analyzer.clone(),
-                            filler_controller: Some(Arc::clone(&filler_controller)),
-                            play_cancel: Arc::clone(&play_cancel),
-                            #[cfg(feature = "control")]
-                            control_broadcast: Some(control_broadcast.clone()),
-                            #[cfg(not(feature = "control"))]
-                            control_broadcast: None,
-                            partial_gate: &mut partial_diagnostic_gate,
-                            turn_assembler: &mut turn_assembler,
-                            segment_audio: &mut segment_audio,
-                            utterance_audio: &mut utterance_audio,
-                            owned_finals: &mut owned_finals,
-                            async_stt: stt_events_async,
-    #[cfg(feature = "tui")]
-                            tui_tx: tui_tx.clone(),
+                        let (mut result, samples) = recorder.finish();
+                        let outcome = match request.kind {
+                            seneschal_control::control::audio::AudioTestKind::Mic => {
+                                let provider = stt_provider.provider_name().to_string();
+                                match tokio::task::block_in_place(|| {
+                                    stt_provider.transcribe_complete(&samples)
+                                }) {
+                                    Ok(quality) => {
+                                        result.transcript = Some(quality.text.trim().to_string());
+                                        result.provider = Some(provider);
+                                        Ok(result)
+                                    }
+                                    Err(error) => Err(
+                                        seneschal_control::control::audio::AudioTestError::new(
+                                            seneschal_control::control::audio::AudioTestErrorCode::ProviderError,
+                                            format!("STT transcription failed: {error:#}"),
+                                        ),
+                                    ),
+                                }
+                            }
+                            seneschal_control::control::audio::AudioTestKind::Loopback => {
+                                let output = Arc::clone(&audio_output);
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let playback = tokio::task::spawn_blocking(move || {
+                                    output.play_blocking(&samples, config.sample_rate, &cancel)
+                                });
+                                match playback.await {
+                                    Ok(Ok(())) => Ok(result),
+                                    Ok(Err(error)) => Err(
+                                        seneschal_control::control::audio::AudioTestError::new(
+                                            seneschal_control::control::audio::AudioTestErrorCode::OutputUnavailable,
+                                            format!("Loopback playback failed: {error:#}"),
+                                        ),
+                                    ),
+                                    Err(error) => Err(
+                                        seneschal_control::control::audio::AudioTestError::new(
+                                            seneschal_control::control::audio::AudioTestErrorCode::OutputUnavailable,
+                                            format!("Loopback task failed: {error}"),
+                                        ),
+                                    ),
+                                }
+                            }
                         };
-                        for event in pending_events {
-                            audio_events.handle(event, &mono).await;
+                        let _ = request.reply.send(outcome);
+
+                        // The capture channel buffered the recording window;
+                        // resume on fresh audio so stale speech cannot become
+                        // a normal utterance.
+                        while rx.try_recv().is_ok() {}
+                        while stt_rx.try_recv().is_ok() {}
+                        continue;
+                    }
+
+                    // Legacy providers need the rolling PCM because their
+                    // final does not carry the segment. Queue-backed
+                    // providers already include it in `UtteranceReady`.
+                    if !stt_events_async
+                        && voice_input_tx
+                            .send(VoiceInput::Audio(mono.clone()))
+                            .await
+                            .is_err()
+                    {
+                        warn!(target: "voice", "Voice pipeline input closed");
+                    }
+
+                    if let Err(error) = stt_provider.process_audio(&mono, &stt_tx).await {
+                        warn!(target: "stt", "STT audio hand-off failed: {error:#}");
+                    }
+
+                    // Feed every terminal/acoustic event to the controller.
+                    // It owns barge-in, gating and the one-transcript-per-turn
+                    // contract; main.rs no longer interprets speech events.
+                    while let Ok(event) = stt_rx.try_recv() {
+                        if voice_input_tx
+                            .send(VoiceInput::Speech(event))
+                            .await
+                            .is_err()
+                        {
+                            warn!(target: "voice", "Voice pipeline input closed");
+                            break;
                         }
                     }
-                } => {}
-                Some(hot) = settings_rx.recv() => {
-                    // Settings hot-reload (issue #33): the next utterance uses
-                    // the new language/wake word, and the live system prompt is
-                    // rebuilt without dropping conversation history.
-                    config.language = hot.language;
-                    config.wake_word = hot.wake_word;
-                    let new_system_prompt = build_system_prompt(
-                        &config.llm_system_prompt,
-                        config.primary_wake_word(),
-                        &profile_facts,
-                        &memories,
-                        &agent_section,
-                        &tool_section,
-                        &immutable_rules,
-                        &voice_plugin_sections,
-                    );
-                    llm_session.lock().unwrap().set_system_prompt(new_system_prompt);
-                    info!(target: "settings", "Hot settings applied (language={}, wake_word={})", config.language, config.primary_wake_word());
                 }
-                _ = shutdown_signal() => {
-                    info!(target: "seneschal", "Shutting down...");
-                    events.barge_in_tx.send(0).ok();
-                    play_cancel.store(true, Ordering::SeqCst);
-                    shutdown.store(true, Ordering::SeqCst);
-                }
+            } => {}
+            Some(hot) = settings_rx.recv() => {
+                // Settings hot-reload (issue #33): the next utterance uses
+                // the new language/wake word, and the live system prompt is
+                // rebuilt without dropping conversation history.
+                config.language = hot.language;
+                config.wake_word = hot.wake_word;
+                let new_system_prompt = build_system_prompt(
+                    &config.llm_system_prompt,
+                    config.primary_wake_word(),
+                    &profile_facts,
+                    &memories,
+                    &agent_section,
+                    &tool_section,
+                    &immutable_rules,
+                    &voice_plugin_sections,
+                );
+                llm_session.lock().unwrap().set_system_prompt(new_system_prompt);
+                info!(target: "settings", "Hot settings applied (language={}, wake_word={})", config.language, config.primary_wake_word());
             }
+            _ = shutdown_signal() => {
+                info!(target: "seneschal", "Shutting down...");
+                events.barge_in_tx.send(0).ok();
+                play_cancel.store(true, Ordering::SeqCst);
+                shutdown.store(true, Ordering::SeqCst);
+            }
+        }
 
     if let Some(capture) = eot_capture.take() {
         match capture.finish() {

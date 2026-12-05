@@ -30,14 +30,15 @@ async_main()
   ├─ Init primary LLM client (OpenAIClient → /v1/chat/completions)
   ├─ InferenceDaemon (optional — background reasoning at fixed interval)
   ├─ EyesDaemon (optional — screenshots → primary vision LLM at fixed interval)
-  ├─ Init WhisperSTTVAD (unified STT + VAD via whisper-cpp-plus, Silero VAD)
+  ├─ Init STT provider (default: crates/asr local VAD + Nemotron REST)
   ├─ ContextLens + IdentityAnalyzer (speaker verification via sherpa_onnx)
   ├─ AmbientBuffer (ambient context storage)
   ├─ Init TTS (TtsEngine: avspeech/AVSpeechSynthesizer or kokoro/ONNX)
   ├─ Init AudioOutput (CPAL)
   ├─ Init AudioCapture (CPAL, bounded channel 200 slots)
   ├─ Pipeline FSM state (watch channel: PipelineState)
-  ├─ Spawn permanent pipeline tasks: llm_task, sen_task, tts_task, consolidation_task
+  ├─ Start the voice pipeline: VoiceController + llm_task + sen_task + tts_task
+  ├─ Spawn consolidation_task
   ├─ Spawn FSM observer (logs state transitions + control broadcast)
   ├─ Spawn TUI (feature flag) — rehydrates chat from session history + Splash
   ├─ Spawn Remote WebSocket server (feature flag)
@@ -52,9 +53,10 @@ async_main()
 
 | Task | Module | Trigger to start | Blocked on |
 |------|--------|-----------------|------------|
-| `llm_task` | `pipeline/llm_task.rs` | spawned at boot | `transcript_rx` (mpsc channel) |
-| `sen_task` | `pipeline/sen_task.rs` | spawned at boot | `llm_tx` (mpsc channel from llm_task) |
-| `tts_task` | `pipeline/tts_task.rs` | spawned at boot | `sentences_rx` (mpsc channel from sen_task/llm_task) |
+| `VoiceController` | `src/voice/controller.rs` | spawned by `VoicePipeline::start` | `VoiceInput` channel (STT events/audio) |
+| `llm_task` | `pipeline/llm_task.rs` | spawned by `VoicePipeline::start` | `transcript_rx` (controller/TUI/Control) |
+| `sen_task` | `pipeline/sen_task.rs` | spawned by `VoicePipeline::start` | `llm_tx` (mpsc channel from llm_task) |
+| `tts_task` | `pipeline/tts_task.rs` | spawned by `VoicePipeline::start` | `sentences_rx` (mpsc channel from sen_task/llm_task) |
 | `consolidation_task` | `pipeline/consolidation.rs` | spawned at boot | timer + LLM completion detection via FSM |
 | `InferenceDaemon` | `daemon.rs` | spawned at boot (optional) | interval timer |
 | `EyesDaemon` | `eyes.rs` | spawned at boot (optional) | interval timer |
@@ -68,66 +70,62 @@ async_main()
 
 ## Pipeline Architecture
 
-The pipeline uses a **channel-based architecture** with four permanent tasks connected by async mpsc channels for per-utterance flow. An FSM (`PipelineState` via watch channel) tracks pipeline-wide state transitions.
+The pipeline uses a **linear actor chain**. `VoicePipeline::start` owns the
+stage channels; `main.rs` only feeds audio and STT events into it. An FSM
+(`PipelineState` via watch channel) tracks pipeline-wide state transitions.
 
 ```
-transcript_tx ──► llm_task ──► llm_tx ──► sen_task ──► sentences_tx ──► tts_task ──► speakers
-(transcript_rx)     (llm_rx)                   (sentences_rx)
+main audio loop ──► VoiceInput::Speech ──► VoiceController
+                                              │
+                                              └─ PipelineFrame::TranscriptReady
+                                                   ▼
+                    llm_task ──► llm_tx ──► sen_task ──► sentences_tx ──► tts_task ──► speakers
+                     (llm_rx)                           (sentences_rx)
 ```
+
+TUI text input and Control notifications use the same `transcript_tx` channel
+as before, so the `llm_task` entry points for `TextInput`, `SystemNotification`
+and `AgentResult` are unchanged.
 
 Communication primitives:
-- **mpsc channels**: transcript → llm → sen → tts (per-utterance data)
+- **mpsc channels**: controller → llm → sen → tts (per-turn data)
 - **watch channel**: `PipelineState` (FSM, shared across tasks)
-- **broadcast channel**: `events.barge_in_tx` (barge-in cancellation, 16 slots)
+- **broadcast channel**: `events.barge_in_tx` (barge-in cancellation, payload =
+  cancelled turn id)
 - **AtomicBool**: `play_cancel` (TTS playback interruption), `tts_muted`
 
 ---
 
 ## Main Audio Loop
 
-The audio loop runs in `async_main()` inside a `tokio::select!`. CPAL delivers audio chunks to a bounded `async_channel` (200 slots). The loop processes each chunk through the unified `WhisperSTTVAD` (STT + VAD).
+The audio loop runs in `async_main()` inside a `tokio::select!`. CPAL delivers audio chunks to a bounded `async_channel` (200 slots). `main.rs` downmixes/resamples and hands the chunk to the selected STT provider.
 
 ```
 AudioCapture (CPAL)
   └─ bounded async_channel (200 slots) — AudioChunk (arbitrary sample rate, i16 → f32)
        └─ main loop: recv AudioChunk
-            └─ AudioBuffer.write()
-            └─ WhisperSTTVAD.process_chunk()
-                 ├─ Internal Silero VAD (WhisperVadProcessor)
-                 ├─ SpeechStart → emits SpeechEvent::SpeechStart
-                 ├─ accumulates speech samples
-                 ├─ SpeechEnd → transcribes via whisper-cpp-plus
-                 │                emits SpeechEvent::SpeechEnd(transcript)
-                 └─ Silence   → emits SpeechEvent::Silence
-
-SpeechEvent handling in main loop:
-  SpeechStart:
-    ├─ barge-in: events.barge_in_tx.send() → cancels active pipeline tasks
-    └─ start speech buffer + timer
-
-  SpeechEnd("transcript"):
-    ├─ IdentityAnalyzer.verify() — speaker verification + identity context update
-    │    └─ updates ContextLens + conversation mode state
-    │
-    ├─ Non-main speaker:
-    │    ├─ SpeechEvent::SpeechEnd(transcript) → stt_tx (handled externally)
-    │    ├─ transcript pushed to AmbientBuffer
-    │    └─ skip LLM pipeline
-    │
-    └─ Main speaker:
-         ├─ AudioBuffer.write(changed) with speech samples
-         └─ transcript_tx.send(PipelineFrame::UserTranscript) → wakes llm_task
-
-  Silence:
-    └─ update last_speech_at timer (ambient mode timeout tracking)
+            └─ downmix + resample to 16 kHz
+            └─ stt_provider.process_audio(&mono, &stt_tx)
+            └─ forward every SpeechEvent to VoicePipeline::input_tx
+                 ├─ SpeechStart      → controller: barge-in + Listening
+                 ├─ UtteranceReady   → controller: owns complete PCM
+                 ├─ SpeechEnd        → controller: gate + TranscriptReady
+                 ├─ SpeechAborted    → controller: typed abort, no LLM turn
+                 └─ Speech/Shadow    → diagnostics only (ignored)
 ```
 
-WhisperSTTVAD internals (`src/stt/mod.rs`):
-- Silero VAD runs on 200ms probe windows (threshold 0.5)
-- 300ms pre-roll retained before VAD onset
-- whisper-cpp-plus (`WhisperContext`) transcribes on SpeechEnd
-- Segment closes on `VAD_SILENCE_MS` of silence (no length cap)
-- Config: `WHISPER_MODEL`, `VAD_MODEL`, `SENECHAL_LANGUAGE`, `VAD_SILENCE_MS`
+The controller (`src/voice/controller.rs`) owns the conversation state that
+used to live in `main.rs`: active segment, per-utterance PCM, late-final queue,
+speaker/mode/wake-word gating and the announcement window's user-speaking flag.
+It does **not** implement partial diagnostics, logical turn assembly, late-final
+snapshots or epoch/commit reconciliation.
+
+Initialization of `crates/asr`:
+- Local Silero VAD on 200 ms probe windows
+- `SpeechStart` at the acoustic onset; complete PCM in `UtteranceReady`
+- one Nemotron REST request per closed utterance (FIFO ASR worker)
+- Segment closes on `max(800, VAD_SILENCE_MS + 300)` ms of silence
+- Config: `STT_URL`, `STT_MODEL`, `VAD_MODEL`, `VAD_SILENCE_MS`
 
 ---
 
@@ -137,8 +135,8 @@ WhisperSTTVAD internals (`src/stt/mod.rs`):
 sequenceDiagram
     participant MIC as Microphone (CPAL)
     participant AUD as AudioCapture
-    participant WHISPER as WhisperSTTVAD
-    participant ID as IdentityAnalyzer
+    participant STT as crates/asr
+    participant CTL as VoiceController
     participant LLM as llm_task
     participant SEN as sen_task
     participant TTS as tts_task
@@ -146,24 +144,24 @@ sequenceDiagram
     participant DB as SQLite DB
 
     MIC->>AUD: AudioChunk
-    AUD->>WHISPER: process_chunk()
+    AUD->>STT: process_audio(mono)
 
-    WHISPER->>WHISPER: Internal Silero VAD (200ms probes)
-    WHISPER->>AUD: SpeechEvent::SpeechStart
-    AUD-->>LLM: barge_in (broadcast cancel)
-    AUD-->>SEN: barge_in (broadcast cancel)
-    AUD-->>TTS: barge_in (broadcast cancel)
-    Note over LLM,TTS: All tasks abort current work immediately
+    STT->>STT: local Silero VAD + one REST request per utterance
+    STT->>CTL: SpeechEvent::SpeechStart
+    CTL-->>LLM: barge_in(turn_id) (broadcast cancel)
+    CTL-->>SEN: barge_in(turn_id) (broadcast cancel)
+    CTL-->>TTS: barge_in(turn_id) (broadcast cancel)
+    Note over LLM,TTS: matching turn id aborts current work; stale ids are ignored
 
-    WHISPER->>WHISPER: SpeechEnd → transcribe via whisper-cpp-plus
-    WHISPER->>AUD: SpeechEvent::SpeechEnd(transcript)
-    AUD->>ID: verify() — speaker identity
-    ID-->>AUD: SpeakerIdentity
+    STT->>CTL: SpeechEvent::UtteranceReady(seq, complete PCM)
+    STT->>CTL: SpeechEvent::SpeechEnd(quality)
+    CTL->>CTL: NoSpeechGate + speaker/mode/wake-word gate
+    CTL->>CTL: queue until user stops; drain in acoustic order
 
-    alt Non-main speaker
-        AUD->>AUD: push to AmbientBuffer, skip LLM
-    else Main speaker
-        AUD->>LLM: transcript_tx(UserTranscript)
+    alt Non-main speaker or gated out
+        CTL->>CTL: push to AmbientBuffer, skip LLM
+    else Accepted final
+        CTL->>LLM: transcript_tx(TranscriptReady)
     end
 
     LLM->>LLM: wake on transcript_rx
@@ -173,14 +171,14 @@ sequenceDiagram
     LLM->>LLM: POST /v1/chat/completions (streaming SSE)
 
     loop token stream
-        LLM->>SEN: llm_tx(PipelineFrame::Token)
+        LLM->>SEN: llm_tx(PipelineFrame::LLMToken)
     end
 
     SEN->>SEN: wake on llm_rx
     SEN->>SEN: scan for sentence boundary (. ! ? ; :)
 
     loop sentence boundaries
-        SEN->>TTS: sentences_tx(PipelineFrame::Sentence)
+        SEN->>TTS: sentences_tx(PipelineFrame::SentenceReady)
     end
 
     TTS->>TTS: wake on sentences_rx
@@ -217,15 +215,18 @@ Ambient ──── user explicitly sets "ambient locked" ──────►
 
 ## Cancellation (Barge-in)
 
-When `SpeechStart` fires (at the acoustic onset — the first speech probe, before the segment confirms), barge-in is triggered immediately:
+When `SpeechStart` fires (at the acoustic onset — the first speech probe, before the segment confirms), `VoiceController` broadcasts a barge-in tagged with the turn being cancelled:
 
-1. **`llm_task`** — races the in-flight LLM request (including one just sent) and any running foreground tool call against `cancel_rx`; abandons the turn. A **dispatched deep-worker task keeps running** (its work is detached); only a `run_deep_task` launch still pending at barge-in is skipped
+1. **`llm_task`** — compares the broadcast id with its current `pipeline_id`; a stale onset that arrived after this turn started is ignored. For a matching id it races the in-flight LLM request (including one just sent) and any running foreground tool call against `cancel_rx`; abandons the turn. A **dispatched deep-worker task keeps running** (its work is detached); only a `run_deep_task` launch still pending at barge-in is skipped
 2. **`sen_task`** — drains buffered tokens and resets the `SentenceSplitter`
-3. **`tts_task`** — polls `cancel_rx` on every loop iteration, sets `play_cancel` (the CPAL callback stops writing audio) and drops the whole queued response
+3. **`tts_task`** — a matching id sets `play_cancel` (the CPAL callback stops writing audio) and drops the whole queued response. A stale id only clears the eager `play_cancel` request; it does not drop a newer response
 4. **`consolidation_task`** — aborts if consolidation in progress
 5. **STT/VAD** — **not** cancelled: the new utterance keeps accumulating and transcribing (contract P3)
 
-Barge-in is delivered via `events.barge_in_tx` (broadcast). The background "processing" filler tone is stopped too. All pipeline tasks monitor `PipelineState` via the watch channel to react to state transitions.
+Barge-in is delivered via `events.barge_in_tx` (broadcast): payload is the
+cancelled turn id, `0` is a manual wildcard (Control/shutdown), and
+`u64::MAX` means no LLM turn was active at the onset. The background
+"processing" filler tone is stopped too.
 
 ---
 

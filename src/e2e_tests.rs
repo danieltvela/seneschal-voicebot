@@ -468,16 +468,28 @@ impl E2eHarness {
 
     /// Check that DB contains both User and Assistant messages for this session.
     /// Returns true if partial response was persisted (user turn + partial assistant).
+    /// Partial assistant rows are written by a detached task, so poll briefly
+    /// instead of racing the assertion (the parallel `make qa` runner exposes
+    /// this much more often than a single-test run).
     pub async fn assert_db_has_partial_save(&self) -> bool {
-        let msgs = self
-            .db
-            .get_session_context(self.session_id, 0)
-            .await
-            .unwrap()
-            .1;
-        let has_user = msgs.iter().any(|(r, _)| r == "User");
-        let has_assistant = msgs.iter().any(|(r, _)| r == "Assistant");
-        has_user && has_assistant
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let msgs = self
+                .db
+                .get_session_context(self.session_id, 0)
+                .await
+                .unwrap()
+                .1;
+            let has_user = msgs.iter().any(|(r, _)| r == "User");
+            let has_assistant = msgs.iter().any(|(r, _)| r == "Assistant");
+            if has_user && has_assistant {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Run the pipeline, immediately trigger barge-in, then wait for all tasks to finish.

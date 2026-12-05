@@ -6,8 +6,9 @@ audits are optional and skip when Nemotron or the fixtures are unavailable.
 
 **Sources of truth:** `crates/asr/src/runtime.rs` (VAD, utterance queue, ASR
 worker), `crates/asr/src/client.rs` (one-shot REST transport),
-`crates/asr/src/config.rs`, `src/audio_events.rs` (pipeline-side dispositions),
-and `doc/audio-internals.md`.
+`crates/asr/src/config.rs`, `src/voice/controller.rs` (pipeline-side
+dispositions: one transcript per final, late-final queue, barge-in), and
+`doc/audio-internals.md`.
 
 ## Runtime: one VAD, one request per utterance
 
@@ -76,22 +77,25 @@ an earlier segment waits while a newer utterance is still open; it is never
 dropped because a newer sequence exists.
 
 *Locked by `runtime::tests::worker_preserves_utterance_order_and_one_result_each`,
-`audio_events::tests::owned_finals_wait_for_speech_and_keep_acoustic_order`.*
+`voice::controller::tests::late_final_after_new_onset_is_delivered_once_in_acoustic_order`.*
 
 ### C5 — Complete PCM to both consumers
 
 The caller, ASR worker and speaker verification share the same `Arc<Vec<f32>>`
-from `UtteranceReady`. The pipeline does not reconstruct segment audio from
-event-adjacent microphone chunks or a rolling buffer.
+from `UtteranceReady`. The controller stores that PCM keyed by `segment_seq`;
+it does not reconstruct a queue-backed segment from event-adjacent microphone
+chunks. A rolling buffer is kept only for legacy providers whose `SpeechEnd`
+does not carry PCM.
 
-*Locked by `audio_events::tests::owned_utterance_final_is_delivered_from_its_own_pcm`.*
+*Locked by `voice::controller::tests::legacy_final_uses_buffered_pcm` and the
+per-segment audio map in `VoiceController`.*
 
 ### C6 — Independent event consumption
 
-Speech events are consumed by a dedicated branch of the main select. A final
-arriving after the last audio chunk is still handled; it does not wait for
-another microphone chunk. The microphone hand-off itself is non-blocking for
-the queue-backed provider.
+Speech events are consumed by the `VoicePipeline` input channel, not only when
+a microphone chunk happens to arrive. A final arriving after the last audio
+chunk is still handled. The microphone hand-off itself is non-blocking for the
+queue-backed provider.
 
 ### C7 — Barge-in
 
@@ -100,9 +104,10 @@ splitter, queued TTS sentences and current playback. It stops the filler tone
 and marks announcements as interrupted. STT, VAD and queued utterances are not
 cancelled. A deep-worker task already dispatched keeps running.
 
-*Locked by `speechstart_requests_playback_cancel_immediately`,
-`speechstart_fires_barge_in_and_opens_epoch`, the strict `e2e_barge_in_*` tests,
-and the TTS output-ring tests.*
+*Locked by `voice::controller::tests::speech_start_requests_barge_in_and_play_cancel`,
+`voice::tests::barge_in_cancels_hanging_llm_and_the_next_turn_answers`, the
+strict `e2e_barge_in_*` tests, the TTS output-ring tests, and
+`tts_task::state_tests::stale_cancel_does_not_idle_a_newer_turn`.*
 
 ### C8 — No silent errors
 
@@ -139,8 +144,8 @@ of the default Nemotron pipeline and not the source of truth for its contract.
 
 ```bash
 cargo test -p asr                 # runtime, queue, client and config tests
-cargo test --bin seneschal        # pipeline-side AudioEvents contracts
-make qa                           # fmt, clippy, workspace tests, e2e, build
+cargo test --bin seneschal voice:: # pipeline-side controller + integration tests
+make qa                            # fmt, clippy, workspace tests, e2e, build
 make test-stt-nemotron            # live REST service + real VAD, skips if absent
 ```
 

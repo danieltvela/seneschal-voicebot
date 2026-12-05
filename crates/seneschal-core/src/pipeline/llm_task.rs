@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::frames::{DispatchOrigin, PipelineFrame};
@@ -19,17 +19,18 @@ use seneschal_common::tui_events::{InputSource, TuiEvent, TuiEventTx};
 /// unique utterance ID. Allocated inside the actor loop: one long-lived
 /// `llm_task` serves many turns, and Control consumers key transcript rows by
 /// this ID.
-static PIPELINE_RUN_ID: AtomicU64 = AtomicU64::new(0);
+// 0 is reserved for the manual barge-in wildcard; generated turn ids start at 1.
+static PIPELINE_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum number of sequential tool calls allowed per user turn.
 pub const MAX_TOOL_ITERATIONS: usize = 5;
 
 /// Only legacy voice frames may extend a cancelled pending user message.
 ///
-/// An agent-owned frame carries logical-turn text already merged by the turn
-/// assembler, so appending it to a previous cancelled user turn would let a
-/// genuine new turn inherit old text. Agent-owned turns always start a distinct
-/// user message/DB row (issue #43).
+/// Controller-owned and agent-owned frames carry text that is already final for
+/// the turn, so appending it to a previous cancelled user turn would let a
+/// genuine new turn inherit old text. They always start a distinct user
+/// message/DB row.
 fn appends_to_pending_user(origin: DispatchOrigin) -> bool {
     origin == DispatchOrigin::Legacy
 }
@@ -69,6 +70,35 @@ pub fn abbreviate_tool_args(args: &str, max_task_chars: usize) -> String {
                 .unwrap_or_else(|_| truncate_chars(args, max_task_chars * 2))
         }
         None => truncate_chars(args, max_task_chars * 2),
+    }
+}
+
+/// Whether a barge-in belongs to the turn currently being generated.
+///
+/// `0` is a manual/wildcard barge-in (Control, shutdown). An acoustic onset
+/// broadcast carries the FSM turn id, or `u64::MAX` when no turn was active.
+/// A stale onset that the LLM actor observes only after this turn started must
+/// not cancel it.
+fn cancels_turn(cancel_id: u64, turn_id: u64) -> bool {
+    cancel_id == 0 || cancel_id == turn_id
+}
+
+/// Drain queued barge-ins, returning true if one belongs to `turn_id`.
+fn drain_cancels_for_turn(cancel_rx: &mut broadcast::Receiver<u64>, turn_id: u64) -> bool {
+    loop {
+        match cancel_rx.try_recv() {
+            Ok(id) => {
+                if cancels_turn(id, turn_id) {
+                    return true;
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                // Lost messages: conservatively cancel the active turn.
+                return true;
+            }
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => return false,
+        }
     }
 }
 
@@ -136,21 +166,28 @@ pub async fn llm_task(
 
         // Decode the incoming frame into
         // (text, tool_continuation, is_text_input, is_system_notification,
-        //  origin).
-        let (text, tool_continuation, is_text_input, is_system_notification, origin) = match frame {
-            PipelineFrame::TranscriptReady { text, origin, .. } => {
-                (text, false, false, false, origin)
-            }
-            PipelineFrame::TextInput { text } => (text, false, true, false, DispatchOrigin::Legacy),
-            PipelineFrame::SystemNotification { text } => {
-                (text, false, false, true, DispatchOrigin::Legacy)
-            }
-            PipelineFrame::AgentResult {
-                tool_call_id: Some(_),
-                ..
-            } => (String::new(), true, false, false, DispatchOrigin::Legacy),
-            _ => continue, // unexpected frame type — wait for next
-        };
+        //  frame_turn_id, origin). A controller-owned transcript carries a
+        // nonzero turn id that the actor reuses; text/system frames let the
+        // actor mint its own id.
+        let (text, tool_continuation, is_text_input, is_system_notification, frame_turn_id, origin) =
+            match frame {
+                PipelineFrame::TranscriptReady {
+                    utterance_id,
+                    text,
+                    origin,
+                } => (text, false, false, false, utterance_id, origin),
+                PipelineFrame::TextInput { text } => {
+                    (text, false, true, false, 0, DispatchOrigin::Legacy)
+                }
+                PipelineFrame::SystemNotification { text } => {
+                    (text, false, false, true, 0, DispatchOrigin::Legacy)
+                }
+                PipelineFrame::AgentResult {
+                    tool_call_id: Some(_),
+                    ..
+                } => (String::new(), true, false, false, 0, DispatchOrigin::Legacy),
+                _ => continue, // unexpected frame type — wait for next
+            };
 
         // Wait for consolidation to finish before starting a new turn.
         loop {
@@ -160,10 +197,14 @@ pub async fn llm_task(
             pipeline_state_rx.changed().await.ok();
         }
 
-        // Mint the utterance ID per accepted turn, not once per actor. The
-        // desktop transcript and other Control clients use it as the stable
-        // key for the user row and its streamed assistant response.
-        let pipeline_id = PIPELINE_RUN_ID.fetch_add(1, Ordering::SeqCst);
+        // The production controller mints and owns the turn id so a barge-in
+        // that arrives before this actor sets `Thinking` can still match it.
+        // Text/system frames (id 0) use the actor's own counter.
+        let pipeline_id = if frame_turn_id >= super::frames::CONTROLLED_TURN_BASE {
+            frame_turn_id
+        } else {
+            PIPELINE_RUN_ID.fetch_add(1, Ordering::SeqCst)
+        };
 
         let _ = pipeline_state_tx.send(PipelineState::Thinking {
             utterance_id: pipeline_id,
@@ -304,43 +345,59 @@ pub async fn llm_task(
                 // when the first token eventually arrives. Scoped so the future
                 // (which borrows `messages`) is dropped before the tool loop
                 // mutates `messages`.
-                let (token_rx, stream_handle) = {
+                let stream_result = {
                     let stream_fut = llm_client.stream(&messages, &active_tools, request_options);
                     tokio::pin!(stream_fut);
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.recv() => {
+                    'request: loop {
+                        // A barge-in queued while the actor was idle belongs to
+                        // the utterance that produced this turn, not to a new
+                        // interruption. Only ids for `pipeline_id` cancel it.
+                        if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
                             cancelled = true;
                             break 'pipeline;
                         }
-                        r = &mut stream_fut => match r {
-                            Ok(r) => r,
-                            Err(e) => {
-                                error!(target: "llm", "LLM error: {}", e);
-                                if let Some(ref tx) = tui_tx {
-                                    tx.send(TuiEvent::Error(format!("LLM error: {e}"))).ok();
+                        tokio::select! {
+                            biased;
+                            cancel = cancel_rx.recv() => {
+                                match cancel {
+                                    Ok(id) if !cancels_turn(id, pipeline_id) => continue 'request,
+                                    _ => {
+                                        cancelled = true;
+                                        break 'pipeline;
+                                    }
                                 }
-                                let _ = sentences_tx
-                                    .send(super::frames::PipelineFrame::SentenceReady {
-                                        utterance_id: pipeline_id,
-                                        sentence: "Lo siento, no pude conectar con el modelo de lenguaje."
-                                            .to_string(),
-                                    })
-                                    .await;
-                                let _ = sentences_tx
-                                    .send(super::frames::PipelineFrame::LLMResponseDone {
-                                        utterance_id: pipeline_id,
-                                        full_text: String::new(),
-                                        end_of_turn: true,
-                                    })
-                                    .await;
-                                events.llm_post_finished.notify_one();
-                                if let Some(ref tx) = tui_tx {
-                                    tx.send(TuiEvent::AssistantDone).ok();
-                                }
-                                break 'pipeline;
                             }
-                        },
+                            r = &mut stream_fut => break 'request r,
+                        }
+                    }
+                };
+
+                let (token_rx, stream_handle) = match stream_result {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        error!(target: "llm", "LLM error: {}", error);
+                        if let Some(ref tx) = tui_tx {
+                            tx.send(TuiEvent::Error(format!("LLM error: {error}"))).ok();
+                        }
+                        let _ = sentences_tx
+                            .send(super::frames::PipelineFrame::SentenceReady {
+                                utterance_id: pipeline_id,
+                                sentence: "Lo siento, no pude conectar con el modelo de lenguaje."
+                                    .to_string(),
+                            })
+                            .await;
+                        let _ = sentences_tx
+                            .send(super::frames::PipelineFrame::LLMResponseDone {
+                                utterance_id: pipeline_id,
+                                full_text: String::new(),
+                                end_of_turn: true,
+                            })
+                            .await;
+                        events.llm_post_finished.notify_one();
+                        if let Some(ref tx) = tui_tx {
+                            tx.send(TuiEvent::AssistantDone).ok();
+                        }
+                        break 'pipeline;
                     }
                 };
 
@@ -408,7 +465,12 @@ pub async fn llm_task(
                                 }
                             }
                         }
-                        _ = cancel_rx.recv() => {
+                        cancel = cancel_rx.recv() => {
+                            if let Ok(id) = cancel
+                                && !cancels_turn(id, pipeline_id)
+                            {
+                                continue;
+                            }
                             cancelled = true;
                             drop(token_rx);
                             stream_handle.abort();
@@ -446,7 +508,7 @@ pub async fn llm_task(
                             // interrupted before it was sent). A task the deep
                             // worker already spawned keeps running: the worker
                             // engine never subscribes to barge-in.
-                            if cancel_rx.try_recv().is_ok() {
+                            if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
                                 cancelled = true;
                                 break 'pipeline;
                             }
@@ -604,13 +666,20 @@ pub async fn llm_task(
                             Some(tool) => {
                                 let run = tool.run(&args);
                                 tokio::pin!(run);
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel_rx.recv() => {
-                                        cancelled = true;
-                                        break 'pipeline;
+                                'tool: loop {
+                                    tokio::select! {
+                                        biased;
+                                        cancel = cancel_rx.recv() => {
+                                            if let Ok(id) = cancel
+                                                && !cancels_turn(id, pipeline_id)
+                                            {
+                                                continue 'tool;
+                                            }
+                                            cancelled = true;
+                                            break 'pipeline;
+                                        }
+                                        r = &mut run => break 'tool r,
                                     }
-                                    r = &mut run => r,
                                 }
                             }
                             None => format!("Unknown tool: {name}"),
@@ -637,6 +706,20 @@ pub async fn llm_task(
                                 target: "pipeline",
                                 "Tool `{}` is silent — suppressing response", name,
                             );
+                            // Close the spoken turn explicitly: no sentence will
+                            // follow, so the TTS actor must still return to Idle
+                            // and unblock the announcement window.
+                            let _ = sentences_tx
+                                .send(super::frames::PipelineFrame::LLMResponseDone {
+                                    utterance_id: pipeline_id,
+                                    full_text: String::new(),
+                                    end_of_turn: true,
+                                })
+                                .await;
+                            events.llm_post_finished.notify_one();
+                            if let Some(ref tx) = tui_tx {
+                                tx.send(TuiEvent::AssistantDone).ok();
+                            }
                             committed = false;
                             break 'pipeline;
                         }
@@ -687,7 +770,7 @@ pub async fn llm_task(
                             "content": result
                         }));
 
-                        if cancel_rx.try_recv().is_ok() {
+                        if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
                             cancelled = true;
                             break 'pipeline;
                         }
@@ -790,9 +873,19 @@ mod tests {
     /// issue #43: agent-owned logical turns never use the legacy pending-user
     /// append/reconcile heuristic, so a new turn cannot inherit old text.
     #[test]
-    fn agent_owned_transcripts_never_append_to_a_pending_user() {
+    fn controller_and_agent_transcripts_never_append_to_a_pending_user() {
         assert!(appends_to_pending_user(DispatchOrigin::Legacy));
+        assert!(!appends_to_pending_user(DispatchOrigin::VoiceController));
         assert!(!appends_to_pending_user(DispatchOrigin::AgentOwned));
+    }
+
+    /// A stale onset broadcast must not cancel a turn that started afterwards.
+    #[test]
+    fn barge_in_ids_are_turn_scoped() {
+        assert!(cancels_turn(0, 8), "manual wildcard");
+        assert!(cancels_turn(8, 8), "current turn");
+        assert!(!cancels_turn(7, 8), "previous turn");
+        assert!(!cancels_turn(u64::MAX, 8), "no active turn sentinel");
     }
 
     /// issue #41: the Control transcript must expose the same origin that the

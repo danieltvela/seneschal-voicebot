@@ -78,6 +78,7 @@ Mono-user voice AI chatbot in Rust. Streaming STT→LLM→TTS pipeline, single p
 ```
 Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
 → FIFO utterance queue → one Nemotron REST request per utterance
+→ VoiceController (`src/voice/`: barge-in + turn gating)
 → LLM client (OpenAI-compatible /v1/chat/completions, streaming SSE)
 → SentenceSplitter (buffer until punctuation boundary)
 → TTS (macOS AVSpeechSynthesizer or Kokoro ONNX)
@@ -88,9 +89,10 @@ Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
 - **Single binary**: all stages connected by `tokio::sync` channels
 - **No speculative LLM on local GPUs**: single-GPU contention causes jitter. On multi-GPU hosts the LLM server (out-of-process) is pinned with `CUDA_VISIBLE_DEVICES`; the Nemotron ASR/Magpie TTS services run in their own containers on the secondary GPU
 - **LLM→TTS streaming**: buffer until sentence boundary, synthesize immediately
-- **Barge-in**: at the local VAD acoustic onset (`SpeechStart`), `barge_in_tx` cancels the in-flight LLM request (including one just sent) and the TTS queue + playback; STT/VAD and queued utterances keep running, and a dispatched deep-worker task is never cancelled
+- **Voice pipeline**: `src/voice/` implements the Pipecat-style hot path (`VoiceController` → `llm_task` → `sen_task` → `tts_task`). The controller is the only owner of turn gating and barge-in; `main.rs` just forwards audio/STT events
+- **Barge-in**: at the local VAD acoustic onset (`SpeechStart`), `barge_in_tx` carries the id of the LLM turn being cancelled. `llm_task` and `tts_task` ignore stale ids (an onset that arrived after a newer turn started), so the new turn is never idled; STT/VAD and queued utterances keep running, and a dispatched deep-worker task is never cancelled
 - **STT**: the runtime provider is `crates/asr` (local Silero VAD + Nemotron 3.5 REST, one independent request per utterance). Whisper/Parakeet/SFSpeechRecognizer remain as legacy providers in `seneschal-core`
-- **STT/VAD contract**: the local VAD owns onset and close; `SpeechStart` fires at the acoustic onset, `UtteranceReady` carries complete pre-roll/pre-tail PCM and is queued FIFO to a single ASR worker, and every closed segment gets exactly one final or typed abort. A new onset never cancels VAD/ASR/queued text, only LLM/TTS (barge-in). There is no persistent stream, server endpointing, `clear`/`commit`, partial shadow or late-final transport recovery. See `doc/stt-contract.md`; locked by `runtime`, `AudioEvents` and live REST tests
+- **STT/VAD contract**: the local VAD owns onset and close; `SpeechStart` fires at the acoustic onset, `UtteranceReady` carries complete pre-roll/pre-tail PCM and is queued FIFO to a single ASR worker, and every closed segment gets exactly one final or typed abort. A new onset never cancels VAD/ASR/queued text, only LLM/TTS (barge-in). There is no persistent stream, server endpointing, `clear`/`commit`, partial shadow or late-final transport recovery. See `doc/stt-contract.md`; locked by `runtime`, `voice::controller` and live REST tests
 - **Desktop shell**: `desktop/` is an isolated Tauri v2 app that launches the real `seneschal` binary as a sidecar, consumes Control REST/SSE, and manages tiered Settings; see `doc/design/32-desktop-spike.md` and `doc/design/33-desktop-settings.md`
 - **Desktop onboarding**: the first-run wizard owns a durable completion marker, bootstraps a runnable config, and suppresses the startup greeting until the final restart; see `doc/design/36-desktop-onboarding.md`
 - **Desktop packaging**: per-arch signed macOS bundles, Linux AppImage (primary/updatable) + `.deb`, signed updater feeds, and CI/release matrix; packaged desktop pins Control to loopback; see `doc/design/37-desktop-packaging.md`
@@ -105,6 +107,7 @@ Detailed reference docs live in `doc/`. Read the relevant file when needed:
 | Topic | File |
 |-------|------|
 | STT/VAD pipeline contract (P1–P6) | [`doc/stt-contract.md`](doc/stt-contract.md) |
+| Voice pipeline (Pipecat-style refactor) | [`doc/design/39-voice-pipeline-refactor.md`](doc/design/39-voice-pipeline-refactor.md) |
 | End-of-speech (EOT) detection research | [`doc/end-of-turn-detection.md`](doc/end-of-turn-detection.md) |
 | Module boundaries & legacy modules | [`doc/modules.md`](doc/modules.md) |
 | Environment variables | [`doc/env-vars.md`](doc/env-vars.md) |
