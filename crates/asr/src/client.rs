@@ -436,7 +436,6 @@ mod tests {
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
             dump_dir: None,
-            fallback_whisper_model: None,
         }
     }
 

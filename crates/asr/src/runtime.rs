@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use seneschal_core::stt::segmenter::{
     SegmenterConfig, SileroDetector, SpeechDetector, VadSegmenter,
 };
-use seneschal_core::stt::whisper::{WhisperTranscriber, load_vad};
+use seneschal_core::stt::whisper::load_vad;
 use seneschal_core::stt::{SpeechAbortReason, SpeechEvent, SttProvider, TranscriptionQuality};
 
 use crate::client::NemotronClient;
@@ -52,67 +52,11 @@ impl Transcriber for NemotronClient {
     }
 }
 
-/// Blocking local decoder used by the empty-result fallback. Kept behind a
-/// trait so the fallback branch is testable without loading a Whisper model.
-trait LocalFallback: Send + Sync {
-    fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality>;
-}
-
-impl LocalFallback for WhisperTranscriber {
-    fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
-        WhisperTranscriber::transcribe(self, audio)
-    }
-}
-
-/// Primary Nemotron request plus the optional local Whisper fallback. The
-/// fallback runs only when the service returned a successful but empty
-/// transcript, which is a known failure mode of the streaming RNNT model on
-/// fast/connected speech.
-struct FallbackTranscriber {
-    primary: NemotronClient,
-    fallback: Option<Arc<dyn LocalFallback>>,
-}
-
-#[async_trait]
-impl Transcriber for FallbackTranscriber {
-    async fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
-        let quality = self.primary.transcribe(audio).await?;
-        if !quality.text.trim().is_empty() {
-            return Ok(quality);
-        }
-        let Some(fallback) = &self.fallback else {
-            return Ok(quality);
-        };
-        let fallback = Arc::clone(fallback);
-        let audio = audio.to_vec();
-        match tokio::task::spawn_blocking(move || fallback.transcribe(&audio)).await {
-            Ok(Ok(fallback_quality)) if !fallback_quality.text.trim().is_empty() => {
-                info!(
-                    target: "asr",
-                    "Primary STT returned an empty transcript; Whisper fallback: {:?}",
-                    fallback_quality.text
-                );
-                Ok(fallback_quality)
-            }
-            Ok(Ok(_)) => Ok(quality),
-            Ok(Err(error)) => {
-                warn!(target: "asr", "Whisper fallback failed: {error:#}");
-                Ok(quality)
-            }
-            Err(error) => {
-                warn!(target: "asr", "Whisper fallback task failed: {error}");
-                Ok(quality)
-            }
-        }
-    }
-}
-
 /// Queue-backed provider used by the runtime for `STT_PROVIDER=nemotron`.
 pub struct NemotronRuntimeProvider {
     cfg: AsrConfig,
     client: NemotronClient,
     transcriber: Arc<dyn Transcriber>,
-    fallback: Option<Arc<dyn LocalFallback>>,
     session: Option<mpsc::UnboundedSender<Vec<f32>>>,
     connected: Arc<AtomicUsize>,
     inflight: Arc<AtomicUsize>,
@@ -121,23 +65,7 @@ pub struct NemotronRuntimeProvider {
 impl NemotronRuntimeProvider {
     pub fn new(cfg: AsrConfig) -> Result<Self> {
         let client = NemotronClient::new(cfg.clone())?;
-        let fallback = match cfg.fallback_whisper_model.as_deref() {
-            Some(path) => match WhisperTranscriber::new(path, &cfg.language) {
-                Ok(transcriber) => {
-                    info!(target: "asr", "Whisper empty-result fallback enabled ({path})");
-                    Some(Arc::new(transcriber) as Arc<dyn LocalFallback>)
-                }
-                Err(error) => {
-                    warn!(target: "asr", "Whisper empty-result fallback disabled: {error:#}");
-                    None
-                }
-            },
-            None => None,
-        };
-        let transcriber: Arc<dyn Transcriber> = Arc::new(FallbackTranscriber {
-            primary: client.clone(),
-            fallback: fallback.clone(),
-        });
+        let transcriber: Arc<dyn Transcriber> = Arc::new(client.clone());
         info!(
             target: "asr",
             "Nemotron utterance runtime ready (url: {}, model: {}, sample_rate: {}, silence_ms: {}, preroll_ms: {}, vad_model: {})",
@@ -156,7 +84,6 @@ impl NemotronRuntimeProvider {
             cfg,
             client,
             transcriber,
-            fallback,
             session: None,
             connected: Arc::new(AtomicUsize::new(0)),
             inflight: Arc::new(AtomicUsize::new(0)),
@@ -209,28 +136,7 @@ impl SttProvider for NemotronRuntimeProvider {
     }
 
     fn transcribe_complete(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
-        let quality = self.client.transcribe_blocking(audio)?;
-        if !quality.text.trim().is_empty() {
-            return Ok(quality);
-        }
-        let Some(fallback) = &self.fallback else {
-            return Ok(quality);
-        };
-        match fallback.transcribe(audio) {
-            Ok(fallback_quality) if !fallback_quality.text.trim().is_empty() => {
-                info!(
-                    target: "asr",
-                    "Primary STT returned an empty transcript (blocking); Whisper fallback: {:?}",
-                    fallback_quality.text
-                );
-                Ok(fallback_quality)
-            }
-            Ok(_) => Ok(quality),
-            Err(error) => {
-                warn!(target: "asr", "Whisper fallback failed (blocking): {error:#}");
-                Ok(quality)
-            }
-        }
+        self.client.transcribe_blocking(audio)
     }
 
     async fn verify_server(&mut self) -> Result<()> {
@@ -502,59 +408,6 @@ mod tests {
     use super::*;
     use seneschal_core::stt::segmenter::VadSegmenter;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    struct FakeFallback {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl LocalFallback for FakeFallback {
-        fn transcribe(&self, _audio: &[f32]) -> Result<TranscriptionQuality> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(TranscriptionQuality {
-                text: "charla local".to_string(),
-                ..TranscriptionQuality::empty()
-            })
-        }
-    }
-
-    async fn fallback_harness(body: serde_json::Value) -> (FallbackTranscriber, Arc<AtomicUsize>) {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&server)
-            .await;
-        let mut config = test_config();
-        config.base_url = server.uri();
-        let primary = NemotronClient::new(config).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let transcriber = FallbackTranscriber {
-            primary,
-            fallback: Some(Arc::new(FakeFallback {
-                calls: Arc::clone(&calls),
-            })),
-        };
-        (transcriber, calls)
-    }
-
-    #[tokio::test]
-    async fn empty_primary_uses_the_local_fallback() {
-        let (transcriber, calls) = fallback_harness(serde_json::json!({"text": ""})).await;
-        let quality = transcriber.transcribe(&[0.1f32; 1_600]).await.unwrap();
-        assert_eq!(quality.text, "charla local");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn non_empty_primary_does_not_call_the_fallback() {
-        let (transcriber, calls) = fallback_harness(serde_json::json!({"text": "hola"})).await;
-        let quality = transcriber.transcribe(&[0.1f32; 1_600]).await.unwrap();
-        assert_eq!(quality.text, "hola");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
 
     struct ScriptedDetector {
         probs: Mutex<Vec<f32>>,
@@ -663,7 +516,6 @@ mod tests {
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
             dump_dir: None,
-            fallback_whisper_model: None,
         }
     }
 

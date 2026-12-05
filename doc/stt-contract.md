@@ -133,8 +133,6 @@ is observable rather than silently discarded.
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Gain cap. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |
-| `STT_FALLBACK_WHISPER` | `1` | Transcribe the utterance locally with Whisper when Nemotron returns an empty transcript. |
-| `STT_FALLBACK_WHISPER_MODEL` | `WHISPER_MODEL` if present | Whisper GGML model for the empty-result fallback. |
 | `VAD_SILENCE_MS` | `300` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |
 | `VAD_PROBE_MS` | `200` | Detector window. Keep 200 ms unless calibrating. |
 | `VAD_PREROLL_MS` | `300` | Real audio prepended to the segment. |

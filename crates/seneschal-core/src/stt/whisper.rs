@@ -102,31 +102,6 @@ impl LiveDecoder for WhisperDecoder {
     }
 }
 
-/// One-shot Whisper transcriber used as a fallback when the primary STT
-/// returns an empty transcript. The context is loaded once and shared; each
-/// call creates a fresh decoder state.
-#[derive(Clone)]
-pub struct WhisperTranscriber {
-    ctx: Arc<WhisperContext>,
-    language: String,
-}
-
-impl WhisperTranscriber {
-    pub fn new(model_path: &str, language: &str) -> Result<Self> {
-        let ctx =
-            Arc::new(WhisperContext::new(model_path).context("Failed to load Whisper model")?);
-        Ok(Self {
-            ctx,
-            language: language.to_string(),
-        })
-    }
-
-    /// Blocking one-shot transcription of 16 kHz mono f32 audio.
-    pub fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
-        transcribe(&self.ctx, &self.language, audio)
-    }
-}
-
 /// Load the Silero VAD context on `gpu` when requested (issue #14).
 ///
 /// Whisper itself is not device-pinned: upstream `whisper-cpp-plus` always

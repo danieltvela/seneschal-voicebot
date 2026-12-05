@@ -49,8 +49,6 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Cap on the normalization gain (a near-silent utterance stays quiet instead of amplifying the noise floor). |
 | `STT_DUMP_DIR` | _(empty)_ | Optional directory: write the exact WAV uploaded to the STT service (`stt-<timestamp>-<seq>.wav`). Useful to reproduce a misrecognition offline. Empty disables dumping. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | When the service returns an empty transcript, the exact upload is saved here automatically (unless `STT_DUMP_DIR` already saves every upload). The warning in the `asr` log names the file. |
-| `STT_FALLBACK_WHISPER` | `1` | When the Nemotron service returns a successful but **empty** transcript, transcribe the same utterance with the local Whisper model. The model is loaded once at startup. Set `0` to disable. |
-| `STT_FALLBACK_WHISPER_MODEL` | `WHISPER_MODEL` when the file exists | GGML Whisper model used for the fallback (e.g. `models/ggml-large-v3-turbo.bin`). A missing file silently disables the fallback. |
 
 ### EOT corpus capture (issue #42)
 
