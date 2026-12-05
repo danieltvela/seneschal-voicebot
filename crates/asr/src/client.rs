@@ -5,13 +5,17 @@
 //! no stream reset to perform and no transcript from a previous utterance can
 //! leak into the next one.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use seneschal_core::stt::TranscriptionQuality;
 use seneschal_core::stt::wav::encode_pcm16_mono_16k;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::AsrConfig;
 
@@ -21,6 +25,8 @@ use crate::config::AsrConfig;
 pub struct NemotronClient {
     cfg: AsrConfig,
     client: Client,
+    /// Monotonic suffix for `STT_DUMP_DIR` files.
+    dump_seq: Arc<AtomicU64>,
 }
 
 impl NemotronClient {
@@ -30,7 +36,11 @@ impl NemotronClient {
             .timeout(cfg.http_timeout)
             .build()
             .context("failed to build the Nemotron ASR HTTP client")?;
-        Ok(Self { cfg, client })
+        Ok(Self {
+            cfg,
+            client,
+            dump_seq: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     pub fn config(&self) -> &AsrConfig {
@@ -129,7 +139,16 @@ impl NemotronClient {
         if audio.is_empty() {
             return Ok(TranscriptionQuality::empty());
         }
-        let wav = encode_pcm16_mono_16k(audio);
+        let (samples, peak, gain) = prepare_upload(audio, &self.cfg);
+        debug!(
+            target: "asr",
+            samples = audio.len(),
+            peak = f64::from(peak),
+            gain = f64::from(gain),
+            "STT utterance prepared for upload"
+        );
+        let wav = encode_pcm16_mono_16k(&samples);
+        self.maybe_dump(&wav).await;
         transcribe_remote(&self.client, &self.cfg, &wav).await
     }
 
@@ -142,7 +161,16 @@ impl NemotronClient {
         }
         let client = self.client.clone();
         let cfg = self.cfg.clone();
-        let wav = encode_pcm16_mono_16k(audio);
+        let (samples, peak, gain) = prepare_upload(audio, &self.cfg);
+        debug!(
+            target: "asr",
+            samples = audio.len(),
+            peak = f64::from(peak),
+            gain = f64::from(gain),
+            "STT utterance prepared for upload (blocking)"
+        );
+        let wav = encode_pcm16_mono_16k(&samples);
+        self.maybe_dump_blocking(&wav);
         thread::scope(|scope| {
             scope
                 .spawn(move || {
@@ -156,6 +184,77 @@ impl NemotronClient {
                 .map_err(|_| anyhow!("remote Nemotron transcription thread panicked"))?
         })
     }
+
+    /// Write the exact upload WAV when `STT_DUMP_DIR` is configured.
+    async fn maybe_dump(&self, wav: &[u8]) {
+        let Some(dir) = &self.cfg.dump_dir else {
+            return;
+        };
+        let path = dump_path(dir, &self.dump_seq);
+        if let Err(error) = tokio::fs::create_dir_all(dir).await {
+            warn!(target: "asr", "Could not create STT_DUMP_DIR {}: {error}", dir.display());
+            return;
+        }
+        match tokio::fs::write(&path, wav).await {
+            Ok(()) => debug!(target: "asr", path = %path.display(), "STT utterance dumped"),
+            Err(error) => {
+                warn!(target: "asr", "Could not dump utterance to {}: {error}", path.display())
+            }
+        }
+    }
+
+    fn maybe_dump_blocking(&self, wav: &[u8]) {
+        let Some(dir) = &self.cfg.dump_dir else {
+            return;
+        };
+        let path = dump_path(dir, &self.dump_seq);
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            warn!(target: "asr", "Could not create STT_DUMP_DIR {}: {error}", dir.display());
+            return;
+        }
+        match std::fs::write(&path, wav) {
+            Ok(()) => debug!(target: "asr", path = %path.display(), "STT utterance dumped"),
+            Err(error) => {
+                warn!(target: "asr", "Could not dump utterance to {}: {error}", path.display())
+            }
+        }
+    }
+}
+
+/// Apply the configured peak normalization to one utterance.
+///
+/// The VAD already normalizes its own probe (see `vad_input_gain`), but the
+/// PCM handed to the recognizer used to be uploaded untouched: a capture
+/// 20–40 dB below full scale reached the model at -50…-60 dBFS and lost
+/// words. Returns the samples plus the measured peak and applied gain for
+/// logging/diagnostics. Loud captures are borrowed and left untouched.
+fn prepare_upload<'a>(audio: &'a [f32], cfg: &AsrConfig) -> (Cow<'a, [f32]>, f32, f32) {
+    let peak = audio
+        .iter()
+        .fold(0.0f32, |max, sample| max.max(sample.abs()));
+    if !cfg.normalize_input || peak >= cfg.input_normalize_below || peak <= f32::EPSILON {
+        return (Cow::Borrowed(audio), peak, 1.0);
+    }
+    let gain = (cfg.input_target_peak / peak).min(cfg.input_max_gain);
+    if gain <= 1.0 {
+        return (Cow::Borrowed(audio), peak, 1.0);
+    }
+    let scaled = audio
+        .iter()
+        .map(|sample| (sample * gain).clamp(-1.0, 1.0))
+        .collect();
+    (Cow::Owned(scaled), peak, gain)
+}
+
+fn dump_path(dir: &std::path::Path, seq: &AtomicU64) -> std::path::PathBuf {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    dir.join(format!(
+        "stt-{millis:013}-{:06}.wav",
+        seq.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 async fn transcribe_remote(
@@ -271,7 +370,104 @@ mod tests {
             vad_start_threshold: 0.65,
             vad_end_threshold: 0.45,
             vad_confirm_probes: 2,
+            normalize_input: true,
+            input_target_peak: 0.5,
+            input_normalize_below: 0.1,
+            input_max_gain: 500.0,
+            dump_dir: None,
         }
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0f32, |max, sample| max.max(sample.abs()))
+    }
+
+    #[test]
+    fn quiet_utterance_is_scaled_to_the_target_peak() {
+        let audio = vec![0.001f32, -0.001, 0.0005];
+        let (samples, measured_peak, gain) = prepare_upload(&audio, &cfg("http://unused".into()));
+        assert!((measured_peak - 0.001).abs() < 1e-6);
+        assert!((gain - 500.0).abs() < 1e-3);
+        // Capped at 500×: 0.001 × 500 = 0.5.
+        assert!((peak(&samples) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn normal_level_utterance_is_untouched() {
+        let audio = vec![0.2f32, -0.3, 0.1];
+        let (samples, measured_peak, gain) = prepare_upload(&audio, &cfg("http://unused".into()));
+        assert!((measured_peak - 0.3).abs() < 1e-6);
+        assert_eq!(gain, 1.0);
+        assert!(matches!(samples, Cow::Borrowed(_)));
+        assert_eq!(&samples[..], &audio[..]);
+    }
+
+    #[test]
+    fn digital_silence_is_never_amplified() {
+        let audio = vec![0.0f32; 1_600];
+        let (samples, _, gain) = prepare_upload(&audio, &cfg("http://unused".into()));
+        assert_eq!(gain, 1.0);
+        assert!(matches!(samples, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn normalization_can_be_disabled() {
+        let mut config = cfg("http://unused".into());
+        config.normalize_input = false;
+        let audio = vec![0.001f32; 1_600];
+        let (samples, _, gain) = prepare_upload(&audio, &config);
+        assert_eq!(gain, 1.0);
+        assert!(matches!(samples, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn gain_is_capped_and_clips_safely() {
+        let mut config = cfg("http://unused".into());
+        config.input_max_gain = 64.0;
+        let audio = vec![0.0001f32, -0.0001];
+        let (samples, _, gain) = prepare_upload(&audio, &config);
+        assert!((gain - 64.0).abs() < 1e-6);
+        assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
+    }
+
+    #[tokio::test]
+    async fn dump_dir_receives_the_exact_normalized_upload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "hola"
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg(server.uri());
+        config.dump_dir = Some(dir.path().to_path_buf());
+        let client = NemotronClient::new(config).unwrap();
+        let quiet = vec![0.001f32; 1_600];
+        client.transcribe(&quiet).await.unwrap();
+
+        let dumped: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(dumped.len(), 1, "one upload must produce one dump");
+        let reader = hound::WavReader::open(&dumped[0]).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.sample_rate, 16_000);
+        assert_eq!(spec.channels, 1);
+        let samples: Vec<f32> = reader
+            .into_samples::<i16>()
+            .map(|sample| f32::from(sample.unwrap()) / 32_768.0)
+            .collect();
+        assert!(
+            (peak(&samples) - 0.5).abs() < 0.01,
+            "dumped WAV must carry the normalized upload, peak={}",
+            peak(&samples)
+        );
     }
 
     #[tokio::test]

@@ -127,6 +127,11 @@ is observable rather than silently discarded.
 | `STT_MODEL` | `nemotron-3.5` | Model id. |
 | `STT_LANGUAGE` | `auto` | Language hint. |
 | `STT_TIMEOUT_MS` | `15000` | Per-request and startup timeout. |
+| `STT_NORMALIZE_INPUT` | `1` | Peak-normalize a quiet utterance before upload. The VAD boosts only its probe; the recognizer used to receive the raw signal, so a capture at -50…-60 dBFS lost words. |
+| `STT_NORMALIZE_TARGET_PEAK` | `0.5` | Target peak when normalization applies. |
+| `STT_NORMALIZE_BELOW` | `0.1` | Uploads at/above this peak pass untouched. |
+| `STT_NORMALIZE_MAX_GAIN` | `500` | Gain cap. |
+| `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `VAD_SILENCE_MS` | `300` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |
 | `VAD_PROBE_MS` | `200` | Detector window. Keep 200 ms unless calibrating. |
 | `VAD_PREROLL_MS` | `300` | Real audio prepended to the segment. |

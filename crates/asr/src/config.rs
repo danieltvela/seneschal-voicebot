@@ -4,6 +4,7 @@
 //! `STT_LANGUAGE`). Segmentation uses the shared VAD configuration; there is no
 //! separate transport endpointing, stream reset or keepalive knob.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -60,6 +61,24 @@ pub struct AsrConfig {
     pub vad_end_threshold: f32,
     /// Speech probes required before confirmation (`VAD_CONFIRM_PROBES`).
     pub vad_confirm_probes: usize,
+
+    // ── Upload level normalization ────────────────────────────────────────
+    /// Peak-normalize quiet utterances before upload (`STT_NORMALIZE_INPUT`,
+    /// default true). The VAD already boosts its own probe; without this the
+    /// recognizer receives the raw, often 20–40 dB quieter signal.
+    pub normalize_input: bool,
+    /// Peak the upload is normalized to when the capture is quiet
+    /// (`STT_NORMALIZE_TARGET_PEAK`, default 0.5).
+    pub input_target_peak: f32,
+    /// Peaks below this are normalized; louder captures pass untouched
+    /// (`STT_NORMALIZE_BELOW`, default 0.1).
+    pub input_normalize_below: f32,
+    /// Cap on the normalization gain (`STT_NORMALIZE_MAX_GAIN`, default 500).
+    pub input_max_gain: f32,
+    /// Optional directory for a per-utterance WAV dump (`STT_DUMP_DIR`).
+    /// Empty/None disables dumping. The files are exactly what the service
+    /// received, which makes recognition regressions reproducible offline.
+    pub dump_dir: Option<PathBuf>,
 }
 
 impl AsrConfig {
@@ -95,6 +114,11 @@ impl AsrConfig {
             vad_start_threshold: config.vad_start_threshold.clamp(0.0, 1.0),
             vad_end_threshold: config.vad_end_threshold.clamp(0.0, 1.0),
             vad_confirm_probes: config.vad_confirm_probes.max(1),
+            normalize_input: env_bool("STT_NORMALIZE_INPUT", true),
+            input_target_peak: env_f32("STT_NORMALIZE_TARGET_PEAK", 0.5).clamp(0.01, 1.0),
+            input_normalize_below: env_f32("STT_NORMALIZE_BELOW", 0.1).clamp(0.0, 1.0),
+            input_max_gain: env_f32("STT_NORMALIZE_MAX_GAIN", 500.0).max(1.0),
+            dump_dir: env_string("STT_DUMP_DIR").map(PathBuf::from),
         })
     }
 }
@@ -110,6 +134,13 @@ fn env_f32(name: &str, default: f32) -> f32 {
     env_string(name)
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match env_string(name).map(|value| value.to_ascii_lowercase()) {
+        Some(value) => !matches!(value.as_str(), "0" | "false" | "no" | "off"),
+        None => default,
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +181,51 @@ mod tests {
                 let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
                 assert!((asr.onset_peak - 0.03).abs() < f32::EPSILON);
                 assert!((asr.onset_end_peak - 0.015).abs() < f32::EPSILON);
+            },
+        );
+    }
+
+    #[test]
+    fn upload_normalization_defaults_to_on() {
+        temp_env::with_vars(
+            [
+                ("STT_NORMALIZE_INPUT", None::<&str>),
+                ("STT_NORMALIZE_TARGET_PEAK", None::<&str>),
+                ("STT_NORMALIZE_BELOW", None::<&str>),
+                ("STT_NORMALIZE_MAX_GAIN", None::<&str>),
+                ("STT_DUMP_DIR", None::<&str>),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert!(asr.normalize_input);
+                assert!((asr.input_target_peak - 0.5).abs() < f32::EPSILON);
+                assert!((asr.input_normalize_below - 0.1).abs() < f32::EPSILON);
+                assert!((asr.input_max_gain - 500.0).abs() < f32::EPSILON);
+                assert!(asr.dump_dir.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn upload_normalization_and_dump_are_environment_overridable() {
+        temp_env::with_vars(
+            [
+                ("STT_NORMALIZE_INPUT", Some("0")),
+                ("STT_NORMALIZE_TARGET_PEAK", Some("0.7")),
+                ("STT_NORMALIZE_BELOW", Some("0.2")),
+                ("STT_NORMALIZE_MAX_GAIN", Some("64")),
+                ("STT_DUMP_DIR", Some("/tmp/opencode/stt-dumps")),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert!(!asr.normalize_input);
+                assert!((asr.input_target_peak - 0.7).abs() < f32::EPSILON);
+                assert!((asr.input_normalize_below - 0.2).abs() < f32::EPSILON);
+                assert!((asr.input_max_gain - 64.0).abs() < f32::EPSILON);
+                assert_eq!(
+                    asr.dump_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/opencode/stt-dumps"))
+                );
             },
         );
     }

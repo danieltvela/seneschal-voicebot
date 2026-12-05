@@ -74,6 +74,11 @@ fn config(base_url: String, language: &str) -> AsrConfig {
         vad_start_threshold: 0.65,
         vad_end_threshold: 0.45,
         vad_confirm_probes: 2,
+        normalize_input: true,
+        input_target_peak: 0.5,
+        input_normalize_below: 0.1,
+        input_max_gain: 500.0,
+        dump_dir: None,
     }
 }
 

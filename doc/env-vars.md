@@ -43,6 +43,11 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_TIMEOUT_MS` | `15000` | HTTP timeout for startup verification and each per-utterance transcription request. The worker retries transient failures twice. |
 | `STT_ONSET_PEAK` | `0.02` | **Explicit fallback only** (`VAD_MODEL` missing/unloadable): peak amplitude that starts an utterance while idle. Production uses `VAD_START_THRESHOLD`; the provider warns whenever it falls back. |
 | `STT_ONSET_END_PEAK` | `0.01` | Amplitude fallback only: peak that keeps an open utterance alive (hysteresis). Clamped to `STT_ONSET_PEAK`. |
+| `STT_NORMALIZE_INPUT` | `1` | Peak-normalize quiet utterances before uploading them. The VAD already boosts its own probe; without this the recognizer receives the raw signal, and a capture 20–40 dB below full scale loses words. Set `0` to upload untouched audio. |
+| `STT_NORMALIZE_TARGET_PEAK` | `0.5` | Peak the upload is scaled to when normalization applies (`0.01`–`1.0`). |
+| `STT_NORMALIZE_BELOW` | `0.1` | Utterances whose peak is already at/above this value are uploaded untouched. |
+| `STT_NORMALIZE_MAX_GAIN` | `500` | Cap on the normalization gain (a near-silent utterance stays quiet instead of amplifying the noise floor). |
+| `STT_DUMP_DIR` | _(empty)_ | Optional directory: write the exact WAV uploaded to the STT service (`stt-<timestamp>-<seq>.wav`). Useful to reproduce a misrecognition offline. Empty disables dumping. |
 
 ### EOT corpus capture (issue #42)
 
