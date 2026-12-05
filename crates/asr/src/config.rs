@@ -79,6 +79,12 @@ pub struct AsrConfig {
     /// Empty/None disables dumping. The files are exactly what the service
     /// received, which makes recognition regressions reproducible offline.
     pub dump_dir: Option<PathBuf>,
+
+    // ── Empty-result fallback ─────────────────────────────────────────────
+    /// Local Whisper model used when the primary Nemotron service returns an
+    /// empty transcript (`STT_FALLBACK_WHISPER_MODEL`, default `WHISPER_MODEL`
+    /// when that file exists). `STT_FALLBACK_WHISPER=0` disables the fallback.
+    pub fallback_whisper_model: Option<String>,
 }
 
 impl AsrConfig {
@@ -91,6 +97,17 @@ impl AsrConfig {
         if model.is_empty() {
             anyhow::bail!("STT_MODEL must not be empty for the Nemotron ASR provider");
         }
+
+        let fallback_whisper_model = if env_bool("STT_FALLBACK_WHISPER", true) {
+            env_string("STT_FALLBACK_WHISPER_MODEL")
+                .or_else(|| {
+                    let model = config.whisper_model.trim();
+                    (!model.is_empty()).then(|| model.to_string())
+                })
+                .filter(|path| std::path::Path::new(path).is_file())
+        } else {
+            None
+        };
 
         Ok(Self {
             base_url,
@@ -119,6 +136,7 @@ impl AsrConfig {
             input_normalize_below: env_f32("STT_NORMALIZE_BELOW", 0.1).clamp(0.0, 1.0),
             input_max_gain: env_f32("STT_NORMALIZE_MAX_GAIN", 500.0).max(1.0),
             dump_dir: env_string("STT_DUMP_DIR").map(PathBuf::from),
+            fallback_whisper_model,
         })
     }
 }
@@ -202,6 +220,49 @@ mod tests {
                 assert!((asr.input_normalize_below - 0.1).abs() < f32::EPSILON);
                 assert!((asr.input_max_gain - 500.0).abs() < f32::EPSILON);
                 assert!(asr.dump_dir.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn fallback_whisper_uses_an_existing_model_and_can_be_disabled() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+        temp_env::with_vars(
+            [
+                ("STT_FALLBACK_WHISPER", Some("1")),
+                ("STT_FALLBACK_WHISPER_MODEL", Some(path.as_str())),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert_eq!(asr.fallback_whisper_model.as_deref(), Some(path.as_str()));
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("STT_FALLBACK_WHISPER", Some("0")),
+                ("STT_FALLBACK_WHISPER_MODEL", Some(path.as_str())),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert!(asr.fallback_whisper_model.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn missing_fallback_model_is_ignored() {
+        temp_env::with_vars(
+            [
+                ("STT_FALLBACK_WHISPER", Some("1")),
+                (
+                    "STT_FALLBACK_WHISPER_MODEL",
+                    Some("/nonexistent/seneschal-whisper.bin"),
+                ),
+            ],
+            || {
+                let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+                assert!(asr.fallback_whisper_model.is_none());
             },
         );
     }
