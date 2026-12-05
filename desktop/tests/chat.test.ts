@@ -75,6 +75,25 @@ describe("chat presentation helpers", () => {
     expect(added[1].id).toBe("user-2");
   });
 
+  it("keeps consecutive high turn ids distinct after JSON serialization", () => {
+    // The Rust controller uses a high namespace for voice turns. These must
+    // remain exact JavaScript integers, otherwise two turns collapse into one
+    // assistant row.
+    const base = 2 ** 52;
+    const first = JSON.parse(JSON.stringify({ utteranceId: base + 1 }));
+    const second = JSON.parse(JSON.stringify({ utteranceId: base + 2 }));
+    expect(first.utteranceId).not.toBe(second.utteranceId);
+    expect(Number.isSafeInteger(first.utteranceId)).toBe(true);
+    expect(Number.isSafeInteger(second.utteranceId)).toBe(true);
+
+    const entries: ChatEntry[] = [];
+    const withFirst = appendToken(entries, first.utteranceId, "uno ");
+    const withSecond = appendToken(withFirst, second.utteranceId, "dos");
+    expect(withSecond).toHaveLength(2);
+    expect(withSecond[0].text).toBe("uno ");
+    expect(withSecond[1].text).toBe("dos");
+  });
+
   it("streams assistant tokens into the matching utterance", () => {
     const entries = [
       entry(),

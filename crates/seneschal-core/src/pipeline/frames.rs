@@ -8,7 +8,11 @@
 /// Controller-owned turn ids live above this bit. The LLM actor reserves
 /// lower values for its own counter (text/system frames and legacy callers),
 /// and `0` remains the manual barge-in wildcard.
-pub const CONTROLLED_TURN_BASE: u64 = 1 << 63;
+///
+/// Keep this below `2^53 - 1`: the Desktop UI stores utterance ids as
+/// JavaScript numbers, and two consecutive ids above the safe-integer range
+/// would deserialize to the same value and corrupt the transcript rows.
+pub const CONTROLLED_TURN_BASE: u64 = 1 << 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DispatchOrigin {
@@ -25,6 +29,20 @@ pub enum DispatchOrigin {
 ///
 /// Each variant carries an `utterance_id` so every stage of a single
 /// user turn can be correlated in logs and latency metrics.
+#[cfg(test)]
+mod js_safe_turn_id_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_controller_ids_are_distinct_javascript_numbers() {
+        const JS_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        assert!(CONTROLLED_TURN_BASE + 2 <= JS_MAX_SAFE_INTEGER);
+        let first = CONTROLLED_TURN_BASE | 1;
+        let second = CONTROLLED_TURN_BASE | 2;
+        assert_ne!(first, second);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PipelineFrame {
     /// STT completed: transcript ready for the LLM actor.

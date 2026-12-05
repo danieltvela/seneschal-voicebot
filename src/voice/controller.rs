@@ -189,8 +189,17 @@ impl VoiceController {
                 cancel = self.cancel_rx.recv() => {
                     if matches!(cancel, Ok(0) | Err(_)) {
                         // Manual barge-in from Control/remote/shutdown bypasses
-                        // `VoiceInput`; it must clear a dispatched-but-not-yet-
-                        // Thinking turn and settle the FSM when safe.
+                        // `VoiceInput`. Re-broadcast it as a targeted cancel when
+                        // a turn is known: a wildcard while idle must not cancel
+                        // a transcript that starts later.
+                        let target = match &*self.state_rx.borrow() {
+                            PipelineState::Thinking { utterance_id }
+                            | PipelineState::Speaking { utterance_id } => Some(*utterance_id),
+                            _ => self.pending_turn_id,
+                        };
+                        if let Some(id) = target {
+                            self.events.barge_in_tx.send(id).ok();
+                        }
                         self.pending_turn_id = None;
                         self.announcement_window.lock().unwrap().end_turn();
                         self.idle_if_no_turn();
@@ -626,33 +635,33 @@ impl VoiceController {
     fn request_barge_in(&mut self, manual: bool) {
         // Tag the cancellation with the LLM turn currently in the FSM. The TTS
         // actor uses it to avoid idling a newer turn if it observes this
-        // broadcast after that turn already reached Thinking. Control/manual
-        // barge-in uses 0 as a wildcard.
-        let cancel_id = if manual {
+        // broadcast after that turn already reached Thinking.
+        let target = match &*self.state_rx.borrow() {
+            PipelineState::Thinking { utterance_id } | PipelineState::Speaking { utterance_id } => {
+                Some(*utterance_id)
+            }
+            _ => self.pending_turn_id,
+        };
+        let cancel_id = match target {
+            Some(id) => id,
+            None if manual => 0, // idle manual barge-in is a no-op twice over
+            None => CANCEL_NO_ACTIVE_TURN,
+        };
+        if target.is_some() {
             // Manual barge-in cancels whatever is active, including a turn
             // already dispatched but not yet reflected in the FSM.
-            self.pending_turn_id = None;
-            0
-        } else {
-            match &*self.state_rx.borrow() {
-                PipelineState::Thinking { utterance_id }
-                | PipelineState::Speaking { utterance_id } => *utterance_id,
-                _ => self.pending_turn_id.unwrap_or(CANCEL_NO_ACTIVE_TURN),
-            }
-        };
-        if self.pending_turn_id == Some(cancel_id) {
             self.pending_turn_id = None;
         }
         // There is nothing to stop when no turn is active. Setting the flag
         // eagerly in that case would race a turn that starts after this onset
         // and could trip `exec_sentence`'s playback check.
-        if manual || cancel_id != CANCEL_NO_ACTIVE_TURN {
+        if target.is_some() {
             self.play_cancel.store(true, Ordering::SeqCst);
         }
         self.events.barge_in_tx.send(cancel_id).ok();
         let mut window = self.announcement_window.lock().unwrap();
         window.interrupt();
-        if manual || cancel_id != CANCEL_NO_ACTIVE_TURN {
+        if target.is_some() {
             // The cancelled turn will never reach the TTS end-of-turn frame.
             window.end_turn();
         }
@@ -905,11 +914,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_barge_in_uses_the_wildcard_and_cancels_playback() {
+    async fn manual_barge_in_targets_the_active_turn() {
         let mut f = fixture();
+        f.state_tx
+            .send(PipelineState::Thinking { utterance_id: 7 })
+            .unwrap();
         f.controller.handle_input(VoiceInput::BargeIn).await;
         assert!(f.play_cancel.load(Ordering::SeqCst));
-        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(0));
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
     }
 
     #[tokio::test]

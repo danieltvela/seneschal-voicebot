@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -83,23 +84,62 @@ fn cancels_turn(cancel_id: u64, turn_id: u64) -> bool {
     cancel_id == 0 || cancel_id == turn_id
 }
 
-/// Drain queued barge-ins, returning true if one belongs to `turn_id`.
-fn drain_cancels_for_turn(cancel_rx: &mut broadcast::Receiver<u64>, turn_id: u64) -> bool {
+/// Retain targeted cancellations observed while the actor is idle. A manual
+/// wildcard `0` and the no-active-turn sentinel are no-ops here: the user
+/// cannot cancel a turn that has not started. The controller re-broadcasts a
+/// targeted id for a turn that was already dispatched.
+fn collect_future_cancels(cancel_rx: &mut broadcast::Receiver<u64>, pending: &mut VecDeque<u64>) {
     loop {
         match cancel_rx.try_recv() {
-            Ok(id) => {
-                if cancels_turn(id, turn_id) {
-                    return true;
-                }
-            }
-            Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                // Lost messages: conservatively cancel the active turn.
-                return true;
-            }
+            Ok(id) if id != 0 && id != u64::MAX => pending.push_back(id),
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => return,
+        }
+        while pending.len() > 64 {
+            pending.pop_front();
+        }
+    }
+}
+
+/// Drain cancellations while a turn is active. Returns true when this turn must
+/// be cancelled; other targeted ids are retained for their own turn.
+fn drain_active_cancels(
+    cancel_rx: &mut broadcast::Receiver<u64>,
+    pending: &mut VecDeque<u64>,
+    turn_id: u64,
+) -> bool {
+    loop {
+        match cancel_rx.try_recv() {
+            Ok(0) => return true,
+            Ok(id) if id == turn_id => return true,
+            Ok(id) if id != u64::MAX => pending.push_back(id),
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => return true,
             Err(broadcast::error::TryRecvError::Empty)
             | Err(broadcast::error::TryRecvError::Closed) => return false,
         }
+        while pending.len() > 64 {
+            pending.pop_front();
+        }
     }
+}
+
+/// Remove every cancellation that belongs to `turn_id` (or is a wildcard).
+/// Cancellations for other turns stay queued for their own turn.
+fn take_matching_cancel(pending: &mut VecDeque<u64>, turn_id: u64) -> bool {
+    let mut found = false;
+    let mut kept = VecDeque::with_capacity(pending.len());
+    while let Some(id) = pending.pop_front() {
+        if cancels_turn(id, turn_id) {
+            found = true;
+        } else {
+            kept.push_back(id);
+        }
+    }
+    *pending = kept;
+    found
 }
 
 /// Truncate a string to at most `n` chars, appending "…" when cut.
@@ -144,6 +184,9 @@ pub async fn llm_task(
     control_broadcast: Option<ControlBroadcast>,
 ) {
     let mut cancel_rx = events.barge_in_tx.subscribe();
+    // Cancellations are deferred, never discarded while idle: a transcript
+    // already in the channel must observe its own cancellation.
+    let mut pending_cancels: VecDeque<u64> = VecDeque::new();
     // Original content of the first transcript of a pending user turn, captured
     // at user-commit for SQLite reconciliation on assistant-commit. Persists
     // across loop iterations so repeated barge-ins still resolve to the same
@@ -151,7 +194,8 @@ pub async fn llm_task(
     let mut pending_user_original: Option<String> = None;
 
     loop {
-        // Block until a transcript frame arrives; ignore cancels while idle.
+        // Block until a transcript frame arrives, preserving any cancellations
+        // that were already broadcast.
         let frame = loop {
             tokio::select! {
                 frame = transcript_rx.recv() => {
@@ -160,7 +204,15 @@ pub async fn llm_task(
                         None => return, // channel closed — exit
                     }
                 }
-                _ = cancel_rx.recv() => {}
+                cancel = cancel_rx.recv() => {
+                    if let Ok(id) = cancel
+                        && id != 0
+                        && id != u64::MAX
+                    {
+                        pending_cancels.push_back(id);
+                    }
+                    collect_future_cancels(&mut cancel_rx, &mut pending_cancels);
+                }
             }
         };
 
@@ -206,9 +258,16 @@ pub async fn llm_task(
             PIPELINE_RUN_ID.fetch_add(1, Ordering::SeqCst)
         };
 
-        let _ = pipeline_state_tx.send(PipelineState::Thinking {
-            utterance_id: pipeline_id,
-        });
+        // A transcript and its cancellation can already be queued when the
+        // actor wakes. Check before announcing Thinking so the turn never
+        // reaches the LLM in that race.
+        collect_future_cancels(&mut cancel_rx, &mut pending_cancels);
+        let cancelled_before_start = take_matching_cancel(&mut pending_cancels, pipeline_id);
+        if !cancelled_before_start {
+            let _ = pipeline_state_tx.send(PipelineState::Thinking {
+                utterance_id: pipeline_id,
+            });
+        }
 
         if tool_continuation {
             info!(target: "pipeline", "[pipe={}] Tool result delivered — continuing turn", pipeline_id);
@@ -232,10 +291,12 @@ pub async fn llm_task(
                 source,
             })
             .ok();
-            tx.send(TuiEvent::StateChange(
-                seneschal_common::tui_events::PipelineState::Thinking,
-            ))
-            .ok();
+            if !cancelled_before_start {
+                tx.send(TuiEvent::StateChange(
+                    seneschal_common::tui_events::PipelineState::Thinking,
+                ))
+                .ok();
+            }
         }
         if !tool_continuation
             && !is_system_notification
@@ -308,6 +369,15 @@ pub async fn llm_task(
             turn_commit_counter.fetch_add(1, Ordering::SeqCst);
         }
 
+        if cancelled_before_start {
+            info!(
+                target: "pipeline",
+                "[pipe={}] Cancelled before start — user message kept in session",
+                pipeline_id
+            );
+            continue;
+        }
+
         // (assistant_text / llm_post_finished flags removed; channel carries this now)
 
         let tool_defs = tools.lock().unwrap().tool_definitions();
@@ -352,20 +422,24 @@ pub async fn llm_task(
                         // A barge-in queued while the actor was idle belongs to
                         // the utterance that produced this turn, not to a new
                         // interruption. Only ids for `pipeline_id` cancel it.
-                        if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
+                        if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
                             cancelled = true;
                             break 'pipeline;
                         }
                         tokio::select! {
                             biased;
                             cancel = cancel_rx.recv() => {
-                                match cancel {
-                                    Ok(id) if !cancels_turn(id, pipeline_id) => continue 'request,
-                                    _ => {
-                                        cancelled = true;
-                                        break 'pipeline;
+                                let cancel_id = cancel.ok();
+                                if let Some(id) = cancel_id
+                                    && !cancels_turn(id, pipeline_id)
+                                {
+                                    if id != u64::MAX {
+                                        pending_cancels.push_back(id);
                                     }
+                                    continue 'request;
                                 }
+                                cancelled = true;
+                                break 'pipeline;
                             }
                             r = &mut stream_fut => break 'request r,
                         }
@@ -469,6 +543,9 @@ pub async fn llm_task(
                             if let Ok(id) = cancel
                                 && !cancels_turn(id, pipeline_id)
                             {
+                                if id != u64::MAX {
+                                    pending_cancels.push_back(id);
+                                }
                                 continue;
                             }
                             cancelled = true;
@@ -508,7 +585,11 @@ pub async fn llm_task(
                             // interrupted before it was sent). A task the deep
                             // worker already spawned keeps running: the worker
                             // engine never subscribes to barge-in.
-                            if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
+                            if drain_active_cancels(
+                                &mut cancel_rx,
+                                &mut pending_cancels,
+                                pipeline_id,
+                            ) {
                                 cancelled = true;
                                 break 'pipeline;
                             }
@@ -673,6 +754,9 @@ pub async fn llm_task(
                                             if let Ok(id) = cancel
                                                 && !cancels_turn(id, pipeline_id)
                                             {
+                                                if id != u64::MAX {
+                                                    pending_cancels.push_back(id);
+                                                }
                                                 continue 'tool;
                                             }
                                             cancelled = true;
@@ -770,7 +854,7 @@ pub async fn llm_task(
                             "content": result
                         }));
 
-                        if drain_cancels_for_turn(&mut cancel_rx, pipeline_id) {
+                        if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
                             cancelled = true;
                             break 'pipeline;
                         }
@@ -858,7 +942,9 @@ pub async fn llm_task(
             );
         }
 
-        while cancel_rx.try_recv().is_ok() {}
+        // Preserve cancellations that belong to turns still queued behind this
+        // one instead of draining them.
+        collect_future_cancels(&mut cancel_rx, &mut pending_cancels);
     }
 }
 
@@ -877,6 +963,15 @@ mod tests {
         assert!(appends_to_pending_user(DispatchOrigin::Legacy));
         assert!(!appends_to_pending_user(DispatchOrigin::VoiceController));
         assert!(!appends_to_pending_user(DispatchOrigin::AgentOwned));
+    }
+
+    #[test]
+    fn queued_cancels_only_release_their_own_turn() {
+        let mut pending = VecDeque::from(vec![7, 8, 0]);
+        assert!(take_matching_cancel(&mut pending, 8));
+        assert_eq!(pending, VecDeque::from(vec![7]));
+        assert!(!take_matching_cancel(&mut pending, 9));
+        assert_eq!(pending, VecDeque::from(vec![7]));
     }
 
     /// A stale onset broadcast must not cancel a turn that started afterwards.

@@ -179,12 +179,17 @@ fn apply_cancel_for_turn(
         Ok(id) => Some(id),
         Err(_) => None, // lagged/closed: conservative wildcard
     };
-    if let Some(id) = cancel_id
-        && *current != Some(id)
-    {
-        return false;
+    // A manual wildcard while nothing is buffered is a stale onset (the legacy
+    // handler broadcasts one at every SpeechStart), not a cancellation of the
+    // next turn. The controller sends a targeted id for a pending turn.
+    if cancel_id.is_none() && current.is_none() {
+        return true;
     }
+    let matches_current = cancel_id.is_none() || *current == cancel_id;
 
+    // Remove the cancelled turn's frames even when it has not produced its
+    // first token yet: otherwise those queued tokens would be emitted later
+    // and could contaminate the next turn's splitter.
     match cancel_id {
         None => deferred_frames.clear(),
         Some(id) => deferred_frames.retain(|frame| frame_turn_id(frame) != Some(id)),
@@ -198,9 +203,12 @@ fn apply_cancel_for_turn(
             deferred_frames.push_back(frame);
         }
     }
-    *splitter = SentenceSplitter::new();
-    *first_sentence_logged = false;
-    *current = None;
+
+    if matches_current {
+        *splitter = SentenceSplitter::new();
+        *first_sentence_logged = false;
+        *current = None;
+    }
     true
 }
 
@@ -250,6 +258,47 @@ mod turn_filter_tests {
             recv_sentence(&mut sentences_rx).await.as_deref(),
             Some("Hola mundo."),
             "a stale cancel must not drop the new turn's buffered text"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_before_first_token_drops_queued_stale_frames() {
+        let events = Arc::new(PipelineEvents::new());
+        let (llm_tx, llm_rx) = mpsc::channel(16);
+        let (sentences_tx, mut sentences_rx) = mpsc::channel(16);
+        let task = tokio::spawn(sen_task(
+            events.clone(),
+            llm_rx,
+            sentences_tx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        ));
+
+        // Queue turn 1's token, its cancellation, and turn 2's token without
+        // yielding between them. Whichever order the actor observes, turn 1
+        // must not contribute to turn 2's sentence.
+        llm_tx
+            .send(PipelineFrame::LLMToken {
+                utterance_id: 1,
+                token: "vieja".into(),
+            })
+            .await
+            .unwrap();
+        events.barge_in_tx.send(1).ok();
+        llm_tx
+            .send(PipelineFrame::LLMToken {
+                utterance_id: 2,
+                token: "nueva. ".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            recv_sentence(&mut sentences_rx).await.as_deref(),
+            Some("nueva."),
+            "queued stale tokens must be dropped even before the first token"
         );
 
         task.abort();

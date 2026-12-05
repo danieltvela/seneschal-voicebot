@@ -23,7 +23,10 @@ use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::filler::FillerController;
 use seneschal_core::audio::output::AudioOutput;
 use seneschal_core::llm::{LlmProvider, LlmSession, Message, RequestOptions, StreamToken};
-use seneschal_core::pipeline::{AnnouncementWindow, PipelineEvents, PipelineFrame, PipelineState};
+use seneschal_core::pipeline::{
+    AnnouncementWindow, CONTROLLED_TURN_BASE, DispatchOrigin, PipelineEvents, PipelineFrame,
+    PipelineState,
+};
 use seneschal_core::stt::{NoSpeechGate, SpeechEvent, TranscriptionQuality};
 use seneschal_core::tts::TtsEngine;
 use seneschal_core::tts::mock_tts::MockTts;
@@ -145,6 +148,7 @@ struct Harness {
     captured: Arc<Mutex<Vec<String>>>,
     tui_rx: mpsc::UnboundedReceiver<TuiEvent>,
     state_rx: watch::Receiver<PipelineState>,
+    events: Arc<PipelineEvents>,
     llm: Arc<MockLlm>,
     _proactive_rx: mpsc::Receiver<ProactiveEvent>,
 }
@@ -232,6 +236,19 @@ async fn harness(scripts: Vec<Script>, tools: Arc<Mutex<ToolRegistry>>) -> Harne
         source_sample_rate: 16_000,
     });
 
+    // Barrier: controller, llm_task, sen_task and tts_task all subscribe to
+    // barge_in_tx as their first action. Without this a test can broadcast
+    // before the actor exists and lose the cancellation.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.barge_in_tx.receiver_count() < 4 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pipeline actors did not subscribe to barge_in_tx (receivers={})",
+            events.barge_in_tx.receiver_count()
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
     Harness {
         _tempdir: tempdir,
         input_tx: handle.input_tx.clone(),
@@ -242,6 +259,7 @@ async fn harness(scripts: Vec<Script>, tools: Arc<Mutex<ToolRegistry>>) -> Harne
         captured,
         tui_rx,
         state_rx,
+        events,
         llm,
         _proactive_rx: proactive_rx,
     }
@@ -478,6 +496,42 @@ async fn tool_call_executes_and_persists_the_exchange() {
         }
     }
     assert!(saw_tool, "TUI must receive the ToolCall event");
+}
+
+#[tokio::test]
+async fn queued_transcript_and_its_cancel_never_reach_the_llm() {
+    let h = harness(
+        vec![Script::Tokens(vec![StreamToken::Content(
+            "no debe salir.".into(),
+        )])],
+        empty_tools(),
+    )
+    .await;
+    // Give the actors their subscriptions before broadcasting.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let turn_id = CONTROLLED_TURN_BASE | 1;
+    // Queue the cancellation first so it is definitely in the actor's deferred
+    // queue when the transcript is decoded.
+    h.events.barge_in_tx.send(turn_id).ok();
+    h.transcript_tx
+        .try_send(PipelineFrame::TranscriptReady {
+            utterance_id: turn_id,
+            text: "cancélame".into(),
+            origin: DispatchOrigin::VoiceController,
+        })
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        h.llm.stream_calls.load(Ordering::SeqCst),
+        0,
+        "a turn cancelled before Thinking must never call the LLM"
+    );
+    assert!(
+        !h.messages().iter().any(|m| m["role"] == "assistant"),
+        "no assistant response may be generated"
+    );
 }
 
 #[tokio::test]

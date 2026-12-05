@@ -152,8 +152,10 @@ no partial gate, no epoch and no commit counter.
 
 ### Cancellation identity
 
-Every controller-owned turn gets an id above `CONTROLLED_TURN_BASE` (`1 << 63`)
-and sends it in `PipelineFrame::TranscriptReady`. `llm_task` reuses that id
+Every controller-owned turn gets an id above `CONTROLLED_TURN_BASE` (`1 << 52`)
+and sends it in `PipelineFrame::TranscriptReady`. The base stays below
+JavaScript's `Number.MAX_SAFE_INTEGER` so consecutive ids remain distinct in
+the Desktop UI. `llm_task` reuses that id
 instead of minting another one, so the controller can announce a cancellation
 even before the LLM actor reaches `Thinking`. The broadcast payload is:
 
