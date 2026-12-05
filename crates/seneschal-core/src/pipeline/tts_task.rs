@@ -449,16 +449,14 @@ fn drain_sentence_cancels(
 /// immediately after broadcasting, so an old turn's queued audio must still be
 /// cleaned up. `try_set_idle_for` separately prevents a newer turn from being
 /// idled.
-/// True for a manual wildcard observed with no active LLM/TTS turn.
+/// True for a manual wildcard observed while the pipeline is Idle. `Paused`
+/// is deliberately not a no-op: consolidation can own the FSM while a
+/// notification is still playing, and an onset must interrupt that audio.
 fn manual_cancel_is_noop(
     cancel_id: Option<u64>,
     pipeline_state_tx: &Arc<watch::Sender<PipelineState>>,
 ) -> bool {
-    matches!(cancel_id, Some(0))
-        && matches!(
-            *pipeline_state_tx.borrow(),
-            PipelineState::Idle | PipelineState::Paused { .. }
-        )
+    matches!(cancel_id, Some(0)) && matches!(*pipeline_state_tx.borrow(), PipelineState::Idle)
 }
 
 fn should_apply_cancel(
@@ -832,6 +830,79 @@ mod state_tests {
             announced.is_some(),
             "announcement blocked after playback — start_playback accounting broken"
         );
+
+        handle.abort();
+    }
+
+    /// Consolidation can set `Paused` while a notification is mid-synthesis.
+    /// A wildcard onset must interrupt that work but must not leave Paused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wildcard_cleanup_while_paused_keeps_the_fsm_paused() {
+        let events = Arc::new(PipelineEvents::new());
+        let (state_tx, mut state_rx) = watch::channel(PipelineState::Speaking { utterance_id: 1 });
+        let state_tx = Arc::new(state_tx);
+        let (tx, rx) = mpsc::channel::<PipelineFrame>(16);
+        let (mock, captured, gate) = MockTts::gated();
+        let announcement_window = Arc::new(Mutex::new(AnnouncementWindow::new()));
+        let handle = tokio::spawn(tts_task(
+            Arc::clone(&events),
+            Arc::clone(&state_tx),
+            Arc::new(Mutex::new(None)),
+            rx,
+            Arc::new(tokio::sync::RwLock::new(TtsEngine::Mock(mock))),
+            Arc::new(AudioOutput::null()),
+            22050,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            None,
+            Arc::clone(&announcement_window),
+            Arc::new(tokio::sync::Mutex::new(None)),
+        ));
+
+        tx.send(PipelineFrame::SentenceReady {
+            utterance_id: 1,
+            sentence: "Primera.".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(PipelineFrame::SentenceReady {
+            utterance_id: 2,
+            sentence: "Segunda.".into(),
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while captured.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "synthesis never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Consolidation takes ownership of the FSM while synthesis is held.
+        state_tx
+            .send(PipelineState::Paused {
+                reason: PauseReason::Consolidation,
+            })
+            .unwrap();
+        events.barge_in_tx.send(0).ok();
+        gate.store(true, Ordering::SeqCst);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec!["Primera.".to_string()],
+            "the queued second sentence must be dropped"
+        );
+        assert!(matches!(
+            *state_rx.borrow(),
+            PipelineState::Paused {
+                reason: PauseReason::Consolidation
+            }
+        ));
 
         handle.abort();
     }

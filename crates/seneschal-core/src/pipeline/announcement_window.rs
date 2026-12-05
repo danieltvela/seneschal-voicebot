@@ -125,6 +125,13 @@ impl AnnouncementWindow {
         self.playing_count > 0
     }
 
+    /// True if audio is queued for playback or already playing. Used by the
+    /// controller to decide whether a `Paused`/`Listening` onset still needs a
+    /// wildcard TTS cleanup even though no turn id is visible in the FSM.
+    pub fn has_active_audio(&self) -> bool {
+        self.audio_queued_count > 0 || self.playing_count > 0
+    }
+
     // ── Blocking logic ────────────────────────────────────────────────────────
 
     /// True when it is NOT safe to announce a new agent result.
@@ -219,6 +226,18 @@ mod tests {
         let mut w = AnnouncementWindow::new();
         w.start_playback(); // playing_count=1, audio_queued_count=0
         assert!(!w.is_blocked());
+    }
+
+    #[test]
+    fn has_active_audio_covers_queued_and_playing() {
+        let mut w = AnnouncementWindow::new();
+        assert!(!w.has_active_audio());
+        w.queue_audio();
+        assert!(w.has_active_audio());
+        w.start_playback();
+        assert!(w.has_active_audio());
+        w.finish_playback();
+        assert!(!w.has_active_audio());
     }
 
     #[test]

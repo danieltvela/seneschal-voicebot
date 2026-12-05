@@ -642,9 +642,15 @@ impl VoiceController {
             }
             _ => self.pending_turn_id,
         };
+        // Consolidation may own `Paused` while a notification is still playing,
+        // and `Listening` may be set at this onset before TTS observes the
+        // barge-in. In both cases no turn id is visible, but active audio must
+        // still be interrupted with a wildcard so `exec_sentence` sees it.
+        let has_active_audio = self.announcement_window.lock().unwrap().has_active_audio();
         let cancel_id = match target {
             Some(id) => id,
             None if manual => 0, // idle manual barge-in is a no-op twice over
+            None if has_active_audio => 0, // wildcard: interrupt lingering audio
             None => CANCEL_NO_ACTIVE_TURN,
         };
         if target.is_some() {
@@ -655,13 +661,13 @@ impl VoiceController {
         // There is nothing to stop when no turn is active. Setting the flag
         // eagerly in that case would race a turn that starts after this onset
         // and could trip `exec_sentence`'s playback check.
-        if target.is_some() {
+        if target.is_some() || has_active_audio {
             self.play_cancel.store(true, Ordering::SeqCst);
         }
         self.events.barge_in_tx.send(cancel_id).ok();
         let mut window = self.announcement_window.lock().unwrap();
         window.interrupt();
-        if target.is_some() {
+        if target.is_some() || has_active_audio {
             // The cancelled turn will never reach the TTS end-of-turn frame.
             window.end_turn();
         }
@@ -941,6 +947,36 @@ mod tests {
             Some(7),
             "an onset during Thinking must cancel turn 7, not use the wildcard"
         );
+    }
+
+    #[tokio::test]
+    async fn speech_start_while_paused_with_audio_uses_wildcard_and_cancel() {
+        let mut f = fixture();
+        f.state_tx
+            .send(PipelineState::Paused {
+                reason: seneschal_core::pipeline::PauseReason::Consolidation,
+            })
+            .unwrap();
+        {
+            let mut window = f.announcement.lock().unwrap();
+            window.queue_audio();
+            window.start_playback();
+            assert!(window.has_active_audio());
+        }
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+
+        assert!(f.play_cancel.load(Ordering::SeqCst));
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(0));
+        assert!(matches!(
+            *f.state_rx.borrow(),
+            PipelineState::Paused {
+                reason: seneschal_core::pipeline::PauseReason::Consolidation
+            }
+        ));
+        assert!(f.announcement.lock().unwrap().is_user_speaking());
     }
 
     #[tokio::test]
