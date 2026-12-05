@@ -104,10 +104,13 @@ splitter, queued TTS sentences and current playback. It stops the filler tone
 and marks announcements as interrupted. STT, VAD and queued utterances are not
 cancelled. A deep-worker task already dispatched keeps running.
 
-*Locked by `voice::controller::tests::speech_start_requests_barge_in_and_play_cancel`,
-`voice::tests::barge_in_cancels_hanging_llm_and_the_next_turn_answers`, the
-strict `e2e_barge_in_*` tests, the TTS output-ring tests, and
-`tts_task::state_tests::stale_cancel_does_not_idle_a_newer_turn`.*
+*Locked by `voice::controller::tests::speech_start_without_active_turn_only_broadcasts_the_sentinel`,
+`voice::tests::barge_in_cancels_hanging_llm_and_the_next_turn_answers`,
+`voice::tests::queued_transcript_and_its_cancel_never_reach_the_llm`, the
+strict `e2e_barge_in_*` tests, the TTS output-ring tests,
+`tts_task::state_tests::stale_cancel_does_not_idle_a_newer_turn`,
+`tts_task::state_tests::cleanup_preserves_later_cancellations`, and the
+`sen_task::turn_filter_tests::*` queue tests.*
 
 ### C8 — No silent errors
 
