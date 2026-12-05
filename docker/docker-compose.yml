@@ -330,6 +330,13 @@ services:
     environment:
       - HF_HOME=/root/.cache/huggingface
       - HF_TOKEN=${HF_TOKEN:-}
+      # The checkpoint is pre-downloaded into HF_CACHE_DIR. Do not touch the
+      # Hub at startup: the container inherits the host resolver (Tailscale
+      # MagicDNS), and a transient DNS failure otherwise delays/aborts boot
+      # with "Temporary failure in name resolution".
+      - HF_HUB_OFFLINE=1
+      # First boot JIT-compiles kernels and can exceed the 600 s default.
+      - VLLM_ENGINE_READY_TIMEOUT_S=1800
       - VLLM_USE_RUST_FRONTEND=1
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     volumes:

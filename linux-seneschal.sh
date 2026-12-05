@@ -136,6 +136,9 @@ else
     echo "LLM: revisa 'docker compose --profile nvidia logs vllm-gemma4-31b-nvfp4'" >&2
 fi
 
+## Remove speaker verification
+export SPEAKER_ENABLED=0 
+
 # ── Voz (STT + TTS) — DOS servicios NeMo independientes ──────────────────────
 #   STT: nemotron-asr (:8026) -> NVIDIA Nemotron 3.5 ASR vía NeMo-Speech.cpp
 #   TTS: magpie-tts    (:8025) -> NVIDIA Magpie TTS vía NeMo-Speech.cpp
@@ -153,6 +156,7 @@ STT_SERVICE_URL="${STT_URL:-http://localhost:8026}"
 export STT_URL="$STT_SERVICE_URL"
 export STT_MODEL="${STT_MODEL:-nemotron-3.5}"
 export STT_TIMEOUT_MS="${STT_TIMEOUT_MS:-15000}"
+export STT_LANGUAGE=es
 if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${STT_SERVICE_URL}/ready" >/dev/null 2>&1; then
     echo "STT: Nemotron 3.5 ASR en ${STT_URL} (${STT_MODEL})"
 else
@@ -171,7 +175,7 @@ if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${OPENAI_TTS_URL}/v1/model
     export OPENAI_TTS_URL
     # OJO bug abierto en nemo: los nombres de voz no corresponden con las voces
     # reales (p.ej. "Sofia" suena como el hablante Jason). Ver issue.
-    export OPENAI_TTS_VOICE="${OPENAI_TTS_VOICE:-Aria}"
+    export OPENAI_TTS_VOICE="${OPENAI_TTS_VOICE:-John}"
     # MagpieTTS exige un language_code real: "auto" -> "Auto" devuelve 400.
     export OPENAI_TTS_LANGUAGE="${OPENAI_TTS_LANGUAGE:-es-ES}"
     # NanoCodec emite 22050 Hz; sin esto el audio suena ~9% rápido.
