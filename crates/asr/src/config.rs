@@ -75,6 +75,10 @@ pub struct AsrConfig {
     pub input_normalize_below: f32,
     /// Cap on the normalization gain (`STT_NORMALIZE_MAX_GAIN`, default 500).
     pub input_max_gain: f32,
+    /// Digital silence prepended to every upload (`STT_LEADING_SILENCE_MS`,
+    /// default 200). Gives the recognizer a clean boundary before the first
+    /// phoneme; an abrupt onset degrades the first-word alignment.
+    pub leading_silence_ms: usize,
     /// Optional directory for a per-utterance WAV dump (`STT_DUMP_DIR`).
     /// Empty/None disables dumping. The files are exactly what the service
     /// received, which makes recognition regressions reproducible offline.
@@ -118,6 +122,7 @@ impl AsrConfig {
             input_target_peak: env_f32("STT_NORMALIZE_TARGET_PEAK", 0.5).clamp(0.01, 1.0),
             input_normalize_below: env_f32("STT_NORMALIZE_BELOW", 0.1).clamp(0.0, 1.0),
             input_max_gain: env_f32("STT_NORMALIZE_MAX_GAIN", 500.0).max(1.0),
+            leading_silence_ms: env_usize("STT_LEADING_SILENCE_MS", 200).min(2_000),
             dump_dir: env_string("STT_DUMP_DIR").map(PathBuf::from),
         })
     }
@@ -141,6 +146,12 @@ fn env_bool(name: &str, default: bool) -> bool {
         Some(value) => !matches!(value.as_str(), "0" | "false" | "no" | "off"),
         None => default,
     }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env_string(name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -193,6 +204,7 @@ mod tests {
                 ("STT_NORMALIZE_TARGET_PEAK", None::<&str>),
                 ("STT_NORMALIZE_BELOW", None::<&str>),
                 ("STT_NORMALIZE_MAX_GAIN", None::<&str>),
+                ("STT_LEADING_SILENCE_MS", None::<&str>),
                 ("STT_DUMP_DIR", None::<&str>),
             ],
             || {
@@ -201,9 +213,22 @@ mod tests {
                 assert!((asr.input_target_peak - 0.5).abs() < f32::EPSILON);
                 assert!((asr.input_normalize_below - 0.1).abs() < f32::EPSILON);
                 assert!((asr.input_max_gain - 500.0).abs() < f32::EPSILON);
+                assert_eq!(asr.leading_silence_ms, 200);
                 assert!(asr.dump_dir.is_none());
             },
         );
+    }
+
+    #[test]
+    fn leading_silence_is_environment_overridable_and_clamped() {
+        temp_env::with_vars([("STT_LEADING_SILENCE_MS", Some("350"))], || {
+            let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+            assert_eq!(asr.leading_silence_ms, 350);
+        });
+        temp_env::with_vars([("STT_LEADING_SILENCE_MS", Some("99999"))], || {
+            let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
+            assert_eq!(asr.leading_silence_ms, 2_000);
+        });
     }
 
     #[test]

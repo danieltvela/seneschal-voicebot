@@ -145,8 +145,10 @@ impl NemotronClient {
             samples = audio.len(),
             peak = f64::from(peak),
             gain = f64::from(gain),
+            leading_silence_ms = self.cfg.leading_silence_ms,
             "STT utterance prepared for upload"
         );
+        let samples = with_leading_silence(samples, self.cfg.leading_silence_ms);
         let wav = encode_pcm16_mono_16k(&samples);
         self.maybe_dump(&wav).await;
         let quality = transcribe_remote(&self.client, &self.cfg, &wav).await?;
@@ -171,8 +173,10 @@ impl NemotronClient {
             samples = audio.len(),
             peak = f64::from(peak),
             gain = f64::from(gain),
+            leading_silence_ms = self.cfg.leading_silence_ms,
             "STT utterance prepared for upload (blocking)"
         );
+        let samples = with_leading_silence(samples, self.cfg.leading_silence_ms);
         let wav = encode_pcm16_mono_16k(&samples);
         self.maybe_dump_blocking(&wav);
         let result = thread::scope(|scope| {
@@ -307,6 +311,20 @@ fn prepare_upload<'a>(audio: &'a [f32], cfg: &AsrConfig) -> (Cow<'a, [f32]>, f32
     (Cow::Owned(scaled), peak, gain)
 }
 
+/// Prepend digital silence before the utterance. An abrupt onset leaves the
+/// recognizer's encoder without boundary context, which garbles or drops the
+/// first word; a short clean pad fixes the alignment.
+fn with_leading_silence<'a>(samples: Cow<'a, [f32]>, ms: usize) -> Cow<'a, [f32]> {
+    let pad = ms.saturating_mul(16); // 16 samples per millisecond at 16 kHz
+    if pad == 0 {
+        return samples;
+    }
+    let mut padded = Vec::with_capacity(pad + samples.len());
+    padded.extend(std::iter::repeat_n(0.0f32, pad));
+    padded.extend_from_slice(&samples);
+    Cow::Owned(padded)
+}
+
 fn dump_path(dir: &std::path::Path, seq: &AtomicU64) -> std::path::PathBuf {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -435,6 +453,7 @@ mod tests {
             input_target_peak: 0.5,
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
+            leading_silence_ms: 200,
             dump_dir: None,
         }
     }
@@ -481,6 +500,23 @@ mod tests {
         let (samples, _, gain) = prepare_upload(&audio, &config);
         assert_eq!(gain, 1.0);
         assert!(matches!(samples, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn leading_silence_is_prepended() {
+        let audio = vec![0.2f32; 160];
+        let padded = with_leading_silence(Cow::Borrowed(&audio), 200);
+        assert_eq!(padded.len(), 160 + 200 * 16);
+        assert!(padded[..3_200].iter().all(|sample| *sample == 0.0));
+        assert_eq!(&padded[3_200..], &audio[..]);
+    }
+
+    #[test]
+    fn zero_leading_silence_borrows_the_original() {
+        let audio = vec![0.2f32; 160];
+        let unchanged = with_leading_silence(Cow::Borrowed(&audio), 0);
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
+        assert_eq!(&unchanged[..], &audio[..]);
     }
 
     #[test]

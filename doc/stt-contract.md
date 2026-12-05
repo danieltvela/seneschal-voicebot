@@ -131,6 +131,7 @@ is observable rather than silently discarded.
 | `STT_NORMALIZE_TARGET_PEAK` | `0.5` | Target peak when normalization applies. |
 | `STT_NORMALIZE_BELOW` | `0.1` | Uploads at/above this peak pass untouched. |
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Gain cap. |
+| `STT_LEADING_SILENCE_MS` | `200` | Digital silence prepended to the upload; fixes the first-word alignment on abrupt onsets. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |
 | `VAD_SILENCE_MS` | `300` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |

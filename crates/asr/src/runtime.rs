@@ -515,6 +515,7 @@ mod tests {
             input_target_peak: 0.5,
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
+            leading_silence_ms: 200,
             dump_dir: None,
         }
     }
