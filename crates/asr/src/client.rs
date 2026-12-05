@@ -149,7 +149,11 @@ impl NemotronClient {
         );
         let wav = encode_pcm16_mono_16k(&samples);
         self.maybe_dump(&wav).await;
-        transcribe_remote(&self.client, &self.cfg, &wav).await
+        let quality = transcribe_remote(&self.client, &self.cfg, &wav).await?;
+        if quality.text.trim().is_empty() {
+            self.dump_empty(&wav).await;
+        }
+        Ok(quality)
     }
 
     /// Blocking form for the existing `SttProvider::transcribe_complete` and
@@ -171,9 +175,9 @@ impl NemotronClient {
         );
         let wav = encode_pcm16_mono_16k(&samples);
         self.maybe_dump_blocking(&wav);
-        thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             scope
-                .spawn(move || {
+                .spawn(|| {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -182,7 +186,11 @@ impl NemotronClient {
                 })
                 .join()
                 .map_err(|_| anyhow!("remote Nemotron transcription thread panicked"))?
-        })
+        })?;
+        if result.text.trim().is_empty() {
+            self.dump_empty_blocking(&wav);
+        }
+        Ok(result)
     }
 
     /// Write the exact upload WAV when `STT_DUMP_DIR` is configured.
@@ -219,6 +227,59 @@ impl NemotronClient {
             }
         }
     }
+
+    /// Keep the upload whenever the service returns no text. This is the only
+    /// reliable way to diagnose a misrecognition after the fact; the dump is
+    /// skipped when `STT_DUMP_DIR` already saved every upload.
+    async fn dump_empty(&self, wav: &[u8]) {
+        if self.cfg.dump_dir.is_some() {
+            return;
+        }
+        let dir = empty_dump_dir();
+        let path = dump_path(&dir, &self.dump_seq);
+        if let Err(error) = tokio::fs::create_dir_all(&dir).await {
+            warn!(target: "asr", "Could not create {}: {error}", dir.display());
+            return;
+        }
+        match tokio::fs::write(&path, wav).await {
+            Ok(()) => warn!(
+                target: "asr",
+                path = %path.display(),
+                "STT returned an empty transcript; upload dumped for diagnosis"
+            ),
+            Err(error) => {
+                warn!(target: "asr", "Could not dump empty upload to {}: {error}", path.display())
+            }
+        }
+    }
+
+    fn dump_empty_blocking(&self, wav: &[u8]) {
+        if self.cfg.dump_dir.is_some() {
+            return;
+        }
+        let dir = empty_dump_dir();
+        let path = dump_path(&dir, &self.dump_seq);
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            warn!(target: "asr", "Could not create {}: {error}", dir.display());
+            return;
+        }
+        match std::fs::write(&path, wav) {
+            Ok(()) => warn!(
+                target: "asr",
+                path = %path.display(),
+                "STT returned an empty transcript; upload dumped for diagnosis"
+            ),
+            Err(error) => {
+                warn!(target: "asr", "Could not dump empty upload to {}: {error}", path.display())
+            }
+        }
+    }
+}
+
+fn empty_dump_dir() -> std::path::PathBuf {
+    std::env::var_os("STT_EMPTY_DUMP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("seneschal-stt-empty"))
 }
 
 /// Apply the configured peak normalization to one utterance.
@@ -430,6 +491,45 @@ mod tests {
         let (samples, _, gain) = prepare_upload(&audio, &config);
         assert!((gain - 64.0).abs() < 1e-6);
         assert!(samples.iter().all(|sample| sample.abs() <= 1.0));
+    }
+
+    #[test]
+    fn empty_transcript_dumps_the_upload_for_diagnosis() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": ""})),
+                )
+                .mount(&server),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        temp_env::with_vars([("STT_EMPTY_DUMP_DIR", Some(path.as_os_str()))], || {
+            let client = NemotronClient::new(cfg(server.uri())).unwrap();
+            let quality = runtime
+                .block_on(client.transcribe(&[0.1f32; 1_600]))
+                .unwrap();
+            assert!(quality.text.is_empty());
+        });
+
+        let dumped: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            dumped.len(),
+            1,
+            "an empty transcript must leave exactly one diagnostic WAV"
+        );
+        let reader = hound::WavReader::open(&dumped[0]).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16_000);
     }
 
     #[tokio::test]

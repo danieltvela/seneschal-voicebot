@@ -48,6 +48,7 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_NORMALIZE_BELOW` | `0.1` | Utterances whose peak is already at/above this value are uploaded untouched. |
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Cap on the normalization gain (a near-silent utterance stays quiet instead of amplifying the noise floor). |
 | `STT_DUMP_DIR` | _(empty)_ | Optional directory: write the exact WAV uploaded to the STT service (`stt-<timestamp>-<seq>.wav`). Useful to reproduce a misrecognition offline. Empty disables dumping. |
+| `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | When the service returns an empty transcript, the exact upload is saved here automatically (unless `STT_DUMP_DIR` already saves every upload). The warning in the `asr` log names the file. |
 
 ### EOT corpus capture (issue #42)
 
