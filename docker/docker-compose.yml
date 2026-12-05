@@ -7,14 +7,15 @@
 #
 #   qwen    Qwen models published by Qwen (the Qwen3.8 FP4 checkpoint is
 #           NVIDIA's quantization of a Qwen model, so it lives here).
-#   nvidia  Checkpoints published by NVIDIA: Gemma 4 31B (LLM), Nemotron ASR
-#           (STT) and Magpie TTS (TTS).
+#   nvidia  Checkpoints published by NVIDIA: Nemotron 3.5 Super VL (LLM),
+#           Nemotron ASR (STT) and Magpie TTS (TTS).
 #
 # Start ONE vendor at a time. Both profiles are complete stacks:
 #
 #   qwen    the LLM runs on the primary GPU and STT/TTS share the secondary.
-#   nvidia  the LLM uses both GPUs (TP=2); STT and TTS sit one per GPU, in
-#           the VRAM the LLM leaves free (--gpu-memory-utilization 0.85).
+#   nvidia  the LLM uses one GPU (TP=1); STT and TTS sit one per GPU. Set
+#           NEMOTRON_VL_GPU to the free card; the other stays available. The
+#           TP=2 Gemma 4 definition is kept below, commented out.
 #
 #   docker compose --profile qwen up -d
 #   docker compose --profile nvidia up -d
@@ -273,6 +274,110 @@ services:
   # ==========================================================================
 
   # --------------------------------------------------------------------------
+  # NVIDIA Nemotron 3.5 Super VL 120B-A12B NVFP4 - LLM, one GPU, :8007
+  # --------------------------------------------------------------------------
+  # NVIDIA's 120B-total / 12B-active vision-language model (hybrid Mamba-2 +
+  # MoE) in NVFP4. Single-node TP=1 recipe for one RTX PRO 6000:
+  #   https://recipes.vllm.ai/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
+  #     ?hardware=rtx_pro_6000&frontend=rust
+  # Requires vLLM >= 0.31.0 (image pinned below); VLLM_USE_RUST_FRONTEND=1
+  # selects the Rust frontend. The recipe uses native MTP spec decoding
+  # (5 draft tokens) and the model's own qwen3_coder / nemotron_v3 parsers.
+  #
+  # VRAM: the NVFP4 safetensors index is ~75 GiB. On a free 96 GiB RTX PRO
+  # 6000, --gpu-memory-utilization 0.90 reserves ~86 GiB and leaves ~10 GiB
+  # for the 16K-token / 128-sequence KV pool. The service claims exactly one
+  # GPU (NEMOTRON_VL_GPU, falling back to GPU_PRIMARY): the other card stays
+  # free for other workloads. The small voice service co-located on that card
+  # (nemotron-asr on GPU_PRIMARY or magpie-tts on GPU_SECONDARY) still fits in
+  # the remaining headroom.
+  #
+  # The served model name is the full Hugging Face id, as in the recipe.
+  # This service occupies the nvidia LLM slot (:8007); the commented-out
+  # Gemma 4 TP=2 definition below is an alternative, so start only one.
+  #
+  # Preload (containers mount disk, they do not download at runtime):
+  #   HF_HUB_DISABLE_XET=1 hf download \
+  #     nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 \
+  #     --cache-dir "$HF_CACHE_DIR"
+  #
+  # Start: docker compose --profile nvidia up -d vllm-nemotron35-super-vl-nvfp4
+  # Stop:  docker compose stop vllm-nemotron35-super-vl-nvfp4
+  # Test:  curl -s http://localhost:8007/v1/chat/completions \
+  #          -H 'Content-Type: application/json' \
+  #          -d '{"model":"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+  #               "max_tokens":2048,
+  #               "messages":[{"role":"user","content":"hello"}]}' \
+  #          | jq -r .choices[0].message.content
+  #
+  # Env levers: NEMOTRON_VL_GPU (single GPU index),
+  #             NEMOTRON_VL_GPU_MEMORY_UTILIZATION (default 0.90).
+  vllm-nemotron35-super-vl-nvfp4:
+    image: vllm/vllm-openai:v0.31.0
+    container_name: vllm-nemotron35-super-vl-nvfp4
+    profiles: ["nvidia"]
+    restart: unless-stopped
+    runtime: nvidia
+    ipc: host
+    shm_size: "32G"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      stack:
+        soft: 67108864
+        hard: 67108864
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+      - VLLM_USE_RUST_FRONTEND=1
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    volumes:
+      - ${HF_CACHE_DIR:?HF_CACHE_DIR is required}:/root/.cache/huggingface
+      - ${VLLM_CACHE_DIR:?VLLM_CACHE_DIR is required}:/root/.cache/vllm
+      - ${TRITON_CACHE_DIR:?TRITON_CACHE_DIR is required}:/root/.triton
+      - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
+    ports:
+      - "8007:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${NEMOTRON_VL_GPU:-${GPU_PRIMARY:-0}}"]  # exactly one GPU
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 60
+      start_period: 2400s            # 75 GiB load + JIT on one card
+    command:
+      - nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --trust-remote-code
+      - --max-model-len
+      - "16384"
+      - --max-num-seqs
+      - "128"
+      - --tensor-parallel-size
+      - "1"
+      - --speculative-config.method
+      - mtp
+      - --speculative-config.num_speculative_tokens
+      - "5"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen3_coder
+      - --reasoning-parser
+      - nemotron_v3
+      - --gpu-memory-utilization
+      - ${NEMOTRON_VL_GPU_MEMORY_UTILIZATION:-0.90}
+
+  # --------------------------------------------------------------------------
   # Gemma 4 31B IT NVFP4 - LLM, both GPUs (TP=2), :8007
   # --------------------------------------------------------------------------
   # NVIDIA NVFP4 quantization of google/gemma-4-31B-it (Blackwell-only).
@@ -376,61 +481,61 @@ services:
   #     --async-scheduling
   #     --speculative-config '{"model":"google/gemma-4-31B-it-assistant","num_speculative_tokens":4}'
 
-  vllm-inkling-2-mini:
-    image: vllm/vllm-openai:nightly
-    container_name: vllm-inkling-2-mini
-    profiles: ["nvidia"]
-    restart: unless-stopped
-    runtime: nvidia
-    ipc: host
-    shm_size: "16G"
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-      stack:
-        soft: 67108864
-        hard: 67108864
-    environment:
-      - HF_HOME=/root/.cache/huggingface
-      - HF_TOKEN=${HF_TOKEN:-}
-      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-    volumes:
-      - ${HF_CACHE_DIR:?HF_CACHE_DIR is required}:/root/.cache/huggingface
-      - ${VLLM_CACHE_DIR:?VLLM_CACHE_DIR is required}:/root/.cache/vllm
-      - ${TRITON_CACHE_DIR:?TRITON_CACHE_DIR is required}:/root/.triton
-      - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
-    ports:
-      - "8005:8000"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${GPU_PRIMARY:-0}"] #, "${GPU_SECONDARY:-1}"]  # TP=2: both GPUs
-              capabilities: [gpu]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 40
-      start_period: 600s
-    command: >
-      thinkingmachines/Inkling-2-Mini
-      --served-model-name tesla-model
-      --host 0.0.0.0
-      --port 8000
-      --tensor-parallel-size 1
-      --max-model-len 262144
-      --gpu-memory-utilization ${GEMMA4_GPU_MEMORY_UTILIZATION:-0.85}
-      --kv-cache-dtype fp8
-      --enable-auto-tool-choice
-      --tool-call-parser inkling
-      --reasoning-parser inkling
-      --async-scheduling
-      --enable-chunked-prefill
-      --enable-prefix-caching
-      --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+  # vllm-inkling-2-mini:
+  #   image: vllm/vllm-openai:nightly
+  #   container_name: vllm-inkling-2-mini
+  #   profiles: ["nvidia"]
+  #   restart: unless-stopped
+  #   runtime: nvidia
+  #   ipc: host
+  #   shm_size: "16G"
+  #   ulimits:
+  #     memlock:
+  #       soft: -1
+  #       hard: -1
+  #     stack:
+  #       soft: 67108864
+  #       hard: 67108864
+  #   environment:
+  #     - HF_HOME=/root/.cache/huggingface
+  #     - HF_TOKEN=${HF_TOKEN:-}
+  #     - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  #   volumes:
+  #     - ${HF_CACHE_DIR:?HF_CACHE_DIR is required}:/root/.cache/huggingface
+  #     - ${VLLM_CACHE_DIR:?VLLM_CACHE_DIR is required}:/root/.cache/vllm
+  #     - ${TRITON_CACHE_DIR:?TRITON_CACHE_DIR is required}:/root/.triton
+  #     - ${FLASHINFER_CACHE_DIR:?FLASHINFER_CACHE_DIR is required}:/root/.cache/flashinfer
+  #   ports:
+  #     - "8005:8000"
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             device_ids: ["${GPU_PRIMARY:-0}"] #, "${GPU_SECONDARY:-1}"]  # TP=2: both GPUs
+  #             capabilities: [gpu]
+  #   healthcheck:
+  #     test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 40
+  #     start_period: 600s
+  #   command: >
+  #     thinkingmachines/Inkling-2-Mini
+  #     --served-model-name tesla-model
+  #     --host 0.0.0.0
+  #     --port 8000
+  #     --tensor-parallel-size 1
+  #     --max-model-len 262144
+  #     --gpu-memory-utilization ${GEMMA4_GPU_MEMORY_UTILIZATION:-0.85}
+  #     --kv-cache-dtype fp8
+  #     --enable-auto-tool-choice
+  #     --tool-call-parser inkling
+  #     --reasoning-parser inkling
+  #     --async-scheduling
+  #     --enable-chunked-prefill
+  #     --enable-prefix-caching
+  #     --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
   
   # --------------------------------------------------------------------------
   # NVIDIA Nemotron 3.5 ASR Streaming 0.6B - STT, primary GPU, :8026
