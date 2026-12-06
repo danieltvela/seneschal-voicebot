@@ -284,7 +284,8 @@ File: `src/db/`
 
 SQLite persistence via `sqlx`. Stores sessions, messages and summaries. Personal
 profile facts, immutable rules and memories live in Markdown files in the
-working directory (`USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md`).
+working directory, falling back to the config file's directory when absent
+(`USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md`).
 Migration-first schema in `src/db/migrations/`.
 
 ## Module Map

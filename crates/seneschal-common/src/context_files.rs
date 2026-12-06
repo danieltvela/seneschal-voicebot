@@ -49,20 +49,40 @@ pub struct MigrationReport {
 /// Markdown-backed personal context store.
 #[derive(Clone)]
 pub struct ContextFiles {
+    /// Working directory: the write target and the first read location.
     dir: Arc<PathBuf>,
+    /// Optional installation directory (the one holding the config file) used
+    /// as a read-only fallback when the file is absent from `dir`.
+    fallback: Option<Arc<PathBuf>>,
     lock: Arc<Mutex<()>>,
 }
 
 impl ContextFiles {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::with_fallback(dir, None)
+    }
+
+    /// Build a store that reads from `dir` first and falls back to
+    /// `fallback` (the installation/config directory). Writes always go to
+    /// `dir`, so bundled defaults are never modified.
+    pub fn with_fallback(dir: impl Into<PathBuf>, fallback: Option<PathBuf>) -> Self {
         Self {
             dir: Arc::new(dir.into()),
+            fallback: fallback.map(Arc::new),
             lock: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn dir(&self) -> &Path {
         self.dir.as_ref().as_path()
+    }
+
+    fn exists_anywhere(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.join(name).exists())
     }
 
     fn user_profile_path(&self) -> PathBuf {
@@ -87,7 +107,9 @@ impl ContextFiles {
             self.immutable_rules_path(),
             self.memories_path(),
         ];
-        let any_exists = paths.iter().any(|p| p.exists());
+        let any_exists = self.exists_anywhere(USER_PROFILE_FILE)
+            || self.exists_anywhere(IMMUTABLE_RULES_FILE)
+            || self.exists_anywhere(MEMORIES_FILE);
         let mut report = MigrationReport::default();
 
         if !any_exists {
@@ -166,7 +188,9 @@ impl ContextFiles {
             (&paths[1], IMMUTABLE_RULES_FILE, IMMUTABLE_RULES_HEADER),
             (&paths[2], MEMORIES_FILE, MEMORIES_HEADER),
         ] {
-            if !path.exists() {
+            // Never create an empty local file when a bundled default exists
+            // in the installation directory: it would shadow the real one.
+            if !self.exists_anywhere(name) {
                 self.write_raw(path, header).await?;
                 report.created_files.push(name);
             }
@@ -176,7 +200,7 @@ impl ContextFiles {
     }
 
     pub async fn load_user_profile(&self) -> Result<Vec<(String, String, f64)>> {
-        let raw = self.read_file(&self.user_profile_path()).await?;
+        let raw = self.read_context_file(USER_PROFILE_FILE).await?;
         Ok(parse_user_profile(&raw)?
             .into_iter()
             .filter(|entry| !is_correction_key(&entry.key))
@@ -185,7 +209,7 @@ impl ContextFiles {
     }
 
     pub async fn load_immutable_rules(&self) -> Result<Vec<(String, String, f64)>> {
-        let raw = self.read_file(&self.immutable_rules_path()).await?;
+        let raw = self.read_context_file(IMMUTABLE_RULES_FILE).await?;
         Ok(parse_immutable_rules(&raw)?
             .into_iter()
             .map(|entry| (entry.topic, entry.text, 1.0))
@@ -193,7 +217,7 @@ impl ContextFiles {
     }
 
     pub async fn load_active_memories(&self) -> Result<Vec<Memory>> {
-        let raw = self.read_file(&self.memories_path()).await?;
+        let raw = self.read_context_file(MEMORIES_FILE).await?;
         Ok(parse_memories(&raw)?
             .into_iter()
             .map(|entry| Memory {
@@ -220,7 +244,7 @@ impl ContextFiles {
 
         let _guard = self.lock.lock().await;
         let path = self.user_profile_path();
-        let mut entries = parse_user_profile(&self.read_file(&path).await?)?;
+        let mut entries = parse_user_profile(&self.read_context_file(USER_PROFILE_FILE).await?)?;
         let key = normalize_key(key);
         let value = flatten(value);
 
@@ -251,7 +275,8 @@ impl ContextFiles {
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
         let path = self.immutable_rules_path();
-        let mut entries = parse_immutable_rules(&self.read_file(&path).await?)?;
+        let mut entries =
+            parse_immutable_rules(&self.read_context_file(IMMUTABLE_RULES_FILE).await?)?;
         let topic = normalize_key(topic);
         let text = flatten(text);
 
@@ -278,7 +303,7 @@ impl ContextFiles {
 
         let _guard = self.lock.lock().await;
         let path = self.memories_path();
-        let mut entries = parse_memories(&self.read_file(&path).await?)?;
+        let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
         let mut next_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
 
         for memory in memories {
@@ -302,7 +327,7 @@ impl ContextFiles {
     pub async fn deactivate_memory(&self, memory_id: i64) -> Result<()> {
         let _guard = self.lock.lock().await;
         let path = self.memories_path();
-        let mut entries = parse_memories(&self.read_file(&path).await?)?;
+        let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
         let before = entries.len();
         entries.retain(|entry| entry.id != memory_id);
 
@@ -313,12 +338,28 @@ impl ContextFiles {
         self.write_raw(&path, &render_memories(&entries)).await
     }
 
-    async fn read_file(&self, path: &Path) -> Result<String> {
-        match tokio::fs::read_to_string(path).await {
+    /// Read a context file, preferring the working directory and falling back
+    /// to the installation/config directory. Missing in both = empty file.
+    async fn read_context_file(&self, name: &str) -> Result<String> {
+        let local = self.dir.join(name);
+        match tokio::fs::read_to_string(&local).await {
+            Ok(contents) => return Ok(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to read context file {}", local.display()));
+            }
+        }
+
+        let Some(fallback) = self.fallback.as_ref() else {
+            return Ok(String::new());
+        };
+        let installed = fallback.join(name);
+        match tokio::fs::read_to_string(&installed).await {
             Ok(contents) => Ok(contents),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(error)
-                .with_context(|| format!("Failed to read context file {}", path.display())),
+                .with_context(|| format!("Failed to read context file {}", installed.display())),
         }
     }
 
@@ -617,6 +658,14 @@ mod tests {
         (context, dir)
     }
 
+    fn temp_context_with_fallback() -> (ContextFiles, tempfile::TempDir, tempfile::TempDir) {
+        let local = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let context =
+            ContextFiles::with_fallback(local.path(), Some(installed.path().to_path_buf()));
+        (context, local, installed)
+    }
+
     #[test]
     fn profile_round_trip_preserves_confidence_and_multiline_values() {
         let entries = vec![
@@ -778,6 +827,86 @@ mod tests {
         assert_eq!(rules, vec![("name".into(), "Llámame Daniel".into(), 1.0)]);
         let memories = context.load_active_memories().await.unwrap();
         assert_eq!(memories[0].content, "Trabajando en Seneschal");
+    }
+
+    #[tokio::test]
+    async fn loads_fallback_file_when_local_is_missing() {
+        let (context, local_dir, installed_dir) = temp_context_with_fallback();
+        std::fs::write(
+            installed_dir.path().join(USER_PROFILE_FILE),
+            "# User Profile\n\n## name\nInstalled\n",
+        )
+        .unwrap();
+
+        let profile = context.load_user_profile().await.unwrap();
+        assert_eq!(profile, vec![("name".into(), "Installed".into(), 1.0)]);
+        assert!(!local_dir.path().join(USER_PROFILE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn local_file_shadows_fallback_file() {
+        let (context, local_dir, installed_dir) = temp_context_with_fallback();
+        std::fs::write(
+            local_dir.path().join(USER_PROFILE_FILE),
+            "# User Profile\n\n## name\nLocal\n",
+        )
+        .unwrap();
+        std::fs::write(
+            installed_dir.path().join(USER_PROFILE_FILE),
+            "# User Profile\n\n## name\nInstalled\n",
+        )
+        .unwrap();
+
+        let profile = context.load_user_profile().await.unwrap();
+        assert_eq!(profile, vec![("name".into(), "Local".into(), 1.0)]);
+    }
+
+    #[tokio::test]
+    async fn writes_go_to_local_directory_when_fallback_exists() {
+        let (context, local_dir, installed_dir) = temp_context_with_fallback();
+        let installed_path = installed_dir.path().join(USER_PROFILE_FILE);
+        std::fs::write(&installed_path, "# User Profile\n\n## name\nInstalled\n").unwrap();
+
+        context
+            .upsert_profile_fact("city", "Madrid", 0.8)
+            .await
+            .unwrap();
+
+        assert!(local_dir.path().join(USER_PROFILE_FILE).exists());
+        let profile = context.load_user_profile().await.unwrap();
+        assert_eq!(
+            profile,
+            vec![
+                ("city".into(), "Madrid".into(), 0.8),
+                ("name".into(), "Installed".into(), 1.0),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&installed_path).unwrap(),
+            "# User Profile\n\n## name\nInstalled\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_does_not_create_local_files_when_bundled_defaults_exist() {
+        let (context, local_dir, installed_dir) = temp_context_with_fallback();
+        for (name, content) in [
+            (USER_PROFILE_FILE, "# User Profile\n"),
+            (IMMUTABLE_RULES_FILE, "# Immutable Rules\n"),
+            (MEMORIES_FILE, "# Memories\n"),
+        ] {
+            std::fs::write(installed_dir.path().join(name), content).unwrap();
+        }
+
+        let db = Database::new(local_dir.path().join("test.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let report = context.initialize(&db).await.unwrap();
+
+        assert!(report.created_files.is_empty());
+        for name in [USER_PROFILE_FILE, IMMUTABLE_RULES_FILE, MEMORIES_FILE] {
+            assert!(!local_dir.path().join(name).exists());
+        }
     }
 
     #[tokio::test]

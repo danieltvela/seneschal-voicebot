@@ -1,8 +1,9 @@
 # Personal context files
 
-Seneschal keeps the personal context that feeds the system prompt in three
-human-editable Markdown files in the process working directory:
+Seneschal keeps the base system prompt and the personal context that feeds it
+in four human-editable Markdown files:
 
+- `SENESCHAL.md` — base LLM system prompt.
 - `USER_PROFILE.md` — user facts with confidence.
 - `INMUTABLE_RULES.md` — corrections the assistant must always follow.
 - `MEMORIES.md` — long-lived memories extracted from conversation.
@@ -10,20 +11,37 @@ human-editable Markdown files in the process working directory:
 They are read at startup and rewritten atomically when consolidation or
 S-DREAM extracts new data. They are **personal data** and are ignored by git.
 
+## Location and precedence
+
+The four files are resolved independently, in this order:
+
+1. The process working directory (the local override).
+2. The directory containing the resolved config file — `SENECHAL_CONFIG_FILE`
+   when set, otherwise the `seneschal.{env}.toml` found in the working
+   directory.
+
+The first existing file wins. When both copies exist, the local one takes
+priority. Writes always go to the working directory, so bundled defaults in the
+installation directory are never modified; the first mutation that changes a
+file creates the local copy.
+
 The legacy SQLite tables (`user_profile`, `profile_history`, `memories`) are
 kept only as a migration source and for `db-inspect`. They are no longer
 written by the runtime.
 
 ## One-time migration
 
-If all three files are missing, the daemon exports the legacy SQLite rows:
+If none of the three context files exists in either location, the daemon
+exports the legacy SQLite rows:
 
 - Normal `user_profile` rows go to `USER_PROFILE.md`.
 - `correction:%` rows go to `INMUTABLE_RULES.md` (the prefix is removed).
 - Active `memories` rows go to `MEMORIES.md`.
 
-If at least one file exists, the missing files are created empty and no
-migration is performed, so manual edits are never overwritten.
+If at least one file exists, no migration is performed, so manual edits are
+never overwritten. Files missing from both locations get an empty local header;
+files present only in the installation directory are not shadowed, and a local
+copy is created on the first write.
 
 ## `USER_PROFILE.md`
 

@@ -161,7 +161,7 @@ El system prompt se ensambla en orden estricto en `src/pipeline/consolidation.rs
 
 ### 4.1 Base prompt (produccion)
 
-**Fuente:** `SENESCHAL.md` en el directorio de trabajo (leido al arrancar). Si el fichero no existe, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML.
+**Fuente:** `SENESCHAL.md` en el directorio de trabajo (o, si no existe, en el directorio del fichero de configuración; el local tiene prioridad). Si no existe en ninguno de los dos, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML.
 
 Persona: mayordomo digital "Jarvis" — mezcla de Jarvis (Iron Man) y Alfred (Batman). Profesional, eficiente, leal, humor seco e ironia britanica. Nunca servil.
 
@@ -322,7 +322,7 @@ El resultado raw del agente se devuelve directamente al LLM principal, sin resum
 
 ### 7.1 `[USER PROFILE]`
 
-**Fuente:** `USER_PROFILE.md` en el directorio de trabajo (via `ContextFiles::load_user_profile`).
+**Fuente:** `USER_PROFILE.md` en el directorio de trabajo, con fallback al directorio de configuración (via `ContextFiles::load_user_profile`).
 
 - Facts con `confidence >= 0.5`.
 - Formato: `key: value\n`.
@@ -330,7 +330,7 @@ El resultado raw del agente se devuelve directamente al LLM principal, sin resum
 
 ### 7.2 `[MEMORIES]`
 
-**Fuente:** `MEMORIES.md` en el directorio de trabajo (via `ContextFiles::load_active_memories`).
+**Fuente:** `MEMORIES.md` en el directorio de trabajo, con fallback al directorio de configuración (via `ContextFiles::load_active_memories`).
 
 - Max 50 memorias (`MAX_MEMORIES_IN_PROMPT = 50`).
 - Formato: `- {content}\n`.
@@ -339,7 +339,7 @@ El resultado raw del agente se devuelve directamente al LLM principal, sin resum
 
 ### 7.3 `[IMMUTABLE RULES]`
 
-**Fuente:** `INMUTABLE_RULES.md` en el directorio de trabajo (via `ContextFiles::load_immutable_rules`).
+**Fuente:** `INMUTABLE_RULES.md` en el directorio de trabajo, con fallback al directorio de configuración (via `ContextFiles::load_immutable_rules`).
 
 - Detectadas por patrones de correccion del usuario ("no, en realidad", "corrijo", "that's not right", etc.).
 - Formato: `- The user corrected me: {topic} -> {correction_text}\n`.
@@ -401,7 +401,7 @@ Daemon en background:
 | `llm_history_load_limit` | `LLM_HISTORY_LOAD_LIMIT` | 0 | Max mensajes cargados de DB (0 = ilimitado) |
 | `llm_self_managed` | `LLM_SELF_MANAGED` | false | Seneschal gestiona proceso LLM |
 | `llm_command` | `LLM_COMMAND` | — | Comando para lanzar servidor |
-| `llm_system_prompt` | `SENESCHAL.md` (prioridad) / `LLM_SYSTEM_PROMPT` (fallback) | *(multilinea espanol)* | Prompt base cargado desde `SENESCHAL.md` en el directorio actual |
+| `llm_system_prompt` | `SENESCHAL.md` (prioridad) / `LLM_SYSTEM_PROMPT` (fallback) | *(multilinea espanol)* | Prompt base cargado desde `SENESCHAL.md` (directorio actual, luego directorio de configuración) |
 
 ### 8.2 Tools condicionales
 

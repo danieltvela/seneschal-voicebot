@@ -621,6 +621,13 @@ pub struct Config {
     /// Empty string in TOML maps to None.
     #[serde(deserialize_with = "deserialize_empty_string_as_none")]
     pub active_plugin: Option<String>,
+
+    // ── Runtime-only paths ───────────────────────────────────────────────────
+    /// Directory containing the resolved config file, when one exists.
+    /// Used as the fallback location for `SENESCHAL.md` and the personal
+    /// context files. Not part of the TOML schema.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
 }
 
 fn deserialize_empty_string_as_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -768,9 +775,15 @@ fn normalize_system_prompt(raw: &str) -> String {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let mut config = Self::load_defaults()?;
+        let config_path = Self::resolve_config_path()?;
+        let mut config = Self::load_defaults(config_path.as_deref())?;
         config.apply_env_overrides()?;
-        config.apply_system_prompt_file()?;
+        config.config_dir = config_path
+            .as_deref()
+            .map(Self::parent_directory)
+            .transpose()?;
+        let fallback_dir = config.config_dir.clone();
+        config.apply_system_prompt_file(fallback_dir.as_deref())?;
         if config.wake_word.is_empty() {
             warn!("wake_word is empty; defaulting to 'seneschal'");
             config.wake_word = "seneschal".to_string();
@@ -778,15 +791,58 @@ impl Config {
         Ok(config)
     }
 
-    /// Load the base prompt from `SENESCHAL.md` in the current working directory.
+    /// Resolve the directory that contains the config file.
+    fn parent_directory(path: &Path) -> Result<PathBuf> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("Failed to resolve current directory")?
+                .join(path)
+        };
+        Ok(absolute
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")))
+    }
+
+    /// Load the base prompt from `SENESCHAL.md`.
     ///
-    /// The file is the authoritative prompt source: when it exists it replaces
-    /// any value coming from `LLM_SYSTEM_PROMPT` or the TOML config. Missing
-    /// files are non-fatal (legacy deployments fall back to the previous
-    /// sources) but unreadable or empty files abort startup.
-    fn apply_system_prompt_file(&mut self) -> Result<()> {
+    /// The current working directory wins; when the file is not there it is
+    /// loaded from the directory that contains the resolved config file.
+    /// The file is the authoritative prompt source: when found it replaces any
+    /// value coming from `LLM_SYSTEM_PROMPT` or the TOML config. Missing files
+    /// in both locations are non-fatal (legacy deployments fall back to the
+    /// previous sources) but unreadable or empty files abort startup.
+    fn apply_system_prompt_file(&mut self, fallback_dir: Option<&Path>) -> Result<()> {
         let cwd = std::env::current_dir().context("Failed to resolve current directory")?;
-        self.apply_system_prompt_file_from(&cwd.join(SYSTEM_PROMPT_FILE))
+        self.apply_system_prompt_file_in(&cwd, fallback_dir)
+    }
+
+    fn apply_system_prompt_file_in(
+        &mut self,
+        local_dir: &Path,
+        fallback_dir: Option<&Path>,
+    ) -> Result<()> {
+        let mut candidates = vec![local_dir.join(SYSTEM_PROMPT_FILE)];
+        if let Some(dir) = fallback_dir {
+            let installed = dir.join(SYSTEM_PROMPT_FILE);
+            if installed != candidates[0] {
+                candidates.push(installed);
+            }
+        }
+
+        if let Some(path) = candidates.iter().find(|path| path.exists()) {
+            return self.apply_system_prompt_file_from(path);
+        }
+
+        warn!(
+            target: "config",
+            paths = ?candidates,
+            "{} not found; falling back to LLM_SYSTEM_PROMPT/TOML prompt",
+            SYSTEM_PROMPT_FILE
+        );
+        Ok(())
     }
 
     fn apply_system_prompt_file_from(&mut self, path: &Path) -> Result<()> {
@@ -827,12 +883,12 @@ impl Config {
         Ok(())
     }
 
-    fn load_defaults() -> Result<Self> {
+    fn load_defaults(config_path: Option<&Path>) -> Result<Self> {
         let embedded: toml::Value = toml::from_str(DEFAULT_CONFIG_TOML)
             .context("Failed to parse embedded default config")?;
 
-        if let Some(path) = Self::resolve_config_path()? {
-            let contents = std::fs::read_to_string(&path)
+        if let Some(path) = config_path {
+            let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config file {}", path.display()))?;
             let user: toml::Value = toml::from_str(&contents)
                 .with_context(|| format!("Failed to parse config file {}", path.display()))?;
@@ -1610,6 +1666,35 @@ mod tests {
             normalize_system_prompt("\u{feff}# Rol\r\nHola\r"),
             "# Rol\nHola\n"
         );
+    }
+
+    #[test]
+    fn system_prompt_file_prefers_local_over_config_dir() {
+        let local = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("SENESCHAL.md"), "local prompt").unwrap();
+        std::fs::write(installed.path().join("SENESCHAL.md"), "installed prompt").unwrap();
+
+        let mut config = Config::embedded_defaults();
+        config
+            .apply_system_prompt_file_in(local.path(), Some(installed.path()))
+            .unwrap();
+
+        assert_eq!(config.llm_system_prompt, "local prompt");
+    }
+
+    #[test]
+    fn system_prompt_file_falls_back_to_config_dir_when_local_missing() {
+        let local = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        std::fs::write(installed.path().join("SENESCHAL.md"), "installed prompt").unwrap();
+
+        let mut config = Config::embedded_defaults();
+        config
+            .apply_system_prompt_file_in(local.path(), Some(installed.path()))
+            .unwrap();
+
+        assert_eq!(config.llm_system_prompt, "installed prompt");
     }
 
     #[test]

@@ -405,7 +405,7 @@ All config is loaded from environment variables (`.env` file supported via `dote
 | `LLM_MIN_P` | `0` | Sampling min-p |
 | `LLM_PRESENCE_PENALTY` | `1.5` | Presence penalty |
 | `LLM_REPETITION_PENALTY` | `1.0` | Repetition penalty |
-| `SENESCHAL.md` | — | Base LLM system prompt, read from the current working directory (wins over env/TOML). Legacy fallback: `LLM_SYSTEM_PROMPT` |
+| `SENESCHAL.md` | — | Base LLM system prompt: working directory first, then the config file's directory (wins over env/TOML). Legacy fallback: `LLM_SYSTEM_PROMPT` |
 | `LLM_CONTEXT_TOKENS` | `4096` | Triggers consolidation above 75% |
 | `LLM_SUMMARY_KEEP_TURNS` | `6` | Verbatim turns kept after consolidation |
 | `TTS_PROVIDER` | `avspeech` | `avspeech` or `kokoro` |

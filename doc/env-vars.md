@@ -86,7 +86,7 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `LLM_THINKING` | `false` | Enable Qwen3 thinking mode (`true` sends `chat_template_kwargs: {"enable_thinking": true}` and strips `think` blocks) |
 | `LLM_THINKING_STYLE` | `auto` | Wire shape for the thinking flag: `auto` (name heuristic) \| `kwargs` (`chat_template_kwargs`, vLLM/SGLang/llama.cpp) \| `effort` (`reasoning_effort`, o-series/gpt-5) \| `ollama` (`think: true\|false`) \| `none` (server decides; inline thinking stripped from content) |
 | `LLM_THINKING_WITH_TOOLS` | `false` | Send the thinking flag alongside `tools` on voice requests. Set `true` on backends verified to accept `chat_template_kwargs`+tools (SGLang/vLLM reasoning-parser) when you need to force thinking OFF on a thinking-by-default server. Keep `false` on mlx-community quantizations (Jinja conflict). |
-| `LLM_SYSTEM_PROMPT` | — | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory |
+| `LLM_SYSTEM_PROMPT` | — | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory, falling back to the config file's directory |
 | `LLM_CONTEXT_TOKENS` | `8192` | Context window size |
 | `LLM_CONSOLIDATION_THRESHOLD_PCT` | `80` | % threshold for consolidation |
 | `LLM_SUMMARY_KEEP_TURNS` | `6` | Recent turns to keep after consolidation |

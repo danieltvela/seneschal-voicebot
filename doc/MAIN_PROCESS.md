@@ -262,7 +262,7 @@ DB (SQLite)
   ├─ sessions     — session id, summary text, cutoff message id
   └─ messages     — all user/assistant turns
 
-Working directory (Markdown, personal data)
+Working directory (Markdown, personal data; config-dir fallback)
   ├─ USER_PROFILE.md     — key/value/confidence facts extracted from conversation
   ├─ INMUTABLE_RULES.md  — corrections the assistant must always follow
   └─ MEMORIES.md         — free-form persistent notes

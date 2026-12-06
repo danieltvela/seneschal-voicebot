@@ -992,9 +992,10 @@ async fn async_main() -> Result<()> {
     };
     let session_id = db.get_or_create_session().await?;
     // The base system prompt is loaded by `Config::from_env()` from
-    // `SENESCHAL.md` in the current working directory. The `system_prompts`
+    // `SENESCHAL.md` in the current working directory, falling back to the
+    // directory that contains the resolved config file. The `system_prompts`
     // table is retained for older databases but is no longer used at startup.
-    let context = ContextFiles::new(std::env::current_dir()?);
+    let context = ContextFiles::with_fallback(std::env::current_dir()?, config.config_dir.clone());
     let migration = context.initialize(&db).await?;
     if !migration.created_files.is_empty() {
         info!(target: "context", files = ?migration.created_files, "Created personal context files");
@@ -3037,7 +3038,7 @@ async fn run_dream_mode(config: &Config) -> Result<()> {
     info!(target: "seneschal", "S-DREAM standalone mode");
 
     let db = Database::new(&config.db_path).await?;
-    let context = ContextFiles::new(std::env::current_dir()?);
+    let context = ContextFiles::with_fallback(std::env::current_dir()?, config.config_dir.clone());
     context.initialize(&db).await?;
 
     let llm_client = seneschal_core::llm::create_provider(config)?;

@@ -2,14 +2,18 @@
 
 Default configuration values live in `seneschal.pro.toml` (PRO) or `seneschal.dev.toml` (DEV), selected by the `SENECHAL_ENV` environment variable. The file is also embedded into the binary, so a missing local file falls back to the compiled defaults.
 
-The base LLM system prompt is different: it is loaded from `SENESCHAL.md` in the
-process working directory. When that file exists it wins over both
-`LLM_SYSTEM_PROMPT` and the TOML `llm_system_prompt` value. Keep it next to the
-binary's launch directory (the repository root for `cargo run`, or
-`$SENESCHAL_HOME` for the generated launcher).
+The base LLM system prompt is different: it is loaded from `SENESCHAL.md`,
+searched first in the process working directory and then in the directory that
+contains the resolved config file. The first existing file wins over both
+`LLM_SYSTEM_PROMPT` and the TOML `llm_system_prompt` value. The same two
+locations, with the working directory taking priority, are used for
+`USER_PROFILE.md`, `INMUTABLE_RULES.md` and `MEMORIES.md` (see
+[context-files.md](context-files.md)). Keep the files next to the binary's
+launch directory (the repository root for `cargo run`, or `$SENESCHAL_HOME` for
+the generated launcher), or ship them with the config file.
 
 Precedence (highest first):
-1. `SENESCHAL.md` in the current directory (only for the base system prompt)
+1. `SENESCHAL.md` in the current directory, then in the directory containing the resolved config file (only for the base system prompt)
 2. Environment variables (existing names unchanged)
 3. Explicit config file path (`SENECHAL_CONFIG_FILE`)
 4. Environment-specific config file (`seneschal.{env}.toml` in the current directory)
