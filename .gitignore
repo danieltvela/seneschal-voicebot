@@ -79,3 +79,4 @@ npm-debug.log
 
 # Seneschal user data
 SENESCHAL.md
+data/archives/*.jsonl
