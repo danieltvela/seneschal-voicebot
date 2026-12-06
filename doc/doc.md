@@ -218,6 +218,7 @@ This is a fire-and-read pattern — no JSON protocol, no shared state, no persis
 | `LLM_MODEL` | `qwen3.8-27b` | Model name sent in API requests |
 | `LLM_SYSTEM_PROMPT` | — | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory, falling back to the config file's directory |
 | `LLM_MAX_TOKENS` | `1024` | Max generation tokens per response |
+| `LLM_EXTRACTION_MAX_TOKENS` | `2048` | Max output tokens for background JSON extractions (profile facts, memories) |
 | `LLM_TEMPERATURE` | `0.7` | LLM sampling temperature |
 | `LLM_TOP_P` | `0.8` | Sampling top-p (nucleus sampling threshold) |
 | `LLM_TOP_K` | `20` | Sampling top-k (only the K most likely tokens are considered) |

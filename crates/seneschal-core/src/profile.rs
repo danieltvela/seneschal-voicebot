@@ -61,7 +61,10 @@ pub async fn extract_facts(
         Message::user(format!("User: {user_text}\nAssistant: {assistant_text}")),
     ];
 
-    let raw = match client.complete_short(&messages).await {
+    let raw = match client
+        .complete_json(&messages, "profile_facts", profile_facts_schema())
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             warn!(target: "profile", "Profile extraction LLM call failed: {}", e);
@@ -70,6 +73,27 @@ pub async fn extract_facts(
     };
 
     parse_facts(&raw)
+}
+
+/// JSON Schema used to constrain profile extraction to a valid array.
+fn profile_facts_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "key": { "type": "string" },
+                "value": { "type": "string" },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0
+                }
+            },
+            "required": ["key", "value", "confidence"],
+            "additionalProperties": false
+        }
+    })
 }
 
 // ── JSON parsing ──────────────────────────────────────────────────────────────

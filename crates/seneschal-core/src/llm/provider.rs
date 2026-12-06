@@ -96,8 +96,23 @@ pub trait LlmProvider: Send + Sync {
     async fn complete(&self, messages: &[Message]) -> Result<String>;
 
     /// One-shot completion with a short token budget.
-    /// Used for structured extractions (profile facts, etc.).
+    /// Used for proactive checks and other brief responses.
     async fn complete_short(&self, messages: &[Message]) -> Result<String>;
+
+    /// One-shot structured extraction constrained to `schema`.
+    ///
+    /// The default implementation ignores the schema and uses `complete()`, so
+    /// providers without guided decoding keep working. `OpenAiLlmProvider`
+    /// sends `response_format: {"type": "json_schema", ...}` and uses the
+    /// configured extraction token budget.
+    async fn complete_json(
+        &self,
+        messages: &[Message],
+        _schema_name: &str,
+        _schema: serde_json::Value,
+    ) -> Result<String> {
+        self.complete(messages).await
+    }
 
     /// One-shot multimodal completion with a single image + text prompt.
     /// Used by vision tools (e.g. `TakeScreenshotTool`).
@@ -121,6 +136,12 @@ impl OpenAiLlmProvider {
 
     pub fn with_api_key(mut self, key: &str) -> Self {
         self.inner = self.inner.with_api_key(key);
+        self
+    }
+
+    /// Set the output budget used by structured extraction requests.
+    pub fn with_extraction_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.inner = self.inner.with_extraction_max_tokens(max_tokens);
         self
     }
 
@@ -183,6 +204,17 @@ impl LlmProvider for OpenAiLlmProvider {
         self.inner.complete_short(messages).await
     }
 
+    async fn complete_json(
+        &self,
+        messages: &[Message],
+        schema_name: &str,
+        schema: serde_json::Value,
+    ) -> Result<String> {
+        self.inner
+            .complete_json(messages, schema_name, schema)
+            .await
+    }
+
     async fn complete_multimodal(&self, image_data_url: &str, text_prompt: &str) -> Result<String> {
         self.inner
             .complete_multimodal(image_data_url, text_prompt)
@@ -204,6 +236,7 @@ pub fn create_provider(config: &Config) -> Result<Arc<dyn LlmProvider>> {
                 config.llm_temperature,
             )
             .with_api_key(&config.llm_api_key)
+            .with_extraction_max_tokens(config.llm_extraction_max_tokens)
             .with_thinking(config.llm_thinking)
             .with_sampling(
                 config.llm_top_p,

@@ -67,6 +67,8 @@ llm_url = "http://127.0.0.1:8000"
 llm_api_key = ""
 llm_model = "qwen3.8-27b"
 llm_max_tokens = 400
+# Output budget for background JSON extractions (profile, memories). (LLM_EXTRACTION_MAX_TOKENS)
+llm_extraction_max_tokens = 2048
 # Base prompt source of truth: SENESCHAL.md in the working directory.
 # This TOML value is only a legacy fallback when that file is absent.
 llm_system_prompt = """Eres el mayordomo digital de Daniel.

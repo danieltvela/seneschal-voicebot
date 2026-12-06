@@ -2,9 +2,14 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use super::provider::{RequestOptions, ToolChoice};
 use super::session::Message;
+
+/// Fallback output budget for background JSON extractions when the caller
+/// does not configure `LLM_EXTRACTION_MAX_TOKENS`.
+const DEFAULT_EXTRACTION_MAX_TOKENS: u32 = 2048;
 
 /// Strips `<think>…</think>` blocks from a streaming token sequence.
 ///
@@ -194,6 +199,8 @@ pub struct OpenAIClient {
     chat_url: String,
     model: String,
     max_tokens: u32,
+    /// Output budget for structured extraction calls (profile facts, memories).
+    extraction_max_tokens: u32,
     temperature: f32,
     /// Bearer token sent in `Authorization` header. Empty = no auth header.
     api_key: String,
@@ -235,6 +242,7 @@ impl OpenAIClient {
             chat_url: format!("{}/v1/chat/completions", base_url.trim_end_matches('/')),
             model: model.to_string(),
             max_tokens,
+            extraction_max_tokens: DEFAULT_EXTRACTION_MAX_TOKENS,
             temperature,
             api_key: String::new(),
             thinking: false,
@@ -251,6 +259,13 @@ impl OpenAIClient {
     /// Set the API key sent as `Authorization: Bearer <key>`.
     pub fn with_api_key(mut self, key: &str) -> Self {
         self.api_key = key.to_string();
+        self
+    }
+
+    /// Set the output budget for structured extraction requests
+    /// (`complete_json`). Clamped to at least one token.
+    pub fn with_extraction_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.extraction_max_tokens = max_tokens.max(1);
         self
     }
 
@@ -586,6 +601,96 @@ impl OpenAIClient {
         })
     }
 
+    /// One-shot completion constrained to a JSON Schema via the provider's
+    /// structured-output support. Uses the extraction token budget and falls
+    /// back to a plain completion (once) when the backend rejects
+    /// `response_format`.
+    pub async fn complete_json(
+        &self,
+        messages: &[Message],
+        schema_name: &str,
+        schema: serde_json::Value,
+    ) -> Result<String> {
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.extraction_max_tokens,
+            "temperature": 0.1,
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "schema": schema,
+                    "strict": true,
+                }
+            },
+        });
+        self.apply_thinking(&mut payload, self.thinking, true);
+
+        let response = self
+            .post_chat()
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to reach LLM server for extraction")?;
+
+        let response = if response.status().is_success() {
+            response
+        } else {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            // Some OpenAI-compatible backends do not implement guided
+            // decoding. Retry once without response_format so extraction
+            // still works there; the prompts already request JSON.
+            let body_lower = body.to_ascii_lowercase();
+            let structured_output_rejected = status.is_client_error()
+                && (body_lower.contains("response_format")
+                    || body_lower.contains("json_schema")
+                    || body_lower.contains("structured"));
+            if !structured_output_rejected {
+                anyhow::bail!("LLM extraction error {}: {}", status, body);
+            }
+            warn!(
+                target: "llm",
+                status = %status,
+                "Structured output rejected; retrying extraction without response_format"
+            );
+            let mut fallback = payload.clone();
+            if let Some(object) = fallback.as_object_mut() {
+                object.remove("response_format");
+            }
+            let retry = self
+                .post_chat()
+                .json(&fallback)
+                .send()
+                .await
+                .context("Failed to retry LLM extraction without structured output")?;
+            if !retry.status().is_success() {
+                let retry_status = retry.status();
+                let retry_body = retry.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "LLM extraction error {} after structured-output fallback: {}",
+                    retry_status,
+                    retry_body
+                );
+            }
+            retry
+        };
+
+        let json: serde_json::Value = response.json().await?;
+        let text = json["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        Ok(if self.thinking {
+            strip_think_blocks(&text)
+        } else {
+            text
+        })
+    }
+
     /// One-shot multimodal completion with a single image + text prompt.
     ///
     /// Sends an OpenAI-compatible content array with `image_url` and `text` parts.
@@ -789,6 +894,76 @@ mod tests {
         let client = OpenAIClient::new(&server.uri(), "test-model", 256, 0.1);
         let result = client.complete_short(&make_messages()).await.unwrap();
         assert!(result.contains("Daniel"));
+    }
+
+    // ── complete_json ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn complete_json_sends_schema_and_extraction_budget() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "[]"}}]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = OpenAIClient::new(&server.uri(), "test-model", 512, 0.3)
+            .with_extraction_max_tokens(8192);
+        let schema = serde_json::json!({
+            "type": "array",
+            "items": {"type": "object"}
+        });
+        let result = client
+            .complete_json(&make_messages(), "items", schema.clone())
+            .await
+            .unwrap();
+        assert_eq!(result, "[]");
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "items");
+        assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    }
+
+    #[tokio::test]
+    async fn complete_json_retries_without_response_format_on_rejection() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("response_format is not supported"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "[]"}}]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = OpenAIClient::new(&server.uri(), "test-model", 512, 0.3);
+        let result = client
+            .complete_json(
+                &make_messages(),
+                "items",
+                serde_json::json!({"type": "array"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "[]");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let retry_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(retry_body.get("response_format").is_none());
     }
 
     // ── complete_multimodal ───────────────────────────────────────────────────

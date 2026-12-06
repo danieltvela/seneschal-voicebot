@@ -76,7 +76,8 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `LLM_URL` | `http://127.0.0.1:8000` | LLM server URL (mlx-lm default; oMLX is 8001) |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>`; leave unset for local servers with no auth. Settings can write it to TOML, but never returns it in snapshots; an env override remains read-only. |
 | `LLM_MODEL` | `qwen3.8-27b` | Model name sent in the `model` field of API requests. |
-| `LLM_MAX_TOKENS` | `400` | Max tokens per response |
+| `LLM_MAX_TOKENS` | `400` | Max tokens per voice response |
+| `LLM_EXTRACTION_MAX_TOKENS` | `2048` | Max output tokens for background JSON extractions (profile facts, memories) |
 | `LLM_TEMPERATURE` | `1.0` | Sampling temperature (NVIDIA generation_config spec for qwen3.8-flash-next) |
 | `LLM_TOP_P` | `0.95` | Sampling top-p (nucleus sampling threshold) |
 | `LLM_TOP_K` | `20` | Sampling top-k (only the K most likely tokens are considered) |

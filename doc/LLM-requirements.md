@@ -386,6 +386,7 @@ Daemon en background:
 | `llm_api_key` | `LLM_API_KEY` | `""` | Bearer token |
 | `llm_model` | `LLM_MODEL` | `"qwen3.8-27b"` | Nombre del modelo |
 | `llm_max_tokens` | `LLM_MAX_TOKENS` | 400 | Max tokens por respuesta |
+| `llm_extraction_max_tokens` | `LLM_EXTRACTION_MAX_TOKENS` | 2048 | Tokens de salida para extracciones JSON (perfil, memorias) |
 | `llm_temperature` | `LLM_TEMPERATURE` | 0.7 | Sampling temp |
 | `llm_top_p` | `LLM_TOP_P` | 0.8 | Sampling top-p |
 | `llm_top_k` | `LLM_TOP_K` | 20 | Sampling top-k |

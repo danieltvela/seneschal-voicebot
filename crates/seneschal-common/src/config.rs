@@ -251,8 +251,13 @@ pub struct Config {
     pub llm_api_key: String,
     /// Model name sent in the `model` field of API requests
     pub llm_model: String,
-    /// Max tokens per response
+    /// Max tokens per voice response
     pub llm_max_tokens: u32,
+    /// Max output tokens for background JSON extractions (profile facts,
+    /// memories) and summaries. Independent of the voice response budget.
+    /// (LLM_EXTRACTION_MAX_TOKENS, default 2048)
+    #[serde(default = "default_extraction_max_tokens")]
+    pub llm_extraction_max_tokens: u32,
     pub llm_system_prompt: String,
     pub llm_temperature: f32,
     /// Sampling top-p (LLM_TOP_P, default 0.95)
@@ -640,6 +645,10 @@ where
 
 fn default_speaker_enabled() -> bool {
     true
+}
+
+fn default_extraction_max_tokens() -> u32 {
+    2048
 }
 
 /// Auto-assign local models to GPUs by default on multi-GPU hosts (issue #14).
@@ -1090,6 +1099,10 @@ impl Config {
         }
         if let Ok(v) = env::var("LLM_MAX_TOKENS") {
             self.llm_max_tokens = v.parse().context("Invalid LLM_MAX_TOKENS")?;
+        }
+        if let Ok(v) = env::var("LLM_EXTRACTION_MAX_TOKENS") {
+            self.llm_extraction_max_tokens =
+                v.parse().context("Invalid LLM_EXTRACTION_MAX_TOKENS")?;
         }
         if let Ok(v) = env::var("LLM_SYSTEM_PROMPT") {
             self.llm_system_prompt = v;
@@ -1749,6 +1762,15 @@ mod tests {
         with_vars([("SPEAKER_ENABLED", Some("true"))], || {
             let config = Config::from_env().unwrap();
             assert!(config.speaker_enabled);
+        });
+    }
+
+    #[test]
+    fn llm_extraction_max_tokens_from_env() {
+        use temp_env::with_vars;
+        with_vars([("LLM_EXTRACTION_MAX_TOKENS", Some("8192"))], || {
+            let config = Config::from_env().unwrap();
+            assert_eq!(config.llm_extraction_max_tokens, 8192);
         });
     }
 

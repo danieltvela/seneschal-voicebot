@@ -444,6 +444,7 @@ Most configuration is done via environment variables (or `.env` file):
 | `LLM_MODEL` | `local-model` | Model name or path |
 | `LLM_SYSTEM_PROMPT` | - | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory, falling back to the config file's directory |
 | `LLM_MAX_TOKENS` | `400` | Max response tokens |
+| `LLM_EXTRACTION_MAX_TOKENS` | `2048` | Max output tokens for background JSON extractions (profile facts, memories) |
 | `LLM_TEMPERATURE` | `0.3` | Sampling temperature |
 | `LLM_CONTEXT_TOKENS` | `8192` | Context window size in tokens. Set to match your model's context length. |
 | `LLM_CONSOLIDATION_THRESHOLD_PCT` | `80` | Percentage of context window that triggers memory consolidation (see below). |

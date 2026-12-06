@@ -101,7 +101,10 @@ pub async fn extract_memories(
         Message::user(format!("Conversation:\n\n{conversation_text}")),
     ];
 
-    let raw = match client.complete(&messages).await {
+    let raw = match client
+        .complete_json(&messages, "memory_actions", memory_actions_schema())
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             warn!(target: "memory", "Memory extraction LLM call failed: {}", e);
@@ -113,6 +116,32 @@ pub async fn extract_memories(
     };
 
     parse_memory_response(&raw)
+}
+
+/// JSON Schema used to constrain memory extraction to a valid action array.
+fn memory_actions_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "content": { "type": "string" },
+                "category": {
+                    "type": "string",
+                    "enum": ["general", "project", "preference", "decision", "relationship"]
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "archive"]
+                },
+                "archive_id": {
+                    "anyOf": [{ "type": "integer" }, { "type": "null" }]
+                }
+            },
+            "required": ["content", "category", "action", "archive_id"],
+            "additionalProperties": false
+        }
+    })
 }
 
 fn parse_memory_response(raw: &str) -> MemoryExtractionResult {
