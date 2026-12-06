@@ -10,6 +10,7 @@ use super::state::PipelineEvents;
 use crate::llm::{LlmProvider, LlmSession};
 use crate::memory::{build_memory_context, extract_memories};
 use crate::profile::{ProfileFact, build_profile_context, extract_facts};
+use seneschal_common::ContextFiles;
 use seneschal_common::db::{Database, Memory};
 use seneschal_common::events::PluginPromptSections;
 use seneschal_common::events::ProactiveEvent;
@@ -116,6 +117,7 @@ pub fn build_system_prompt(
 pub async fn run_consolidation_cycle(
     background_client: &dyn LlmProvider,
     db: &Database,
+    context: &ContextFiles,
     session_id: uuid::Uuid,
     llm_session: &Arc<Mutex<LlmSession>>,
     prompt_build_state: &Arc<Mutex<PromptBuildState>>,
@@ -149,7 +151,7 @@ pub async fn run_consolidation_cycle(
     if !conversation_text.is_empty() {
         let facts = extract_facts(background_client, &conversation_text, "").await;
         for fact in facts {
-            if let Err(e) = db
+            if let Err(e) = context
                 .upsert_profile_fact(&fact.key, &fact.value, fact.confidence)
                 .await
             {
@@ -161,17 +163,17 @@ pub async fn run_consolidation_cycle(
     }
 
     // Persistent memories.
-    let existing_memories = db.load_active_memories().await.unwrap_or_default();
+    let existing_memories = context.load_active_memories().await.unwrap_or_default();
     let mem_result =
         extract_memories(background_client, &conversation_text, &existing_memories).await;
     for id in &mem_result.archive_ids {
-        if let Err(e) = db.deactivate_memory(*id).await {
+        if let Err(e) = context.deactivate_memory(*id).await {
             warn!(target: "memory", "Failed to archive memory id={}: {}", id, e);
         }
     }
     if !mem_result.new_memories.is_empty() {
         info!(target: "memory", "Extracted {} new memories", mem_result.new_memories.len());
-        if let Err(e) = db
+        if let Err(e) = context
             .save_memories_batch(&mem_result.new_memories, session_id)
             .await
         {
@@ -222,7 +224,7 @@ pub async fn run_consolidation_cycle(
         }
     }
 
-    let fresh_profile = db.load_user_profile().await.unwrap_or_default();
+    let fresh_profile = context.load_user_profile().await.unwrap_or_default();
     let fresh_profile_facts: Vec<ProfileFact> = fresh_profile
         .into_iter()
         .map(|(key, value, confidence)| ProfileFact {
@@ -231,7 +233,18 @@ pub async fn run_consolidation_cycle(
             confidence,
         })
         .collect();
-    let fresh_memories = db.load_active_memories().await.unwrap_or_default();
+    let fresh_memories = context.load_active_memories().await.unwrap_or_default();
+    let fresh_rules: Vec<crate::profile::Correction> = context
+        .load_immutable_rules()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(topic, text, confidence)| crate::profile::Correction {
+            topic,
+            correction_text: text,
+            confidence,
+        })
+        .collect();
     let new_system_prompt = build_system_prompt(
         base_prompt,
         wake_word,
@@ -239,7 +252,7 @@ pub async fn run_consolidation_cycle(
         &fresh_memories,
         agent_section,
         tool_section,
-        &[],
+        &fresh_rules,
         &PluginPromptSections::default(),
     );
 
@@ -298,6 +311,7 @@ pub async fn consolidation_task(
     prompt_build_state: Arc<Mutex<PromptBuildState>>,
     background_client: Arc<dyn LlmProvider>,
     db: Database,
+    context: ContextFiles,
     session_id: uuid::Uuid,
     context_tokens: usize,
     keep_turns: usize,
@@ -416,6 +430,7 @@ pub async fn consolidation_task(
         run_consolidation_cycle(
             background_client.as_ref(),
             &db,
+            &context,
             session_id,
             &llm_session,
             &prompt_build_state,
@@ -794,6 +809,7 @@ mod tests {
             .await
             .unwrap();
         let session_id = db.get_or_create_session().await.unwrap();
+        let context = ContextFiles::new(db_dir.path());
 
         // Never called on this path; the type is required by the signature.
         let background_client: Arc<dyn LlmProvider> = Arc::new(crate::llm::OpenAiLlmProvider::new(
@@ -812,6 +828,7 @@ mod tests {
             Arc::new(Mutex::new(PromptBuildState::Inactive)),
             background_client,
             db,
+            context,
             session_id,
             10, // context_tokens — tiny → consolidation needed
             10, // keep_turns — ≥ messages → nothing summarised
@@ -880,6 +897,7 @@ mod tests {
             .await
             .unwrap();
         let session_id = db.get_or_create_session().await.unwrap();
+        let context = ContextFiles::new(db_dir.path());
 
         // Never called on this path; the type is required by the signature.
         let background_client: Arc<dyn LlmProvider> = Arc::new(crate::llm::OpenAiLlmProvider::new(
@@ -898,6 +916,7 @@ mod tests {
             Arc::new(Mutex::new(PromptBuildState::Inactive)),
             background_client,
             db,
+            context,
             session_id,
             10, // context_tokens — tiny → consolidation needed
             10, // keep_turns — ≥ messages → nothing summarised

@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use seneschal_common::ContextFiles;
 use seneschal_common::Database;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_core::llm::{LlmProvider, Message};
@@ -33,6 +34,7 @@ pub struct SDreamConfig {
 pub struct SDreamDaemon {
     pub config: SDreamConfig,
     pub db: Database,
+    pub context: ContextFiles,
     pub client: Option<Arc<dyn LlmProvider>>,
     pub proactive_tx: mpsc::Sender<ProactiveEvent>,
     pub last_activity: Arc<AtomicU64>,
@@ -222,7 +224,7 @@ impl SDreamDaemon {
             info!(target: "dream", count = facts.len(), "Profile facts extracted");
             for fact in &facts {
                 if let Err(e) = self
-                    .db
+                    .context
                     .upsert_profile_fact(&fact.key, &fact.value, fact.confidence)
                     .await
                 {
@@ -232,7 +234,7 @@ impl SDreamDaemon {
                 }
             }
 
-            let existing_memories = self.db.load_active_memories().await?;
+            let existing_memories = self.context.load_active_memories().await?;
             info!(target: "dream", count = existing_memories.len(), "Active memories loaded");
 
             let extraction = extract_memories(
@@ -250,7 +252,7 @@ impl SDreamDaemon {
 
             if !extraction.new_memories.is_empty() {
                 if let Err(e) = self
-                    .db
+                    .context
                     .save_memories_batch(extraction.new_memories.as_slice(), session_id)
                     .await
                 {
@@ -261,7 +263,7 @@ impl SDreamDaemon {
             }
 
             for archive_id in &extraction.archive_ids {
-                if let Err(e) = self.db.deactivate_memory(*archive_id).await {
+                if let Err(e) = self.context.deactivate_memory(*archive_id).await {
                     warn!(target: "dream", "Failed to archive memory {}: {}", archive_id, e);
                 } else {
                     info!(target: "dream", ?archive_id, "Archived memory");
@@ -290,17 +292,6 @@ impl SDreamDaemon {
         info!(target: "dream", "Detecting corrections");
         if let Err(e) = self.detect_corrections(session_id).await {
             warn!(target: "dream", "Correction detection failed: {}", e);
-        }
-
-        let compacted = self.db.compact_user_profile().await?;
-        if compacted > 0 {
-            info!(
-                target: "dream",
-                "Compacted {} low-confidence profile facts",
-                compacted
-            );
-        } else {
-            info!(target: "dream", "No profile facts to compact");
         }
 
         info!(target: "dream", "S-DREAM cycle complete");
@@ -417,7 +408,7 @@ impl SDreamDaemon {
                 for c in corrections {
                     let key = format!("correction:{}", c.topic);
                     if let Err(e) = self
-                        .db
+                        .context
                         .upsert_profile_fact(&key, &c.correction_text, c.confidence)
                         .await
                     {
@@ -439,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_spawns_without_panic() {
-        let (db, _dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let (tx, _rx) = mpsc::channel(1);
         let last_activity = Arc::new(AtomicU64::new(0));
 
@@ -453,6 +444,7 @@ mod tests {
                 jsonl_dir: "data/archives".to_string(),
             },
             db,
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -470,7 +462,11 @@ mod tests {
         (db, dir)
     }
 
-    fn build_daemon(db: Database, jsonl_dir: &std::path::Path) -> SDreamDaemon {
+    fn build_daemon(
+        db: Database,
+        jsonl_dir: &std::path::Path,
+        context_dir: &std::path::Path,
+    ) -> SDreamDaemon {
         let (tx, _rx) = mpsc::channel(1);
         let last_activity = Arc::new(AtomicU64::new(0));
         SDreamDaemon {
@@ -483,6 +479,7 @@ mod tests {
                 jsonl_dir: jsonl_dir.to_str().unwrap().to_string(),
             },
             db,
+            context: ContextFiles::new(context_dir),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -491,9 +488,9 @@ mod tests {
 
     #[tokio::test]
     async fn jsonl_rotation_by_size_creates_sequential_file() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let jsonl_dir = tempfile::TempDir::new().unwrap();
-        let daemon = build_daemon(db, jsonl_dir.path());
+        let daemon = build_daemon(db, jsonl_dir.path(), db_dir.path());
 
         let date = Local::now().format("%Y-%m-%d");
         let base = jsonl_dir.path().join(format!("{}.jsonl", date));
@@ -535,9 +532,9 @@ mod tests {
 
     #[tokio::test]
     async fn jsonl_rotation_by_message_count_creates_sequential_file() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let jsonl_dir = tempfile::TempDir::new().unwrap();
-        let daemon = build_daemon(db, jsonl_dir.path());
+        let daemon = build_daemon(db, jsonl_dir.path(), db_dir.path());
 
         let date = Local::now().format("%Y-%m-%d");
         let base = jsonl_dir.path().join(format!("{}.jsonl", date));
@@ -573,9 +570,9 @@ mod tests {
 
     #[tokio::test]
     async fn jsonl_incremental_export_only_new_messages() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let jsonl_dir = tempfile::TempDir::new().unwrap();
-        let daemon = build_daemon(db, jsonl_dir.path());
+        let daemon = build_daemon(db, jsonl_dir.path(), db_dir.path());
 
         let sid = Uuid::new_v4();
         let ts1 = "2024-01-01T00:00:00Z";
@@ -611,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_run_cycle_false_when_not_idle() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let (tx, _rx) = mpsc::channel(1);
         let last_activity = Arc::new(AtomicU64::new(
             SystemTime::now()
@@ -629,6 +626,7 @@ mod tests {
                 jsonl_dir: "data/archives".to_string(),
             },
             db,
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -641,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_run_cycle_false_when_not_enough_messages() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let (tx, _rx) = mpsc::channel(1);
         let last_activity = Arc::new(AtomicU64::new(0));
         let daemon = SDreamDaemon {
@@ -654,6 +652,7 @@ mod tests {
                 jsonl_dir: "data/archives".to_string(),
             },
             db,
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -666,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_run_cycle_true_when_idle_and_enough_messages() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let sid = db.get_or_create_session().await.unwrap();
         for i in 0..5 {
             db.save_message(sid, "user", &format!("msg {i}"))
@@ -685,6 +684,7 @@ mod tests {
                 jsonl_dir: "data/archives".to_string(),
             },
             db,
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -712,7 +712,7 @@ mod tests {
             .await;
 
         let client = seneschal_core::llm::OpenAiLlmProvider::new(&server.uri(), "test", 256, 0.1);
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let sid = db.get_or_create_session().await.unwrap();
         db.save_message(sid, "user", "Me llamo Daniel.")
             .await
@@ -734,6 +734,7 @@ mod tests {
                 jsonl_dir: jsonl_dir.path().to_str().unwrap().to_string(),
             },
             db: db.clone(),
+            context: ContextFiles::new(db_dir.path()),
             client: Some(Arc::new(client)),
             proactive_tx: tx,
             last_activity,
@@ -741,7 +742,8 @@ mod tests {
 
         daemon.run_cycle().await.unwrap();
 
-        let profile = db.load_user_profile().await.unwrap();
+        let context = ContextFiles::new(db_dir.path());
+        let profile = context.load_user_profile().await.unwrap();
         assert!(
             profile.iter().any(|(k, v, _)| k == "name" && v == "Daniel"),
             "Profile fact must be saved after cycle"
@@ -750,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_executes_single_cycle_and_returns() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let sid = db.get_or_create_session().await.unwrap();
         db.save_message(sid, "user", "Me llamo Daniel.")
             .await
@@ -769,6 +771,7 @@ mod tests {
                 jsonl_dir: jsonl_dir.path().to_str().unwrap().to_string(),
             },
             db: db.clone(),
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -785,7 +788,7 @@ mod tests {
 
     #[tokio::test]
     async fn detect_corrections_saves_immutable_rules() {
-        let (db, _db_dir) = fresh_db().await;
+        let (db, db_dir) = fresh_db().await;
         let sid = db.get_or_create_session().await.unwrap();
         db.save_message(sid, "user", "No, en realidad me llamo Daniel.")
             .await
@@ -804,6 +807,7 @@ mod tests {
                 jsonl_dir: jsonl_dir.path().to_str().unwrap().to_string(),
             },
             db: db.clone(),
+            context: ContextFiles::new(db_dir.path()),
             client: None,
             proactive_tx: tx,
             last_activity,
@@ -811,7 +815,8 @@ mod tests {
 
         daemon.detect_corrections(sid).await.unwrap();
 
-        let rules = db.get_immutable_rules().await.unwrap();
+        let context = ContextFiles::new(db_dir.path());
+        let rules = context.load_immutable_rules().await.unwrap();
         assert!(
             !rules.is_empty(),
             "Correction must be saved as immutable rule"
@@ -819,8 +824,8 @@ mod tests {
         assert!(
             rules
                 .iter()
-                .any(|(k, _v, c)| k.starts_with("correction:") && c == &1.0),
-            "Saved rule must have correction: prefix and confidence 1.0"
+                .all(|(topic, text, c)| !topic.is_empty() && !text.is_empty() && *c == 1.0),
+            "Saved rules must have a topic, text and implicit confidence 1.0"
         );
     }
 }

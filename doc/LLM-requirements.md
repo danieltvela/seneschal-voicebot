@@ -161,7 +161,7 @@ El system prompt se ensambla en orden estricto en `src/pipeline/consolidation.rs
 
 ### 4.1 Base prompt (produccion)
 
-**Fuente:** `seneschal.pro.toml:38-66` (embebido en binario via `src/config.rs:8`). Override: `LLM_SYSTEM_PROMPT`.
+**Fuente:** `SENESCHAL.md` en el directorio de trabajo (leido al arrancar). Si el fichero no existe, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML.
 
 Persona: mayordomo digital "Jarvis" — mezcla de Jarvis (Iron Man) y Alfred (Batman). Profesional, eficiente, leal, humor seco e ironia britanica. Nunca servil.
 
@@ -322,27 +322,28 @@ El resultado raw del agente se devuelve directamente al LLM principal, sin resum
 
 ### 7.1 `[USER PROFILE]`
 
-**Fuente:** `src/profile/mod.rs:20-38` — `build_profile_context()`.
+**Fuente:** `USER_PROFILE.md` en el directorio de trabajo (via `ContextFiles::load_user_profile`).
 
 - Facts con `confidence >= 0.5`.
 - Formato: `key: value\n`.
-- Extraccion: prompt pide JSON array de `{key, value, confidence}`.
+- Extraccion: prompt pide JSON array de `{key, value, confidence}`; se persiste en el Markdown con ese confidence.
 
 ### 7.2 `[MEMORIES]`
 
-**Fuente:** `src/memory/mod.rs:14-26` — `build_memory_context()`.
+**Fuente:** `MEMORIES.md` en el directorio de trabajo (via `ContextFiles::load_active_memories`).
 
 - Max 50 memorias (`MAX_MEMORIES_IN_PROMPT = 50`).
 - Formato: `- {content}\n`.
 - Categorias: `general`, `project`, `preference`, `decision`, `relationship`.
-- Acciones: `add`, `archive`.
+- Acciones: `add`, `archive`; archivar elimina la seccion del fichero.
 
 ### 7.3 `[IMMUTABLE RULES]`
 
-**Fuente:** `src/profile/mod.rs:232-246` — `build_corrections_context()`.
+**Fuente:** `INMUTABLE_RULES.md` en el directorio de trabajo (via `ContextFiles::load_immutable_rules`).
 
 - Detectadas por patrones de correccion del usuario ("no, en realidad", "corrijo", "that's not right", etc.).
 - Formato: `- The user corrected me: {topic} -> {correction_text}\n`.
+- Siempre tienen confianza 1.0.
 
 ### 7.4 Consolidacion (hot path)
 
@@ -362,7 +363,7 @@ Trigger: contexto > 80% de `LLM_CONTEXT_TOKENS`. Pasos:
 Daemon en background:
 - Exporta mensajes a JSONL (rotacion 10 MB / 10.000 lineas).
 - Extrae profile + memories + summary + corrections via el LLM principal.
-- Compacta facts de baja confianza.
+- Persiste profile y memorias en los Markdown; las correcciones van a `INMUTABLE_RULES.md`.
 - Triggers: schedule (3 AM), idle (600 s), interval (3600 s).
 
 ### 7.6 Lo que el LLM debe hacer
@@ -400,7 +401,7 @@ Daemon en background:
 | `llm_history_load_limit` | `LLM_HISTORY_LOAD_LIMIT` | 0 | Max mensajes cargados de DB (0 = ilimitado) |
 | `llm_self_managed` | `LLM_SELF_MANAGED` | false | Seneschal gestiona proceso LLM |
 | `llm_command` | `LLM_COMMAND` | — | Comando para lanzar servidor |
-| `llm_system_prompt` | `LLM_SYSTEM_PROMPT` | *(multilinea espanol)* | Override del base prompt |
+| `llm_system_prompt` | `SENESCHAL.md` (prioridad) / `LLM_SYSTEM_PROMPT` (fallback) | *(multilinea espanol)* | Prompt base cargado desde `SENESCHAL.md` en el directorio actual |
 
 ### 8.2 Tools condicionales
 

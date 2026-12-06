@@ -59,13 +59,15 @@ Each cycle runs sequentially:
 ```
 1. Load last 50 messages
 2. For each user message: detect_corrections()
-3. Save as correction:<topic> facts with confidence 1.0
+3. Save each rule in INMUTABLE_RULES.md (implicit confidence 1.0)
 ```
 
 ### Stage 4 — Profile Compaction
 
 ```
-db.compact_user_profile() → delete low-confidence facts
+Removed: profile facts now live in USER_PROFILE.md and keep their confidence
+in the file. Facts below the 0.5 injection threshold stay on disk but are not
+injected into the prompt.
 ```
 
 ## JSONL Export Format
@@ -115,7 +117,11 @@ async fn export_to_jsonl(
 
 ## FTS5 Database Schema
 
-S-DREAM uses the SQLite FTS5 engine for full-text search over memories and summaries. Key tables (defined in `src/db/database.rs`):
+S-DREAM uses the SQLite FTS5 engine for full-text search over messages. The
+personal context (`USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md`) lives
+in Markdown files instead; the old `user_profile` and `memories` tables are
+kept only as a migration source. Key runtime tables are defined in
+`crates/seneschal-common/src/db/database.rs`:
 
 ### Messages table
 ```sql
@@ -129,8 +135,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 ```
 
-### Memories table
+### Memories table (legacy, migration only)
 ```sql
+-- Legacy: runtime now stores memories in MEMORIES.md.
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key TEXT NOT NULL,

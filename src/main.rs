@@ -51,7 +51,7 @@ use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
 use seneschal_common::tools::{ConversationMode, ConversationModeHandle, ToolRegistry};
-use seneschal_common::{PermissionGate, find_allow_option_id};
+use seneschal_common::{ContextFiles, PermissionGate, find_allow_option_id};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::audio_capture::{AudioCapture, AudioChunk, AudioLevels};
 use seneschal_core::audio::audio_transform::resample_nearest;
@@ -170,6 +170,40 @@ async fn shutdown_signal() {
 /// being assembled; dispatch/fault clears the flag and decay resumes.
 fn should_decay_to_ambient(elapsed_secs: u64, clear_secs: u64, assembling: bool) -> bool {
     elapsed_secs >= clear_secs && !assembling
+}
+
+/// Reload the personal context files before rebuilding the live prompt.
+async fn load_personal_context(
+    context: &ContextFiles,
+) -> Result<(
+    Vec<ProfileFact>,
+    Vec<Memory>,
+    Vec<seneschal_core::profile::Correction>,
+)> {
+    let profile_facts = context
+        .load_user_profile()
+        .await?
+        .into_iter()
+        .map(|(key, value, confidence)| ProfileFact {
+            key,
+            value,
+            confidence,
+        })
+        .collect();
+    let memories = context.load_active_memories().await?;
+    let immutable_rules = context
+        .load_immutable_rules()
+        .await?
+        .into_iter()
+        .map(
+            |(topic, correction_text, confidence)| seneschal_core::profile::Correction {
+                topic,
+                correction_text,
+                confidence,
+            },
+        )
+        .collect();
+    Ok((profile_facts, memories, immutable_rules))
 }
 
 async fn async_main() -> Result<()> {
@@ -957,9 +991,14 @@ async fn async_main() -> Result<()> {
         }
     };
     let session_id = db.get_or_create_session().await?;
-    config.llm_system_prompt = db
-        .ensure_active_system_prompt(session_id, &config.llm_system_prompt)
-        .await?;
+    // The base system prompt is loaded by `Config::from_env()` from
+    // `SENESCHAL.md` in the current working directory. The `system_prompts`
+    // table is retained for older databases but is no longer used at startup.
+    let context = ContextFiles::new(std::env::current_dir()?);
+    let migration = context.initialize(&db).await?;
+    if !migration.created_files.is_empty() {
+        info!(target: "context", files = ?migration.created_files, "Created personal context files");
+    }
     let (summary, history) = db
         .get_session_context(session_id, config.llm_history_load_limit)
         .await?;
@@ -970,7 +1009,7 @@ async fn async_main() -> Result<()> {
         if summary.is_some() { "yes" } else { "no" }
     );
 
-    let profile_facts: Vec<ProfileFact> = db
+    let profile_facts: Vec<ProfileFact> = context
         .load_user_profile()
         .await?
         .into_iter()
@@ -984,7 +1023,7 @@ async fn async_main() -> Result<()> {
         info!(target: "profile", "Loaded {} user profile facts", profile_facts.len());
     }
 
-    let memories: Vec<Memory> = db.load_active_memories().await?;
+    let memories: Vec<Memory> = context.load_active_memories().await?;
     if !memories.is_empty() {
         info!(target: "memory", "Loaded {} persistent memories", memories.len());
     }
@@ -1001,8 +1040,8 @@ async fn async_main() -> Result<()> {
     let tools = Arc::new(std::sync::Mutex::new(tool_registry));
 
     // ── LLM session ───────────────────────────────────────────────────────────
-    let immutable_rules: Vec<seneschal_core::profile::Correction> = db
-        .get_immutable_rules()
+    let immutable_rules: Vec<seneschal_core::profile::Correction> = context
+        .load_immutable_rules()
         .await?
         .into_iter()
         .map(
@@ -1931,6 +1970,7 @@ async fn async_main() -> Result<()> {
         let already_notified_c = Arc::clone(&l1_saturation_notified);
         let prompt_build_c = Arc::clone(&prompt_build_state);
         let hot_settings_c = Arc::clone(&hot_settings);
+        let context_c = context.clone();
         tokio::spawn(async move {
             consolidation_task(
                 events_c,
@@ -1941,6 +1981,7 @@ async fn async_main() -> Result<()> {
                 prompt_build_c,
                 background_c,
                 db_c,
+                context_c,
                 session_id,
                 context_tokens,
                 keep_turns,
@@ -2091,6 +2132,7 @@ async fn async_main() -> Result<()> {
             run_consolidation_cycle(
                 background_client.as_ref(),
                 &db,
+                &context,
                 session_id,
                 &llm_session,
                 &prompt_build_state,
@@ -2708,6 +2750,15 @@ async fn async_main() -> Result<()> {
                                     // The voice prompt's tool section always
                                     // reflects the VOICE registry.
                                     let tool_sec = tools.lock().unwrap().system_prompt_section();
+                                    let (profile_facts, memories, immutable_rules) =
+                                        load_personal_context(&context).await.unwrap_or_else(|error| {
+                                            warn!(target: "pipeline", "Failed to reload personal context: {error}");
+                                            (
+                                                profile_facts.clone(),
+                                                memories.clone(),
+                                                immutable_rules.clone(),
+                                            )
+                                        });
                                     let new_sys_prompt = build_system_prompt(
                                         &config.llm_system_prompt,
                                         config.primary_wake_word(),
@@ -2751,6 +2802,15 @@ async fn async_main() -> Result<()> {
                                     // The voice prompt's tool section always
                                     // reflects the VOICE registry.
                                     let tool_sec = tools.lock().unwrap().system_prompt_section();
+                                    let (profile_facts, memories, immutable_rules) =
+                                        load_personal_context(&context).await.unwrap_or_else(|error| {
+                                            warn!(target: "pipeline", "Failed to reload personal context: {error}");
+                                            (
+                                                profile_facts.clone(),
+                                                memories.clone(),
+                                                immutable_rules.clone(),
+                                            )
+                                        });
                                     let new_sys_prompt = build_system_prompt(
                                         &config.llm_system_prompt,
                                         config.primary_wake_word(),
@@ -2893,6 +2953,8 @@ async fn async_main() -> Result<()> {
                 // rebuilt without dropping conversation history.
                 config.language = hot.language;
                 config.wake_word = hot.wake_word;
+                let (profile_facts, memories, immutable_rules) =
+                    load_personal_context(&context).await?;
                 let new_system_prompt = build_system_prompt(
                     &config.llm_system_prompt,
                     config.primary_wake_word(),
@@ -2975,6 +3037,8 @@ async fn run_dream_mode(config: &Config) -> Result<()> {
     info!(target: "seneschal", "S-DREAM standalone mode");
 
     let db = Database::new(&config.db_path).await?;
+    let context = ContextFiles::new(std::env::current_dir()?);
+    context.initialize(&db).await?;
 
     let llm_client = seneschal_core::llm::create_provider(config)?;
 
@@ -2993,6 +3057,7 @@ async fn run_dream_mode(config: &Config) -> Result<()> {
     SDreamDaemon {
         config: dream_config,
         db,
+        context,
         client: Some(llm_client),
         proactive_tx,
         last_activity,

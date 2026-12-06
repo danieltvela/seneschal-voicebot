@@ -1588,6 +1588,10 @@ llm_system_prompt = """${_system_prompt}"""
 
 CONFIGEOF
 
+    # Base prompt source of truth: SENESCHAL.md in the working directory.
+    # The TOML llm_system_prompt above remains as a legacy fallback.
+    printf '%s\n' "$_system_prompt" > "$SENESCHAL_HOME/SENESCHAL.md"
+
     # Append agents section to TOML config
     if [ "$_AGENT_COUNT" -gt 0 ]; then
         {

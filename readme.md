@@ -406,15 +406,15 @@ There are two consolidation modes:
 
 **Active (mid-conversation):** Triggered when the context threshold is reached after a turn.
 1. Seneschal announces it needs a few minutes to reorganize its memory
-2. **Extract profile facts** - Structured facts (name, city, preferences) are extracted and persisted in the `user_profile` DB table
-3. **Extract memories** - Free-form persistent notes (projects, decisions, technical context) are extracted into the `memories` DB table
+2. **Extract profile facts** - Structured facts (name, city, preferences) are extracted and persisted in `USER_PROFILE.md`
+3. **Extract memories** - Free-form persistent notes (projects, decisions, technical context) are extracted into `MEMORIES.md`
 4. **Summarize** - Old conversation turns are summarized into a compact text
-5. **Rebuild system prompt** - The system prompt is rebuilt with updated `[USER PROFILE]`, `[MEMORIES]`, and `[CONVERSATION SUMMARY]` sections
+5. **Rebuild system prompt** - The system prompt is rebuilt with updated `[USER PROFILE]`, `[IMMUTABLE RULES]`, `[MEMORIES]`, and `[CONVERSATION SUMMARY]` sections
 6. **Announce back online** - Seneschal announces it is available again and tells the user the current time
 
 **Silent (idle):** Triggered when the user has not spoken for `LLM_IDLE_CONSOLIDATION_SECS` (default 1800). Uses `LLM_IDLE_MIN_CONTEXT_PCT` (default 50%) as its threshold - lower than the hard limit - so the context is kept well below `LLM_CONSOLIDATION_THRESHOLD_PCT` while the user is away. Runs transparently, without any voice announcements.
 
-Memories and profile facts persist across sessions via SQLite. On startup, they are loaded and injected into the system prompt so the LLM has full context from previous conversations.
+Memories, profile facts and immutable rules persist across sessions in Markdown files in the working directory (`MEMORIES.md`, `USER_PROFILE.md`, `INMUTABLE_RULES.md`). On startup, they are loaded and injected into the system prompt so the LLM has full context from previous conversations. These files contain personal data and are git-ignored.
 
 ---
 
@@ -442,7 +442,7 @@ Most configuration is done via environment variables (or `.env` file):
 | `LLM_SELF_MANAGED` | `0` | If `1`, seneschal launches and supervises the LLM server process automatically. Requires `LLM_COMMAND`. On crash, restarts up to 3 times before logging a fatal error. |
 | `LLM_COMMAND` | - | Full shell command to launch the LLM server. Required when `LLM_SELF_MANAGED=1`. |
 | `LLM_MODEL` | `local-model` | Model name or path |
-| `LLM_SYSTEM_PROMPT` | - | System prompt for the LLM |
+| `LLM_SYSTEM_PROMPT` | - | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory |
 | `LLM_MAX_TOKENS` | `400` | Max response tokens |
 | `LLM_TEMPERATURE` | `0.3` | Sampling temperature |
 | `LLM_CONTEXT_TOKENS` | `8192` | Context window size in tokens. Set to match your model's context length. |

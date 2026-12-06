@@ -46,7 +46,7 @@ Microphone → VAD → AudioBuffer → Whisper STT → mlx-lm/oMLX LLM → Sente
 - **Tool use**: XML-based tool calls (`<tool_name>...</tool_name>`) plus multi-tool loop; built-in tools: `current_time`, `take_screenshot`, `read_clipboard`, `set_clipboard`, `open_app`, `run_shell`, `read_file`, `web_search`, `set_conversation_mode`, `mcp_tool` (dynamic MCP server proxy), `run_agent` (subprocess + ACP delegation)
 - **Agent delegation**: `run_agent` (sync) and `run_agent_async` (background + proactive announce) via stdin/stdout subprocess; any CLI agent; proactive channel in VAD loop
 - **Context summarization**: auto-triggers when context exceeds configurable threshold (default 90%, `LLM_CONSOLIDATION_THRESHOLD_PCT`); keeps last N turns verbatim; idle consolidation after inactivity (`LLM_IDLE_CONSOLIDATION_SECS`, default 30 min); summary persisted in DB and restored on restart
-- **User profile**: background LLM extraction of user facts after every turn; stored in `user_profile` SQLite table; injected into system prompt on startup
+- **User profile**: background LLM extraction of user facts after every turn; stored in `USER_PROFILE.md` in the working directory; injected into system prompt on startup
 - **Startup greeting**: bot speaks first on process launch — greets by name if known, asks for it otherwise
 - **Kokoro TTS**: high-quality ONNX-based TTS via `kokorox` crate (24 kHz); selectable via `TTS_PROVIDER`; AVSpeechSynthesizer is the macOS default
 - **Background inference overlap**: `maybe_summarize` and `extract_facts` launch while the last TTS sentence is still playing
@@ -198,7 +198,8 @@ This is a fire-and-read pattern — no JSON protocol, no shared state, no persis
 | EYES | `src/eyes.rs` | Periodic screen capture + secondary vision LLM for proactive notifications |
 | Control API | `src/control/` | HTTP + SSE: `/control/state`, `/control/events`, `/control/mute`, `/control/barge_in`, `/control/input`, `/control/history` |
 | Profile | `src/profile/mod.rs` | User fact extraction, JSON parsing, context builder |
-| Database | `src/db/database.rs` | SQLite: sessions, messages, summary, user_profile |
+| Database | `src/db/database.rs` | SQLite: sessions, messages, summary (legacy: user_profile, memories) |
+| Personal context | `crates/seneschal-common/src/context_files.rs` | Markdown files: `USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md` in the working directory |
 | Config | `src/config.rs` | Environment-based configuration |
 | Main loop | `src/main.rs` | VAD loop + barge-in + pipeline + summarization + profile |
 
@@ -215,7 +216,7 @@ This is a fire-and-read pattern — no JSON protocol, no shared state, no persis
 | `LLM_URL` | `http://localhost:8000` | LLM server base URL. mlx-lm default: port 8000; oMLX default: port 8001 |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>` on all `/v1/chat/completions` calls. Leave unset for local servers that require no auth |
 | `LLM_MODEL` | `qwen3.8-27b` | Model name sent in API requests |
-| `LLM_SYSTEM_PROMPT` | — | System prompt for the LLM |
+| `LLM_SYSTEM_PROMPT` | — | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory |
 | `LLM_MAX_TOKENS` | `1024` | Max generation tokens per response |
 | `LLM_TEMPERATURE` | `0.7` | LLM sampling temperature |
 | `LLM_TOP_P` | `0.8` | Sampling top-p (nucleus sampling threshold) |
@@ -752,16 +753,19 @@ Triggered automatically at the end of each pipeline turn, after the assistant re
 - Keys are normalized to `lowercase_underscores`; markdown code fences stripped before parsing
 - Standard key names suggested in prompt: `name`, `age`, `city`, `job`, `hobby_N`, `skill`, `communication_style`, `personality_trait`, etc.
 
-**Storage** (`user_profile` table):
-```sql
-CREATE TABLE user_profile (
-    key        TEXT PRIMARY KEY,
-    value      TEXT NOT NULL,
-    confidence REAL NOT NULL DEFAULT 1.0,
-    updated_at TEXT NOT NULL
-);
--- Upsert: only overwrites if new confidence is strictly higher
+**Storage** (`USER_PROFILE.md` in the working directory):
+```markdown
+# User Profile
+
+## name
+<!-- confidence: 0.95 -->
+Daniel
 ```
+
+- One `## key` section per fact.
+- Upsert: only overwrites if the new confidence is strictly higher.
+- Corrections (`correction:%`) are stored separately in `INMUTABLE_RULES.md`.
+- The legacy SQLite table remains only as a migration source and for `db-inspect`.
 
 **Injection** — on startup, facts with `confidence >= 0.5` are formatted and prepended to the system prompt:
 ```
@@ -773,7 +777,7 @@ hobby_1: Rust
 communication_style: direct, technical
 ```
 
-**Privacy:** all data stays local in SQLite. Nothing leaves the machine.
+**Privacy:** all data stays local in Markdown files. Nothing leaves the machine.
 
 ---
 
@@ -791,11 +795,11 @@ These are the features that transform the seneschal from a conversational assist
 
 **This costs zero code.** It is the single highest-leverage change available and can be done today. Everything else builds on top of a character that feels real.
 
-**Implementation:** Set `LLM_SYSTEM_PROMPT` in `.env` to the character document below. Butler's identity evolves as the `user_profile` table grows — facts extracted from conversation feed back into the character's knowledge of the user.
+**Implementation:** Create `SENESCHAL.md` in the working directory with the character document below. Butler's identity evolves as `USER_PROFILE.md` grows — facts extracted from conversation feed back into the character's knowledge of the user.
 
 #### Jarvis system prompt
 
-Copy this into `LLM_SYSTEM_PROMPT` in `.env` and adjust the personal details to match your reality:
+Copy this into `SENESCHAL.md` and adjust the personal details to match your reality:
 
 ```
 Eres Jarvis, el asistente personal de inteligencia artificial.
@@ -846,7 +850,7 @@ lo dices y delegas, informando al usuario del resultado cuando esté listo.
 No eres un modelo de lenguaje genérico. Eres Jarvis. Actúa en consecuencia.
 ```
 
-This prompt is a starting point. It should be refined over time as Jarvis learns more about the user through the `user_profile` system. The `[USER PROFILE]` block injected automatically by the profile module will complement and personalise it further.
+This prompt is a starting point. It should be refined over time as Jarvis learns more about the user through `USER_PROFILE.md`. The `[USER PROFILE]` block injected automatically by the profile module will complement and personalise it further.
 
 ---
 
@@ -960,7 +964,7 @@ enum ProactiveEvent {
 
 ### Pillar E: Episodic memory — Remembering events, not just facts
 
-**The problem:** The current `user_profile` stores static facts (name, city, job). But Jarvis remembers *events*:
+**The problem:** The current `USER_PROFILE.md` stores static facts (name, city, job). But Jarvis remembers *events*:
 
 ```
 "La semana pasada resolvimos juntos un bug de lifetime en Rust"
@@ -1364,7 +1368,7 @@ WAKE_WORD                 wake word(s), comma-separated, to respond in ambient m
 | Persistent conversation history | ✅ Done | SQLite, restored on startup |
 | Tool use (XML-based calling) | ✅ Done | XML markers; multi-tool loop; 10+ built-in tools |
 | Context summarization | ✅ Done | Configurable threshold (default 90%); idle consolidation; persisted in DB |
-| User profile extraction + injection | ✅ Done | Background LLM; `user_profile` table |
+| User profile extraction + injection | ✅ Done | Background LLM; `USER_PROFILE.md` / `INMUTABLE_RULES.md` |
 | Startup greeting | ✅ Done | Bot speaks first on launch; uses name if known |
 | AVSpeech TTS | ✅ Done | Native macOS AVSpeechSynthesizer; `--features avspeech` |
 | Kokoro TTS | ✅ Done | ONNX, 24 kHz, `--features kokoro`, selectable via `TTS_PROVIDER` |
@@ -1384,7 +1388,7 @@ WAKE_WORD                 wake word(s), comma-separated, to respond in ambient m
 
 | Pillar | Status | Quick description |
 |--------|--------|-------------------|
-| A — Character system prompt | ✅ Done | `LLM_SYSTEM_PROMPT` env var + Jarvis prompt in `.env` |
+| A — Character system prompt | ✅ Done | `SENESCHAL.md` in the working directory (`LLM_SYSTEM_PROMPT` legacy fallback) |
 | B — Eyes (situational awareness) | 🔶 Partial | `take_screenshot` + vision done; system state injection done; calendar/FSEvents → agent-side |
 | C — Arms (computer agency) | ✅ Done | Voice-layer tools: `run_shell`, `read_file`, `open_app`, `web_search`, `mcp_tool`; delegation bridge via `run_agent` |
 | D — Voice of its own (proactive) | ✅ Done | Startup greeting + inference daemon + EYES visual awareness; proactive speech from agent results & ACP questions |

@@ -8,6 +8,11 @@
 .env.local
 .env.*.local
 
+# Personal context (generated/edited at runtime, contains personal data)
+USER_PROFILE.md
+INMUTABLE_RULES.md
+MEMORIES.md
+
 # Database and runtime data
 data/seneschal.db
 data/speaker.emb
@@ -71,3 +76,6 @@ npm-debug.log
 
 # EOT evidence: real recordings stay outside git (private immutable store).
 /eot-corpus/
+
+# Seneschal user data
+SENESCHAL.md

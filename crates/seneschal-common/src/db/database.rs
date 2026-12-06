@@ -535,10 +535,14 @@ impl Database {
 
     /// Ensure a system prompt is active for the current session.
     ///
+    /// Deprecated for runtime use: the daemon now loads its base prompt from
+    /// `SENESCHAL.md` in the working directory, and this helper is kept only
+    /// for legacy databases and tests.
+    ///
     /// Returns the currently active prompt if one exists. Otherwise, reuses the
     /// most recent prompt stored for `session_id` and activates it. If no prompt
-    /// exists for the session, inserts `fallback_content` (typically the value
-    /// from `LLM_SYSTEM_PROMPT`) for this session, activates it, and returns it.
+    /// exists for the session, inserts `fallback_content` (typically the prompt
+    /// loaded from `SENESCHAL.md`) for this session, activates it, and returns it.
     pub async fn ensure_active_system_prompt(
         &self,
         session_id: Uuid,

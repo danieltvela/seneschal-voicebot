@@ -16,7 +16,8 @@
 | `src/tts/` | `avspeech.rs` (macOS AVSpeech), `sentence.rs` (boundary splitting), `kokoro.rs` (ONNX), `openai/` (OpenAI-compatible TTS; Qwen3-TTS via vLLM-Omni, issue #16) | 🟢 SALVAR | [ARCHITECTURE.md](ARCHITECTURE.md), [tts-openai.md](tts-openai.md) |
 | `src/pipeline/` | Pipeline orchestration with FSM | 🟢 SALVAR | [MAIN_PROCESS.md](MAIN_PROCESS.md), [PROCESS_ARCHITECTURE.md](PROCESS_ARCHITECTURE.md) |
 | `src/config.rs` | Environment-based config | 🟢 SALVAR (dividir) | [env-vars.md](env-vars.md), [config.md](config.md) |
-| `src/db/` | SQLite persistence: sessions, messages, user_profile, memories, FTS5 | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md) |
+| `src/db/` | SQLite persistence: sessions, messages, summary, FTS5 (legacy profile/memories) | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md), [context-files.md](context-files.md) |
+| `crates/seneschal-common/src/context_files.rs` | Markdown personal context: `USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md` | 🟢 SALVAR | [context-files.md](context-files.md) |
 | `src/memory/` | Extract persistent notes from conversation, archive outdated | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md) |
 | `src/profile/` | User profile facts extraction | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md) |
 | `src/dream/` | S-DREAM cold-path memory consolidation daemon | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md) |

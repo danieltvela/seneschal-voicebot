@@ -22,7 +22,8 @@ async_main()
   │   MCP tools [if mcp_command configured])
   ├─ ACP pre-warm (optional — spawns Hermes agent, runs session/new handshake)
   ├─ MCP server init (optional — spawns, discovers tool definitions, registers McpToolProxy)
-  ├─ Init DB (SQLite) — load session, history, profile facts, memories
+  ├─ Init DB (SQLite) — load session, history, summary
+  ├─ Load personal context files — profile facts, immutable rules, memories
   ├─ Build system prompt (base + [USER PROFILE] + [MEMORIES] + tools)
   ├─ Init LLM session (LlmSession::from_history)
   │     same history slice is later seeded into the TUI (hard-capped at 100)
@@ -259,12 +260,16 @@ Idle consolidation also runs periodically when:
 ```
 DB (SQLite)
   ├─ sessions     — session id, summary text, cutoff message id
-  ├─ messages     — all user/assistant turns
-  ├─ user_profile — key/value/confidence facts extracted from conversation
-  └─ memories     — free-form persistent notes
+  └─ messages     — all user/assistant turns
+
+Working directory (Markdown, personal data)
+  ├─ USER_PROFILE.md     — key/value/confidence facts extracted from conversation
+  ├─ INMUTABLE_RULES.md  — corrections the assistant must always follow
+  └─ MEMORIES.md         — free-form persistent notes
 
 On startup:
-  DB → load history, summary, profile, memories
+  DB → load history, summary
+  Markdown files → profile, rules, memories
      → build_system_prompt() → LlmSession
      → TUI seed_history(history)  # visual rehydration; cap 100 messages
        + optional "Session restored (N messages)" system line
@@ -273,7 +278,8 @@ After each turn:
   persist user transcript + assistant response → DB
 
 After consolidation:
-  persist summary + pruned history + new memories + updated profile → DB
+  persist summary + pruned history → DB
+  update USER_PROFILE.md, INMUTABLE_RULES.md and MEMORIES.md
 ```
 
 ---

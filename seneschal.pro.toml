@@ -87,6 +87,8 @@ llm_url = "http://tesla.tail4c7b1f.ts.net:8005"
 llm_api_key = ""
 llm_model = "tesla-model"
 llm_max_tokens = 4000
+# Base prompt source of truth: SENESCHAL.md in the working directory.
+# This TOML value is only a legacy fallback when that file is absent.
 llm_system_prompt = """Eres el mayordomo digital de Daniel.
 
 IDENTIDAD

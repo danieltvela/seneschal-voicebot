@@ -12,6 +12,7 @@ pub mod acp_writer;
 pub mod audio;
 pub mod classifier;
 pub mod config;
+pub mod context_files;
 pub mod control_broadcast;
 pub mod db;
 pub mod events;
@@ -24,6 +25,7 @@ pub mod tools;
 pub mod tui_events;
 
 pub use audio::TtsAudioPacket;
+pub use context_files::{ContextFiles, MigrationReport};
 pub use control_broadcast::{ControlBroadcast, ControlEvent};
 pub use stt_telemetry::{PartialShadowReport, PartialTranscript};
 

@@ -282,8 +282,10 @@ commands. Broadcasts events through `ControlBroadcast`.
 
 File: `src/db/`
 
-SQLite persistence via `sqlx`. Stores sessions, messages, user profile facts,
-and memories. Migration-first schema in `src/db/migrations/`.
+SQLite persistence via `sqlx`. Stores sessions, messages and summaries. Personal
+profile facts, immutable rules and memories live in Markdown files in the
+working directory (`USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md`).
+Migration-first schema in `src/db/migrations/`.
 
 ## Module Map
 
@@ -299,7 +301,7 @@ and memories. Migration-first schema in `src/db/migrations/`.
 | `src/tts/` | TtsEngine (avspeech, kokoro), SentenceSplitter |
 | `src/tools/` | Tool implementations and registry |
 | `src/agents/` | ACP protocol for agent delegation |
-| `src/db/` | SQLite database layer (sessions, messages, profile, memories) |
+| `src/db/` | SQLite database layer (sessions, messages, summary; legacy profile/memories) |
 | `src/memory/` | Memory extraction from conversation |
 | `src/profile/` | User profile fact extraction |
 | `src/daemon.rs` | InferenceDaemon background loop |

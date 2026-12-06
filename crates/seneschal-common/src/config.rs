@@ -1,11 +1,16 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::env;
-use std::path::PathBuf;
-use tracing::warn;
+use std::path::{Path, PathBuf};
+use tracing::{info, warn};
 
 /// Embedded default configuration. Keep `seneschal.pro.toml` in sync with this constant.
 const DEFAULT_CONFIG_TOML: &str = include_str!("../../../seneschal.pro.toml");
+
+/// Base LLM system prompt file, resolved relative to the process working
+/// directory. When present it wins over `LLM_SYSTEM_PROMPT` and the TOML
+/// `llm_system_prompt` value.
+const SYSTEM_PROMPT_FILE: &str = "SENESCHAL.md";
 
 // ── Shared config sub-structs (moved from agents::config and mcp::config) ──────
 
@@ -754,15 +759,72 @@ pub fn parse_wake_words(raw: &str) -> Vec<String> {
     words
 }
 
+/// Normalize a prompt file read from disk: strip a UTF-8 BOM and convert CRLF
+/// (and bare CR) line endings to LF so the LLM receives a clean prompt.
+fn normalize_system_prompt(raw: &str) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let mut config = Self::load_defaults()?;
         config.apply_env_overrides()?;
+        config.apply_system_prompt_file()?;
         if config.wake_word.is_empty() {
             warn!("wake_word is empty; defaulting to 'seneschal'");
             config.wake_word = "seneschal".to_string();
         }
         Ok(config)
+    }
+
+    /// Load the base prompt from `SENESCHAL.md` in the current working directory.
+    ///
+    /// The file is the authoritative prompt source: when it exists it replaces
+    /// any value coming from `LLM_SYSTEM_PROMPT` or the TOML config. Missing
+    /// files are non-fatal (legacy deployments fall back to the previous
+    /// sources) but unreadable or empty files abort startup.
+    fn apply_system_prompt_file(&mut self) -> Result<()> {
+        let cwd = std::env::current_dir().context("Failed to resolve current directory")?;
+        self.apply_system_prompt_file_from(&cwd.join(SYSTEM_PROMPT_FILE))
+    }
+
+    fn apply_system_prompt_file_from(&mut self, path: &Path) -> Result<()> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                let content = normalize_system_prompt(&raw);
+                if content.trim().is_empty() {
+                    anyhow::bail!(
+                        "System prompt file {} is empty; refusing to start with a blank prompt",
+                        path.display()
+                    );
+                }
+                self.llm_system_prompt = content;
+                info!(
+                    target: "config",
+                    path = %path.display(),
+                    bytes = self.llm_system_prompt.len(),
+                    "Loaded LLM system prompt from file"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!(
+                    target: "config",
+                    path = %path.display(),
+                    "{} not found; falling back to LLM_SYSTEM_PROMPT/TOML prompt",
+                    SYSTEM_PROMPT_FILE
+                );
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read system prompt file {} (expected UTF-8)",
+                        path.display()
+                    )
+                });
+            }
+        }
+        Ok(())
     }
 
     fn load_defaults() -> Result<Self> {
@@ -1504,6 +1566,51 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_prompt_file_present_wins_over_existing_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SENESCHAL.md");
+        std::fs::write(&path, "# Rol\nSaludos\n\n").unwrap();
+
+        let mut config = Config::embedded_defaults();
+        config.llm_system_prompt = "old prompt".to_string();
+        config.apply_system_prompt_file_from(&path).unwrap();
+
+        assert_eq!(config.llm_system_prompt, "# Rol\nSaludos\n\n");
+    }
+
+    #[test]
+    fn missing_system_prompt_file_keeps_existing_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SENESCHAL.md");
+
+        let mut config = Config::embedded_defaults();
+        config.llm_system_prompt = "old prompt".to_string();
+        config.apply_system_prompt_file_from(&path).unwrap();
+
+        assert_eq!(config.llm_system_prompt, "old prompt");
+    }
+
+    #[test]
+    fn empty_system_prompt_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SENESCHAL.md");
+        std::fs::write(&path, "  \n").unwrap();
+
+        let mut config = Config::embedded_defaults();
+        let err = config.apply_system_prompt_file_from(&path).unwrap_err();
+
+        assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn system_prompt_file_normalizes_crlf_and_bom() {
+        assert_eq!(
+            normalize_system_prompt("\u{feff}# Rol\r\nHola\r"),
+            "# Rol\nHola\n"
+        );
+    }
 
     #[test]
     fn tts_provider_defaults_to_the_platform_backend() {
