@@ -593,17 +593,16 @@ async fn async_main() -> Result<()> {
     };
 
     // ── Search provider (fast path) ───────────────────────────────────────────
-    // DISABLED (temp)
-    // if let Some(provider) = seneschal_search::from_config(&config) {
-    //     let provider = Arc::from(provider);
-    //     tool_registry.register(QuickSearchTool::new(Arc::clone(&provider)));
-    //     info!(target: "seneschal", "quick_search tool enabled (provider={})", provider.name());
-    //
-    //     if let Some(agent) = agent_registry.agents.first() {
-    //         tool_registry.register(DeepResearchTool::new(agent.clone(), shared_history.clone()));
-    //         info!(target: "seneschal", "deep_research tool enabled (agent={})", agent.name);
-    //     }
-    // }
+    // Búsqueda web directa para el modelo de voz: `quick_search` usa el
+    // provider configurado (Tavily en este host) y responde en ~1-3 s. El
+    // trabajo pesado o multi-paso sigue yendo por `run_deep_task`.
+    if let Some(provider) = seneschal_search::from_config(&config) {
+        let provider: Arc<dyn seneschal_search::SearchProvider> = Arc::from(provider);
+        tool_registry.register(seneschal_tools_core::QuickSearchTool::new(Arc::clone(
+            &provider,
+        )));
+        info!(target: "seneschal", "quick_search tool enabled (provider={})", provider.name());
+    }
 
     for agent in &agent_registry.agents {
         info!(target: "seneschal", "Agent '{}' enabled (mode={})", agent.name, agent.mode);

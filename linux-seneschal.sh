@@ -8,9 +8,10 @@
 #     sirve "gemma4" en :8007 con TP=2 (las dos GPU). El STT ocupa la GPU
 #     primaria y el TTS la secundaria, dentro de la VRAM que el LLM deja libre
 #     (GEMMA4_GPU_MEMORY_UTILIZATION=0.85 por GPU).
-#   - STT: provider `openai` contra un servicio remoto OpenAI-compatible. Se
-#     prefiere nemotron-asr (NeMo-Speech.cpp, Nemotron 3.5 ASR, :8026; issue #21)
-#     y se cae a seneschal-asr (vLLM Qwen3-ASR, :8024) si el primero no responde.
+#   - STT: Parakeet TDT 0.6B v3 ONNX LOCAL (feature `parakeet`, parakeet-rs
+#     0.3.5): Silero VAD + ONNX Runtime, sin servicio externo. El modelo v3 es
+#     multilingüe (25 idiomas europeos, español incluido) y autodetecta el
+#     idioma. Alternativa remota: nemotron-asr (:8026) vía STT_PROVIDER=nemotron.
 #   - TTS: provider `openai` contra magpie-tts (NeMo-Speech.cpp, Magpie, :8025;
 #     issue #20); si no responde, Kokoro local (ONNX + espeak-ng embebido).
 #
@@ -124,9 +125,9 @@ fi
 
 # --- LLM
 # Perfil `nvidia` de docker/docker-compose.yml: Gemma 4 31B NVFP4 en TP=2
-# (las dos GPU) servido como "gemma4" en :8007. nemotron-asr (STT) comparte
-# la GPU primaria y magpie-tts (TTS) la secundaria, así que el LLM reserva
-# solo el 85 % de cada tarjeta (GEMMA4_GPU_MEMORY_UTILIZATION=0.85).
+# (las dos GPU) servido como "gemma4" en :8007. magpie-tts (TTS) comparte
+# la GPU secundaria; el STT (Parakeet) corre en CPU salvo SENECHAL_CUDA=1.
+# El LLM reserva el 85 % de cada tarjeta (GEMMA4_GPU_MEMORY_UTILIZATION=0.85).
 export LLM_MODEL="${LLM_MODEL:-tesla-model}"
 export LLM_URL="${LLM_URL:-http://127.0.0.1:8005}"
 if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${LLM_URL}/v1/models" >/dev/null 2>&1; then
@@ -139,34 +140,39 @@ fi
 ## Remove speaker verification
 export SPEAKER_ENABLED=0 
 
-# ── Voz (STT + TTS) — DOS servicios NeMo independientes ──────────────────────
-#   STT: nemotron-asr (:8026) -> NVIDIA Nemotron 3.5 ASR vía NeMo-Speech.cpp
-#   TTS: magpie-tts    (:8025) -> NVIDIA Magpie TTS vía NeMo-Speech.cpp
-# El STT usa el WebSocket realtime del proveedor: VAD-driven endpointing y
-# parciales/finales ocurren en el servicio. Si no responde, el proveedor
-# reconecta; no hay fallback a Qwen3-ASR (no implementa este protocolo).
-# En Linux no existe AVSpeechSynthesizer: si el .env hereda TTS_PROVIDER=avspeech
-# el binario abortaría al arrancar, así que siempre lo sobreescribimos aquí.
+# ── STT: Parakeet TDT 0.6B v3 (local, ONNX) ──────────────────────────────────
+# Proveedor legacy de seneschal-core seleccionado por STT_PROVIDER=parakeet:
+# Silero VAD local + parakeet-rs 0.3.5 sobre ONNX Runtime. No hay servicio
+# externo ni endpointing remoto: el VAD local cierra cada utterance y se hace
+# una transcripción por segmento. El modelo v3 autodetecta idioma entre 25
+# lenguas europeas (español incluido), así que STT_LANGUAGE no lo condiciona.
 #
-# STT_PROVIDER es configuración legacy: el ejecutable ya no la usa para
-# seleccionar Whisper/Parakeet/OpenAI.
+# El .env fija STT_PROVIDER=nemotron; aquí lo sobreescribimos para que el
+# binario cargue Parakeet. Es obligatorio exportar también PARAKEET_MODEL_DIR.
+export STT_PROVIDER=parakeet
+PARAKEET_MODEL_DIR="${PARAKEET_MODEL_DIR:-$SCRIPT_DIR/models/parakeet-tdt-0.6b-v3-onnx}"
+export PARAKEET_MODEL_DIR
+export STT_LANGUAGE="${STT_LANGUAGE:-es}"
 
-# ── STT: Nemotron 3.5 ASR (nemotron-asr, :8026) ──────────────────────────────
-STT_SERVICE_URL="${STT_URL:-http://localhost:8026}"
-export STT_URL="$STT_SERVICE_URL"
-export STT_MODEL="${STT_MODEL:-nemotron-3.5}"
-export STT_TIMEOUT_MS="${STT_TIMEOUT_MS:-15000}"
-export STT_LANGUAGE=es
-if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${STT_SERVICE_URL}/ready" >/dev/null 2>&1; then
-    echo "STT: Nemotron 3.5 ASR en ${STT_URL} (${STT_MODEL})"
-else
-    # Arrancamos igualmente: el proveedor reconecta y el fallo se ve como
-    # error de red por sesión, no como crash de configuración.
-    echo "STT: nemotron-asr no responde en ${STT_SERVICE_URL}; se reintentará en el runtime" >&2
-    echo "STT: revisa 'docker compose --profile nvidia logs nemotron-asr' (si aborta" >&2
-    echo "     con 'VAD model file does not exist', falta el GGUF del Silero VAD:" >&2
-    echo "     ejecuta docker/nemotron-asr/download-weights.sh)" >&2
+# parakeet-rs 0.3.5 exige estos ficheros dentro de PARAKEET_MODEL_DIR.
+parakeet_missing=()
+for f in encoder-model.onnx encoder-model.onnx.data decoder_joint-model.onnx vocab.txt; do
+    [[ -f "$PARAKEET_MODEL_DIR/$f" ]] || parakeet_missing+=("$f")
+done
+if (( ${#parakeet_missing[@]} > 0 )); then
+    echo "STT: faltan ficheros del modelo Parakeet en $PARAKEET_MODEL_DIR:" >&2
+    printf '  - %s\n' "${parakeet_missing[@]}" >&2
+    echo >&2
+    echo "Descárgalos (ONNX de istupakov/parakeet-tdt-0.6b-v3-onnx):" >&2
+    echo "  mkdir -p \"$PARAKEET_MODEL_DIR\"" >&2
+    for f in "${parakeet_missing[@]}"; do
+        echo "  curl -L -o \"$PARAKEET_MODEL_DIR/$f\" \\" >&2
+        echo "    https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/$f" >&2
+    done
+    echo "  # o ejecuta ./install.sh, que instala el modelo y el VAD" >&2
+    exit 1
 fi
+echo "STT: Parakeet TDT 0.6B v3 (local, ONNX) en ${PARAKEET_MODEL_DIR}"
 
 # ── TTS: Magpie (servicio TTS independiente) ─────────────────────────────────
 OPENAI_TTS_URL="${OPENAI_TTS_URL:-http://localhost:8025}"
