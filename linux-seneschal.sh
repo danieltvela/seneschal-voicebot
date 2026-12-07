@@ -12,8 +12,8 @@
 #     0.3.5): Silero VAD + ONNX Runtime, sin servicio externo. El modelo v3 es
 #     multilingüe (25 idiomas europeos, español incluido) y autodetecta el
 #     idioma. Alternativa remota: nemotron-asr (:8026) vía STT_PROVIDER=nemotron.
-#   - TTS: provider `openai` contra magpie-tts (NeMo-Speech.cpp, Magpie, :8025;
-#     issue #20); si no responde, Kokoro local (ONNX + espeak-ng embebido).
+#   - TTS: Kokoro local (ONNX + espeak-ng embebido) fijado a CPU con
+#     `TTS_GPU=cpu`, para dejar toda la VRAM al LLM (magpie-tts no se usa).
 #
 # Requisitos de build en Debian/Ubuntu (una sola vez):
 #   sudo apt-get install -y pkg-config libssl-dev libasound2-dev libclang-dev cmake build-essential
@@ -125,8 +125,8 @@ fi
 
 # --- LLM
 # Perfil `nvidia` de docker/docker-compose.yml: Gemma 4 31B NVFP4 en TP=2
-# (las dos GPU) servido como "gemma4" en :8007. magpie-tts (TTS) comparte
-# la GPU secundaria; el STT (Parakeet) corre en CPU salvo SENECHAL_CUDA=1.
+# (las dos GPU) servido como "gemma4" en :8007. Kokoro TTS corre en CPU
+# (TTS_GPU=cpu); el STT (Parakeet) corre en CPU salvo SENECHAL_CUDA=1.
 # El LLM reserva el 85 % de cada tarjeta (GEMMA4_GPU_MEMORY_UTILIZATION=0.85).
 export LLM_MODEL="${LLM_MODEL:-tesla-model}"
 export LLM_URL="${LLM_URL:-http://127.0.0.1:8005}"
@@ -174,34 +174,39 @@ if (( ${#parakeet_missing[@]} > 0 )); then
 fi
 echo "STT: Parakeet TDT 0.6B v3 (local, ONNX) en ${PARAKEET_MODEL_DIR}"
 
-# ── TTS: Magpie (servicio TTS independiente) ─────────────────────────────────
-OPENAI_TTS_URL="${OPENAI_TTS_URL:-http://localhost:8025}"
-if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "${OPENAI_TTS_URL}/v1/models" >/dev/null 2>&1; then
-    export TTS_PROVIDER=openai
-    export OPENAI_TTS_URL
-    # OJO bug abierto en nemo: los nombres de voz no corresponden con las voces
-    # reales (p.ej. "Sofia" suena como el hablante Jason). Ver issue.
-    export OPENAI_TTS_VOICE="${OPENAI_TTS_VOICE:-John}"
-    # MagpieTTS exige un language_code real: "auto" -> "Auto" devuelve 400.
-    export OPENAI_TTS_LANGUAGE="${OPENAI_TTS_LANGUAGE:-es-ES}"
-    # NanoCodec emite 22050 Hz; sin esto el audio suena ~9% rápido.
-    export OPENAI_TTS_SAMPLE_RATE="${OPENAI_TTS_SAMPLE_RATE:-22050}"
-    # NeMo-Speech.cpp hace su propio warmup; no hace falta el de ~90 s del NIM.
-    export OPENAI_TTS_WARMUP="${OPENAI_TTS_WARMUP:-0}"
-    export OPENAI_TTS_TIMEOUT_MS="${OPENAI_TTS_TIMEOUT_MS:-30000}"
-    echo "TTS: Magpie en ${OPENAI_TTS_URL} (voice=${OPENAI_TTS_VOICE} lang=${OPENAI_TTS_LANGUAGE} rate=${OPENAI_TTS_SAMPLE_RATE})"
-else
-    echo "TTS: NeMo-Speech.cpp no responde en ${OPENAI_TTS_URL}; usando Kokoro" >&2
-    export TTS_PROVIDER=kokoro
+# ── TTS: Kokoro local en CPU ─────────────────────────────────────────────────
+# TTS fuera de la GPU: Kokoro (ONNX, ~305 MB) corre en CPU (RTF ≪ 1) y
+# `TTS_GPU=cpu` gana sobre GPU_AUTO, así que toda la VRAM queda para el LLM.
+# La feature `kokoro` ya está incluida en FEATURES más abajo.
+export TTS_PROVIDER=kokoro
+export TTS_GPU=cpu
+
+KOKORO_MODEL="${KOKORO_MODEL:-$SCRIPT_DIR/models/kokoro-v1.0.onnx}"
+KOKORO_VOICES="${KOKORO_VOICES:-$SCRIPT_DIR/models/voices-v1.0.bin}"
+export KOKORO_MODEL KOKORO_VOICES
+export KOKORO_LANGUAGE="${KOKORO_LANGUAGE:-es}"
+
+kokoro_missing=()
+[[ -f "$KOKORO_MODEL" ]] || kokoro_missing+=("$KOKORO_MODEL")
+[[ -f "$KOKORO_VOICES" ]] || kokoro_missing+=("$KOKORO_VOICES")
+if (( ${#kokoro_missing[@]} > 0 )); then
+    echo "TTS: faltan ficheros del modelo Kokoro:" >&2
+    printf '  - %s\n' "${kokoro_missing[@]}" >&2
+    echo >&2
+    echo "Descárgalos desde https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX" >&2
+    echo "  (kokoro-v1.0.onnx y voices-v1.0.bin en models/)" >&2
+    exit 1
 fi
+echo "TTS: Kokoro en CPU (model=${KOKORO_MODEL}, lang=${KOKORO_LANGUAGE}, voice=${KOKORO_VOICE:-<config>})"
 
 
 
 # ── GPU (issue #14): CUDA opt-in ─────────────────────────────────────────────
 # Con SENECHAL_CUDA=1 se compila con CUDA (whisper.cpp + ONNX Runtime GPU) y,
 # por defecto, GPU_AUTO reparte VAD/Parakeet/Kokoro entre las GPUs visibles.
-# Requiere toolkit CUDA instalado (nvcc) en el host. Requiere GPU_AUTO=0 o
-# overrides VAD_GPU/PARAKEET_GPU/TTS_GPU para un reparto manual.
+# Aquí TTS_GPU=cpu (arriba) mantiene Kokoro en CPU; usa VAD_GPU/PARAKEET_GPU
+# si quieres fijar los demás modelos en un reparto manual.
+# Requiere toolkit CUDA instalado (nvcc) en el host.
 FEATURES="control,parakeet,kokoro,tui,remote,openai-tts,openai-stt"
 if [[ "${SENECHAL_CUDA:-0}" == "1" ]]; then
     FEATURES="$FEATURES,cuda"
