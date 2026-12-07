@@ -1,0 +1,122 @@
+//! Optional audio end-of-turn scorer.
+//!
+//! The scorer is deliberately independent from the STT provider: it consumes
+//! the same 16 kHz mono PCM the VAD segmented. `EOT_MODEL_PATH` +
+//! `EOT_MODEL_SHA256` opt in; without them the conversational policy uses its
+//! timing-only fallback.
+//!
+//! The model is never bundled or downloaded. This matches the project rule
+//! that `make qa` loads no model and builds offline.
+
+use std::sync::Arc;
+
+#[cfg(feature = "eot-smart-turn")]
+use std::sync::Mutex;
+
+#[cfg(feature = "eot-smart-turn")]
+use tracing::info;
+use tracing::warn;
+
+use crate::config::Config;
+
+/// Audio EOT scorer used by the voice controller.
+pub trait TurnEotScorer: Send + Sync {
+    /// Probability in `[0, 1]` that the current turn is complete.
+    fn score(&self, samples: &[f32]) -> Result<f32, String>;
+}
+
+/// Load the pinned Smart Turn scorer when the feature and configuration are
+/// present. Missing configuration is not an error: it selects the timing-only
+/// policy.
+pub fn from_config(config: &Config) -> Option<Arc<dyn TurnEotScorer>> {
+    let path = config.eot_model_path.as_deref()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let sha = config.eot_model_sha256.as_deref()?.trim();
+    if sha.is_empty() {
+        warn!(
+            target: "voice",
+            "EOT_MODEL_PATH is set but EOT_MODEL_SHA256 is empty; audio EOT scorer disabled"
+        );
+        return None;
+    }
+
+    #[cfg(feature = "eot-smart-turn")]
+    {
+        use seneschal_eot::smart_turn::{SmartTurnConfig, create_detector};
+
+        let detector = match create_detector(&SmartTurnConfig {
+            model_path: path.to_string(),
+            model_sha256: sha.to_string(),
+        }) {
+            Ok(detector) => detector,
+            Err(error) => {
+                warn!(
+                    target: "voice",
+                    path,
+                    "Failed to load Smart Turn EOT model ({error}); using timing-only policy"
+                );
+                return None;
+            }
+        };
+        info!(
+            target: "voice",
+            path,
+            "Smart Turn EOT scorer loaded (conversational turn policy active)"
+        );
+        Some(Arc::new(SmartTurnScorer {
+            detector: Mutex::new(detector),
+        }))
+    }
+
+    #[cfg(not(feature = "eot-smart-turn"))]
+    {
+        warn!(
+            target: "voice",
+            path,
+            "EOT_MODEL_PATH is set but this build lacks the 'eot-smart-turn' feature; \
+             using timing-only policy"
+        );
+        None
+    }
+}
+
+#[cfg(feature = "eot-smart-turn")]
+struct SmartTurnScorer {
+    detector: Mutex<Box<dyn seneschal_eot::replay::EotDetector>>,
+}
+
+#[cfg(feature = "eot-smart-turn")]
+impl TurnEotScorer for SmartTurnScorer {
+    fn score(&self, samples: &[f32]) -> Result<f32, String> {
+        use seneschal_eot::replay::CausalAudio;
+
+        let audio = CausalAudio {
+            start_sample: 0,
+            end_sample: samples.len() as u64,
+            samples: samples.to_vec(),
+            sha256: String::new(),
+        };
+        let mut detector = self
+            .detector
+            .lock()
+            .map_err(|_| "Smart Turn detector lock poisoned".to_string())?;
+        detector
+            .predict(&audio)
+            .map(|prediction| prediction.probability)
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_model_path_disables_the_scorer() {
+        let config = Config::embedded_defaults();
+        assert!(config.eot_model_path.is_none());
+        assert!(from_config(&config).is_none());
+    }
+}

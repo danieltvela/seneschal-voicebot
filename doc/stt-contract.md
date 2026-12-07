@@ -118,6 +118,19 @@ A failed audio hand-off is logged, an exhausted ASR retry produces a typed
 abort, and a result without its `UtteranceReady` is reported. Queue saturation
 is observable rather than silently discarded.
 
+### C9 — Logical turns may span acoustic segments
+
+With `TURN_POLICY=conversation|dictation|command`, the controller may hold a
+logical turn open across one or more closed acoustic segments. Each segment
+still produces exactly one authoritative final/abort (C2/C3); the LLM receives
+one assembled transcript per committed logical turn. A renewed `SpeechStart`
+before the commit deadline merges the new segment into the held turn and never
+cancels VAD/ASR. `legacy` preserves the historical one-segment/one-turn
+behavior.
+
+*Locked by `voice::policy::tests::*`, the conversational controller tests in
+`src/voice/controller.rs`, and `voice::tests::*` (which run `legacy`).*
+
 ## Configuration
 
 | Key | Default | Effect |

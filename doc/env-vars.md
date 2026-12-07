@@ -30,6 +30,14 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_ENABLED` | `1` | Legacy live transcription while the user speaks. Nemotron deliberately emits no partials: the final REST result is authoritative and the UI shows LISTENING → TRANSCRIBING. |
 | `STT_LIVE_INTERVAL_MS` | `1000` | Minimum new speech audio (ms) between legacy partial decodes. |
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
+| `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short grace), `conversation` (merge thinking pauses), `dictation` (long monologue pauses). |
+| `TURN_COMMIT_GRACE_MS` | `900` | Window after an end-of-turn final in which a renewed onset merges into the same logical turn. `command` clamps this to 300 ms. |
+| `TURN_MAX_HOLD_MS` | `3000` | Hard cap on holding a turn open; the turn is dispatched when it expires. `command` clamps to 1500 ms; `dictation` raises it to at least 4000 ms. |
+| `TURN_EXPLICIT_WAIT_MS` | `12000` | Hold duration when the transcript explicitly asks for time (`déjame pensar`, `un momento`, `let me think`). |
+| `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final uses the short commit grace. |
+| `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final uses the full max hold. |
+| `EOT_MODEL_PATH` | _(empty)_ | Optional pinned Smart Turn v3.2 ONNX artifact. Requires the `eot-smart-turn` build feature and `EOT_MODEL_SHA256`; empty selects the timing-only policy. |
+| `EOT_MODEL_SHA256` | _(empty)_ | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. |
 | `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Silero VAD model (`.bin`) loaded once on CPU. Missing/unloadable logs a warning and selects the explicit amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
 | `GPU_AUTO` | `1` | Auto-assign the local ONNX models (Silero VAD, Parakeet, Kokoro TTS) round-robin over the GPUs with the most free VRAM (CUDA builds, issue #14). `0` = manual only. |

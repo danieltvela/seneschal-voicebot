@@ -110,6 +110,7 @@ Detailed reference docs live in `doc/`. Read the relevant file when needed:
 | STT/VAD pipeline contract (P1–P6) | [`doc/stt-contract.md`](doc/stt-contract.md) |
 | Personal context files (profile, rules, memories) | [`doc/context-files.md`](doc/context-files.md) |
 | Voice pipeline (Pipecat-style refactor) | [`doc/design/39-voice-pipeline-refactor.md`](doc/design/39-voice-pipeline-refactor.md) |
+| Conversational turn policy (logical turns across pauses) | [`doc/design/40-conversational-turn-policy.md`](doc/design/40-conversational-turn-policy.md) |
 | End-of-speech (EOT) detection research | [`doc/end-of-turn-detection.md`](doc/end-of-turn-detection.md) |
 | Module boundaries & legacy modules | [`doc/modules.md`](doc/modules.md) |
 | Environment variables | [`doc/env-vars.md`](doc/env-vars.md) |

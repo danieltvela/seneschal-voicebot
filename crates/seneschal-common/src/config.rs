@@ -182,6 +182,44 @@ pub struct Config {
     #[serde(default = "default_stt_live_window_ms")]
     pub stt_live_window_ms: u64,
 
+    // ── Turn-taking / end-of-turn ────────────────────────────────────────────
+    /// Conversational turn policy (TURN_POLICY):
+    /// `legacy` dispatches every acoustic segment immediately; `command`
+    /// applies a short commit grace; `conversation` allows thinking pauses;
+    /// `dictation` waits for long monologue pauses.
+    #[serde(default = "default_turn_policy")]
+    pub turn_policy: String,
+    /// Time to wait after an `EndOfTurn` final before committing, in ms
+    /// (TURN_COMMIT_GRACE_MS). A renewed onset within this window merges the
+    /// new segment into the same logical turn instead of dispatching.
+    #[serde(default = "default_turn_commit_grace_ms")]
+    pub turn_commit_grace_ms: u64,
+    /// Maximum time to hold a turn open after the latched final, in ms
+    /// (TURN_MAX_HOLD_MS). The turn is dispatched when this expires even if
+    /// the EOT model still considers it unfinished.
+    #[serde(default = "default_turn_max_hold_ms")]
+    pub turn_max_hold_ms: u64,
+    /// Hold duration for explicit "let me think" phrases, in ms
+    /// (TURN_EXPLICIT_WAIT_MS).
+    #[serde(default = "default_turn_explicit_wait_ms")]
+    pub turn_explicit_wait_ms: u64,
+    /// EOT probability at or above which the final is treated as complete
+    /// (TURN_EOT_P_HIGH). Used only when the audio EOT scorer is loaded.
+    #[serde(default = "default_turn_eot_p_high")]
+    pub turn_eot_p_high: f32,
+    /// EOT probability at or below which the final is treated as unfinished
+    /// (TURN_EOT_P_LOW).
+    #[serde(default = "default_turn_eot_p_low")]
+    pub turn_eot_p_low: f32,
+    /// Pinned Smart Turn v3.2 ONNX artifact (EOT_MODEL_PATH). Empty disables
+    /// the audio EOT scorer and leaves the policy purely timing-based.
+    #[serde(default)]
+    pub eot_model_path: Option<String>,
+    /// Lower-case hex SHA-256 of the pinned Smart Turn artifact
+    /// (EOT_MODEL_SHA256). Required when `eot_model_path` is set.
+    #[serde(default)]
+    pub eot_model_sha256: Option<String>,
+
     // ── Language ─────────────────────────────────────────────────────────────
     /// "es" (default) or "en"
     pub language: String,
@@ -695,6 +733,32 @@ fn default_stt_live_window_ms() -> u64 {
     15_000
 }
 
+/// Conversational turn policy. `conversation` is the product default: a
+/// segment close is an acoustic boundary, not necessarily a turn boundary.
+fn default_turn_policy() -> String {
+    "conversation".to_string()
+}
+
+fn default_turn_commit_grace_ms() -> u64 {
+    900
+}
+
+fn default_turn_max_hold_ms() -> u64 {
+    3_000
+}
+
+fn default_turn_explicit_wait_ms() -> u64 {
+    12_000
+}
+
+fn default_turn_eot_p_high() -> f32 {
+    0.70
+}
+
+fn default_turn_eot_p_low() -> f32 {
+    0.35
+}
+
 /// Reference runtime STT deployment: `nemotron-asr` (Nemotron 3.5) served by
 /// NeMo-Speech.cpp at `http://localhost:8026`.
 fn default_stt_url() -> String {
@@ -1025,6 +1089,30 @@ impl Config {
         }
         if let Ok(v) = env::var("VAD_CONFIRM_PROBES") {
             self.vad_confirm_probes = v.parse().context("Invalid VAD_CONFIRM_PROBES")?;
+        }
+        if let Ok(v) = env::var("TURN_POLICY") {
+            self.turn_policy = v;
+        }
+        if let Ok(v) = env::var("TURN_COMMIT_GRACE_MS") {
+            self.turn_commit_grace_ms = v.parse().context("Invalid TURN_COMMIT_GRACE_MS")?;
+        }
+        if let Ok(v) = env::var("TURN_MAX_HOLD_MS") {
+            self.turn_max_hold_ms = v.parse().context("Invalid TURN_MAX_HOLD_MS")?;
+        }
+        if let Ok(v) = env::var("TURN_EXPLICIT_WAIT_MS") {
+            self.turn_explicit_wait_ms = v.parse().context("Invalid TURN_EXPLICIT_WAIT_MS")?;
+        }
+        if let Ok(v) = env::var("TURN_EOT_P_HIGH") {
+            self.turn_eot_p_high = v.parse().context("Invalid TURN_EOT_P_HIGH")?;
+        }
+        if let Ok(v) = env::var("TURN_EOT_P_LOW") {
+            self.turn_eot_p_low = v.parse().context("Invalid TURN_EOT_P_LOW")?;
+        }
+        if let Ok(v) = env::var("EOT_MODEL_PATH") {
+            self.eot_model_path = Some(v);
+        }
+        if let Ok(v) = env::var("EOT_MODEL_SHA256") {
+            self.eot_model_sha256 = Some(v);
         }
 
         // Language

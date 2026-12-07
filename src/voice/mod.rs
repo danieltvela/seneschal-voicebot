@@ -16,6 +16,8 @@
 //! and session history keep working.
 
 pub mod controller;
+pub mod eot;
+pub mod policy;
 
 #[cfg(test)]
 mod tests;

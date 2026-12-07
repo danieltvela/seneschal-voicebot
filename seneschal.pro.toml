@@ -44,6 +44,25 @@ stt_live_enabled = true
 stt_live_interval_ms = 1000
 stt_live_window_ms = 15000
 
+# ── Turn-taking / end-of-turn ────────────────────────────────────────────────
+# `conversation` treats a VAD close as an acoustic boundary, not necessarily a
+# turn boundary: a renewed onset within the commit grace merges into the same
+# logical turn. `command` keeps the old snappy behaviour; `dictation` is for
+# long monologues; `legacy` dispatches every acoustic segment immediately.
+turn_policy = "conversation"
+# Window after an end-of-turn final in which the user may resume talking.
+turn_commit_grace_ms = 900
+# Hard cap on holding a turn open. The turn is committed when it expires.
+turn_max_hold_ms = 3000
+# Explicit "déjame pensar" / "un momento" phrases hold this long.
+turn_explicit_wait_ms = 12000
+# EOT probability bands used when an audio scorer is loaded.
+turn_eot_p_high = 0.70
+turn_eot_p_low = 0.35
+# Optional pinned Smart Turn v3.2 ONNX artifact. Empty disables the scorer.
+# eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
+# eot_model_sha256 = "<64-char-sha256>"
+
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.
 # NOTE: SENECHAL_LANGUAGE in .env (and the launcher) overrides this.

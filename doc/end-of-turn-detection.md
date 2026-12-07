@@ -119,6 +119,16 @@ Ordered roughly by effort. A and B are tunings of the existing mechanism; C–E 
 
 A pragmatic combination supported by the evidence: **B first** (fix the false-cut failure), then **A** (regain latency), with **E** as the structural route to serve fast commands and long explanations under one configuration; **D** covers dictation until E exists.
 
+> **Implementation update (2026-12-07):** the structural part of **E** is now
+> implemented in `src/voice/policy.rs` and wired into `VoiceController`. The
+> policy separates acoustic segments from logical turns, supports
+> `legacy`/`command`/`conversation`/`dictation` profiles, and optionally scores
+> each closed segment with Smart Turn v3.2 (`--features eot-smart-turn` plus a
+> pinned `EOT_MODEL_PATH`/`EOT_MODEL_SHA256`). See
+> [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
+> Backchannels, re-engage, speculative generation and adaptive interruption
+> remain follow-ups.
+
 ## 8. Open questions
 
 1. What is the actual current close latency at `VAD_SILENCE_MS=300` with the window-resolution counter in `segmenter.rs`? (The audit's 400–600 ms figure predates it.)

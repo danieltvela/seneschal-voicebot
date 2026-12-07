@@ -41,6 +41,19 @@ stt_live_enabled = true
 stt_live_interval_ms = 1000
 stt_live_window_ms = 15000
 
+# ── Turn-taking / end-of-turn ────────────────────────────────────────────────
+# `conversation` merges thinking pauses into one logical turn; `command` keeps
+# short commands snappy; `dictation` waits for long monologue pauses; `legacy`
+# dispatches every acoustic segment immediately.
+turn_policy = "conversation"
+turn_commit_grace_ms = 900
+turn_max_hold_ms = 3000
+turn_explicit_wait_ms = 12000
+turn_eot_p_high = 0.70
+turn_eot_p_low = 0.35
+# eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
+# eot_model_sha256 = "<64-char-sha256>"
+
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.
 # NOTE: SENECHAL_LANGUAGE in .env (and the launcher) overrides this.

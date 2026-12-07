@@ -26,6 +26,8 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use super::eot::{TurnEotScorer, from_config as load_eot_scorer};
+use super::policy::{PendingTurn, TurnAction, TurnPolicy, TurnPolicyConfig, TurnProfile};
 use crate::config::Config;
 use seneschal_common::settings::HotSettings;
 use seneschal_common::tools::{ConversationMode, SharedConversationMode};
@@ -93,7 +95,14 @@ pub struct VoiceControllerDeps {
 
 /// Final transcript waiting for the user to stop speaking before dispatch.
 struct PendingFinal {
+    /// First acoustic sequence of the logical turn; also the stable turn id
+    /// handed to the LLM.
     segment_seq: u64,
+    /// Last acoustic sequence of the logical turn (acoustic-order watermark).
+    last_segment_seq: u64,
+    /// Every acoustic sequence merged into this logical turn, for late-final
+    /// duplicate detection.
+    segment_seqs: Vec<u64>,
     text: String,
     audio: Arc<Vec<f32>>,
     is_active: bool,
@@ -131,7 +140,8 @@ pub struct VoiceController {
     legacy_audio: Vec<f32>,
     /// Complete PCM for every closed utterance, keyed by acoustic sequence.
     utterance_audio: BTreeMap<u64, Arc<Vec<f32>>>,
-    /// Finals waiting for the interrupting utterance to close (acoustic order).
+    /// Completed logical turns waiting for the interrupting utterance to
+    /// close, in acoustic order.
     pending_finals: VecDeque<PendingFinal>,
     /// Highest segment sequence already dispatched. Duplicate/late finals for
     /// an older sequence are ignored.
@@ -139,11 +149,35 @@ pub struct VoiceController {
     /// Turn id handed to the LLM actor but not yet reflected in the FSM as
     /// `Thinking`/`Speaking`. Lets an onset that races the actor cancel it.
     pending_turn_id: Option<u64>,
+
+    // ── Conversational turn policy ───────────────────────────────────────────
+    /// Logical turn assembly across acoustic segments (`TURN_POLICY`).
+    turn_policy: TurnPolicy,
+    /// Deadline that commits the held logical turn. `None` while the user is
+    /// speaking, no final is latched, or the policy is legacy.
+    turn_deadline: Option<Instant>,
+    /// Optional audio EOT scorer (Smart Turn). `None` = timing-only fallback.
+    eot_scorer: Option<Arc<dyn TurnEotScorer>>,
 }
 
 impl VoiceController {
     pub fn new(deps: VoiceControllerDeps) -> Self {
         let cancel_rx = deps.events.barge_in_tx.subscribe();
+        let turn_policy = TurnPolicy::new(TurnPolicyConfig::from_config(&deps.config));
+        // Legacy does not consult EOT at all; do not load a model for it.
+        let eot_scorer = if turn_policy.profile() == TurnProfile::Legacy {
+            None
+        } else {
+            load_eot_scorer(&deps.config)
+        };
+        info!(
+            target: "voice",
+            profile = ?turn_policy.profile(),
+            grace_ms = deps.config.turn_commit_grace_ms,
+            max_hold_ms = deps.config.turn_max_hold_ms,
+            eot_scorer = eot_scorer.is_some(),
+            "Conversational turn policy configured"
+        );
         Self {
             transcript_tx: deps.transcript_tx,
             events: deps.events,
@@ -173,18 +207,31 @@ impl VoiceController {
             pending_finals: VecDeque::new(),
             max_delivered: 0,
             pending_turn_id: None,
+            turn_policy,
+            turn_deadline: None,
+            eot_scorer,
         }
     }
 
     /// Run the controller until the input channel closes.
     pub async fn run(mut self, mut input_rx: mpsc::Receiver<VoiceInput>) {
         loop {
+            let turn_deadline = self.turn_deadline;
             tokio::select! {
                 input = input_rx.recv() => {
                     match input {
                         Some(input) => self.handle_input(input).await,
                         None => return,
                     }
+                }
+                _ = async move {
+                    if let Some(deadline) = turn_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.tick_turn_policy().await;
                 }
                 cancel = self.cancel_rx.recv() => {
                     if matches!(cancel, Ok(0) | Err(_)) {
@@ -278,6 +325,10 @@ impl VoiceController {
                 self.t_speech_start = Some(Instant::now());
                 *self.last_speech_at.lock().unwrap() = Instant::now();
                 self.speech_open = true;
+                // A renewed onset continues the held logical turn and cancels
+                // any pending commit deadline: the user is speaking again.
+                self.turn_deadline = None;
+                self.turn_policy.on_start(segment_seq, Instant::now());
                 // Seed the dedicated legacy segment with real audio pre-roll.
                 let preroll_samples =
                     (self.source_sample_rate as usize * self.config.vad_preroll_ms) / 1000;
@@ -345,16 +396,29 @@ impl VoiceController {
                         .set_user_speaking(false);
                 }
 
-                if segment_seq <= self.max_delivered
-                    || self
-                        .pending_finals
-                        .iter()
-                        .any(|pending| pending.segment_seq == segment_seq)
+                // The policy owns segments of the held logical turn. A final
+                // for an owned segment is accepted once; a late/duplicate
+                // final for a previously dispatched segment is ignored.
+                let owned = self.turn_policy.owns_segment(segment_seq);
+                if owned && self.turn_policy.segment_has_final(segment_seq) {
+                    debug!(
+                        target: "voice",
+                        seq = segment_seq,
+                        "Duplicate final for held segment ignored"
+                    );
+                    return;
+                }
+                if !owned
+                    && (segment_seq <= self.max_delivered
+                        || self
+                            .pending_finals
+                            .iter()
+                            .any(|pending| pending.segment_seqs.contains(&segment_seq)))
                 {
                     debug!(
                         target: "voice",
                         seq = segment_seq,
-                        "Duplicate final ignored"
+                        "Duplicate/stale final ignored"
                     );
                     return;
                 }
@@ -362,28 +426,83 @@ impl VoiceController {
                 let text = quality.text.trim().to_string();
                 if self.no_speech_gate.should_reject(&quality) || text.is_empty() {
                     debug!(target: "voice", seq = segment_seq, "Final rejected by NoSpeechGate/empty");
-                    if is_active {
-                        self.idle_if_no_turn();
+                    let _ = self.turn_policy.on_empty_final(segment_seq, Instant::now());
+                    self.turn_deadline = self.turn_policy.deadline();
+                    if !self.turn_policy.is_pending() {
+                        self.announcement_window
+                            .lock()
+                            .unwrap()
+                            .set_assembling(false);
+                        if is_active {
+                            self.idle_if_no_turn();
+                        }
                     }
                     return;
                 }
+
+                // The audio scorer is optional and runs in the blocking pool;
+                // it must never delay the VAD/ASR hot path.
+                let eot_p = if self.turn_policy.profile() == TurnProfile::Legacy || audio.is_empty()
+                {
+                    None
+                } else {
+                    self.score_eot(&audio).await
+                };
 
                 debug!(
                     target: "voice",
                     seq = segment_seq,
                     chars = text.len(),
                     samples = audio.len(),
-                    "Final transcript queued for dispatch"
+                    eot_p,
+                    profile = ?self.turn_policy.profile(),
+                    "Final transcript added to logical turn"
                 );
-                self.pending_finals.push_back(PendingFinal {
+                let action = self.turn_policy.on_final(
                     segment_seq,
                     text,
-                    audio,
+                    Arc::clone(&audio),
                     is_active,
-                });
+                    eot_p,
+                    Instant::now(),
+                );
+                self.turn_deadline = self.turn_policy.deadline();
 
-                if !self.announcement_window.lock().unwrap().is_user_speaking() {
-                    self.drain_pending().await;
+                match action {
+                    TurnAction::Dispatch(turn) => {
+                        self.enqueue_turn(turn);
+                        self.announcement_window
+                            .lock()
+                            .unwrap()
+                            .set_assembling(false);
+                        if !self.announcement_window.lock().unwrap().is_user_speaking() {
+                            self.drain_pending().await;
+                        }
+                    }
+                    TurnAction::Wait { deadline } => {
+                        self.announcement_window
+                            .lock()
+                            .unwrap()
+                            .set_assembling(true);
+                        info!(
+                            target: "voice",
+                            seq = segment_seq,
+                            wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
+                            profile = ?self.turn_policy.profile(),
+                            "Holding logical turn for a possible continuation"
+                        );
+                    }
+                    TurnAction::None => {
+                        if !self.turn_policy.is_pending() {
+                            self.announcement_window
+                                .lock()
+                                .unwrap()
+                                .set_assembling(false);
+                            if is_active {
+                                self.idle_if_no_turn();
+                            }
+                        }
+                    }
                 }
             }
 
@@ -408,6 +527,14 @@ impl VoiceController {
                     ?reason,
                     "Utterance aborted without a final"
                 );
+                let _ = self.turn_policy.on_abort(segment_seq, Instant::now());
+                self.turn_deadline = self.turn_policy.deadline();
+                if !self.turn_policy.is_pending() {
+                    self.announcement_window
+                        .lock()
+                        .unwrap()
+                        .set_assembling(false);
+                }
                 if is_active {
                     self.idle_if_no_turn();
                 }
@@ -435,19 +562,106 @@ impl VoiceController {
         Arc::new(Vec::new())
     }
 
+    /// Add a completed logical turn to the ready queue.
+    fn enqueue_turn(&mut self, turn: PendingTurn) {
+        let text = turn.text();
+        if text.trim().is_empty() {
+            debug!(target: "voice", "Empty logical turn discarded");
+            return;
+        }
+        let segment_seqs = turn.segments.iter().map(|segment| segment.seq).collect();
+        self.pending_finals.push_back(PendingFinal {
+            segment_seq: turn.id,
+            last_segment_seq: turn.last_seq,
+            segment_seqs,
+            text,
+            audio: turn.representative_audio(),
+            is_active: turn.is_active(),
+        });
+    }
+
+    /// Run the optional audio EOT scorer off the async hot path.
+    async fn score_eot(&self, audio: &Arc<Vec<f32>>) -> Option<f32> {
+        // Smart Turn expects 16 kHz mono PCM. Do not silently feed another
+        // rate: the model produces plausible but wrong probabilities.
+        if self.source_sample_rate != 16_000 {
+            debug!(
+                target: "voice",
+                rate = self.source_sample_rate,
+                "Skipping EOT scorer: audio is not 16 kHz"
+            );
+            return None;
+        }
+        let scorer = Arc::clone(self.eot_scorer.as_ref()?);
+        let samples = Arc::clone(audio);
+        match tokio::task::spawn_blocking(move || scorer.score(samples.as_slice())).await {
+            Ok(Ok(probability)) => Some(probability.clamp(0.0, 1.0)),
+            Ok(Err(error)) => {
+                debug!(target: "voice", %error, "EOT scorer failed; using timing-only policy");
+                None
+            }
+            Err(error) => {
+                debug!(target: "voice", %error, "EOT scorer task failed; using timing-only policy");
+                None
+            }
+        }
+    }
+
+    /// Commit the held logical turn when its deadline expires. This is
+    /// idempotent: an expired deadline with no pending turn is a no-op.
+    pub async fn tick_turn_policy(&mut self) {
+        if self.turn_policy.profile() == TurnProfile::Legacy {
+            self.turn_deadline = None;
+            return;
+        }
+        if self.announcement_window.lock().unwrap().is_user_speaking() {
+            self.turn_deadline = None;
+            return;
+        }
+        let action = self.turn_policy.tick(Instant::now());
+        self.turn_deadline = self.turn_policy.deadline();
+        match action {
+            TurnAction::Wait { deadline } => {
+                self.turn_deadline = Some(deadline);
+            }
+            TurnAction::Dispatch(turn) => {
+                self.enqueue_turn(turn);
+                self.announcement_window
+                    .lock()
+                    .unwrap()
+                    .set_assembling(false);
+                if !self.announcement_window.lock().unwrap().is_user_speaking() {
+                    self.drain_pending().await;
+                }
+            }
+            TurnAction::None => {
+                if !self.turn_policy.is_pending() {
+                    self.announcement_window
+                        .lock()
+                        .unwrap()
+                        .set_assembling(false);
+                    self.idle_if_no_turn();
+                }
+            }
+        }
+    }
+
     /// Dispatch the oldest queued final. Called when the user is no longer
     /// speaking; after the turn returns to Idle the next pending final is
     /// dispatched. Keeping one in flight preserves the announcement window
-    /// and gives every user utterance its own conversation turn.
+    /// and gives every logical turn its own conversation turn.
     async fn drain_pending(&mut self) {
-        if self.announcement_window.lock().unwrap().is_user_speaking() {
-            return;
+        {
+            let window = self.announcement_window.lock().unwrap();
+            if window.is_user_speaking() || window.is_assembling() {
+                return;
+            }
         }
         if self.pending_turn_id.is_some() {
             return;
         }
         while let Some(pending) = self.pending_finals.pop_front() {
-            if pending.segment_seq <= self.max_delivered {
+            if pending.last_segment_seq <= self.max_delivered {
                 continue;
             }
             let delivered = self
@@ -459,9 +673,15 @@ impl VoiceController {
                 )
                 .await;
             if delivered {
-                self.max_delivered = self.max_delivered.max(pending.segment_seq);
+                self.max_delivered = self.max_delivered.max(pending.last_segment_seq);
                 return;
             }
+        }
+        if !self.turn_policy.is_pending() {
+            self.announcement_window
+                .lock()
+                .unwrap()
+                .set_assembling(false);
         }
     }
 
@@ -509,6 +729,10 @@ impl VoiceController {
                         .push(speaker_label.clone(), text.to_string());
                     debug!(target: "voice", "Ambient main-user speech buffered (no wake word)");
                 }
+                self.announcement_window
+                    .lock()
+                    .unwrap()
+                    .set_assembling(false);
                 if is_active {
                     self.idle_if_no_turn();
                 }
@@ -527,7 +751,11 @@ impl VoiceController {
         };
         if self.transcript_tx.send(frame).await.is_err() {
             warn!(target: "voice", "Transcript channel closed — dropping turn");
-            self.announcement_window.lock().unwrap().end_turn();
+            {
+                let mut window = self.announcement_window.lock().unwrap();
+                window.end_turn();
+                window.set_assembling(false);
+            }
             self.idle_if_no_turn();
             return false;
         }
@@ -686,6 +914,7 @@ impl VoiceController {
     fn idle_if_no_turn(&self) {
         if self.announcement_window.lock().unwrap().is_user_speaking()
             || self.pending_turn_id.is_some()
+            || self.turn_policy.is_pending()
         {
             return;
         }
@@ -776,10 +1005,17 @@ mod tests {
         let mut config = Config::embedded_defaults();
         config.speaker_enabled = false;
         config.vad_preroll_ms = 300;
+        // Existing controller tests assert the historical one-segment/one-turn
+        // behavior. Conversational policy has its own tests below.
+        config.turn_policy = "legacy".to_string();
         config
     }
 
     fn fixture() -> Fixture {
+        fixture_with_config(config())
+    }
+
+    fn fixture_with_config(config: Config) -> Fixture {
         let (transcript_tx, transcript_rx) = mpsc::channel(16);
         let events = Arc::new(PipelineEvents::new());
         let barge_rx = events.barge_in_tx.subscribe();
@@ -789,7 +1025,6 @@ mod tests {
         let conv_mode: SharedConversationMode =
             Arc::new(ConversationModeHandle::new(ConversationMode::Active));
         let ambient = Arc::new(Mutex::new(AmbientBuffer::new(30, 3)));
-        let config = config();
         let hot_settings = Arc::new(Mutex::new(HotSettings {
             language: config.language.clone(),
             wake_word: config.wake_word.clone(),
@@ -835,6 +1070,15 @@ mod tests {
             avg_logprob: -0.5,
             compression_ratio: 1.2,
         }
+    }
+
+    fn conversation_config() -> Config {
+        let mut config = config();
+        config.turn_policy = "conversation".to_string();
+        config.turn_commit_grace_ms = 50;
+        config.turn_max_hold_ms = 200;
+        config.turn_explicit_wait_ms = 500;
+        config
     }
 
     async fn recv_transcript(rx: &mut mpsc::Receiver<PipelineFrame>) -> Option<String> {
@@ -1242,6 +1486,204 @@ mod tests {
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("legacy sin pcm")
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_policy_waits_for_the_commit_grace() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("quiero contarte algo"),
+            })
+            .await;
+
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "conversation policy must not dispatch at the first silence"
+        );
+        assert!(
+            f.controller.turn_policy.is_pending(),
+            "the logical turn must stay open"
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("quiero contarte algo")
+        );
+        assert!(!f.controller.turn_policy.is_pending());
+    }
+
+    #[tokio::test]
+    async fn conversation_policy_merges_a_fast_continuation() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("quiero contarte"),
+            })
+            .await;
+
+        // The user resumes thinking out loud before the grace expires.
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 2,
+                audio: Arc::new(vec![0.2; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 2,
+                quality: quality("una cosa importante"),
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("quiero contarte una cosa importante")
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_policy_new_onset_cancels_the_commit_timer() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("estoy pensando"),
+            })
+            .await;
+
+        // A new onset before the deadline must cancel the commit, even if
+        // the timer is ticked while the user is speaking.
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "no dispatch while the user is still speaking"
+        );
+        assert!(f.controller.turn_policy.is_pending());
+    }
+
+    #[tokio::test]
+    async fn conversation_policy_timer_dispatches_without_manual_tick() {
+        let Fixture {
+            controller,
+            mut transcript_rx,
+            ..
+        } = fixture_with_config(conversation_config());
+        let (input_tx, input_rx) = mpsc::channel(8);
+        tokio::spawn(controller.run(input_rx));
+
+        input_tx
+            .send(VoiceInput::Speech(SpeechEvent::SpeechStart {
+                segment_seq: 1,
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(VoiceInput::Speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(VoiceInput::Speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("esto tarda un poco"),
+            }))
+            .await
+            .unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), transcript_rx.recv())
+            .await
+            .expect("the policy timer should commit the turn")
+            .expect("transcript channel closed");
+        match frame {
+            PipelineFrame::TranscriptReady { text, .. } => {
+                assert_eq!(text, "esto tarda un poco");
+            }
+            other => panic!("expected TranscriptReady, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_policy_empty_final_does_not_break_the_held_turn() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("primera parte"),
+            })
+            .await;
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 2,
+                quality: quality("   "),
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("primera parte")
         );
     }
 }

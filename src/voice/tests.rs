@@ -171,6 +171,7 @@ async fn harness(scripts: Vec<Script>, tools: Arc<Mutex<ToolRegistry>>) -> Harne
 
     let mut config = seneschal_common::config::Config::embedded_defaults();
     config.speaker_enabled = false;
+    config.turn_policy = "legacy".to_string();
     config.llm_system_prompt = "You are a test assistant.".to_string();
 
     let session = Arc::new(Mutex::new(LlmSession::new(&config.llm_system_prompt)));
