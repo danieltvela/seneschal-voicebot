@@ -54,6 +54,14 @@ pub enum SpeechEvent {
         segment_seq: u64,
         audio: Arc<Vec<f32>>,
     },
+    /// The local VAD closed a legacy-provider segment and the complete PCM is
+    /// available before the final decode finishes. It exists only for a
+    /// read-only end-of-turn scorer: it never becomes a transcript or gates
+    /// the LLM by itself. Queue-backed providers keep using `UtteranceReady`.
+    EotCandidate {
+        segment_seq: u64,
+        audio: Arc<Vec<f32>>,
+    },
     /// Live partial transcript (contract P3): emitted while the user speaks.
     ///
     /// Carries `(segment_seq, revision)` identity and the complete current

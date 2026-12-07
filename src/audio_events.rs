@@ -357,6 +357,16 @@ impl<'a> AudioEvents<'a> {
                     );
                 }
             }
+            SpeechEvent::EotCandidate { segment_seq, .. } => {
+                // Read-only early-EOT candidate from a legacy provider. It is
+                // not a transcript and must not touch assembly or dispatch.
+                debug!(
+                    target: "stt_shadow",
+                    seq = segment_seq,
+                    "EOT candidate received (diagnostics only in the legacy handler)"
+                );
+            }
+
             SpeechEvent::Speech(partial) => {
                 // Audio capture is unconditional and must stay byte-identical:
                 // diagnostic filtering below never changes what is buffered.

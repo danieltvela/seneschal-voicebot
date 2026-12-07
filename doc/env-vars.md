@@ -38,6 +38,17 @@ Read from `.env` (dotenvy loads automatically):
 | `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final uses the full max hold. |
 | `EOT_MODEL_PATH` | _(empty)_ | Optional pinned Smart Turn v3.2 ONNX artifact. Requires the `eot-smart-turn` build feature and `EOT_MODEL_SHA256`; empty selects the timing-only policy. |
 | `EOT_MODEL_SHA256` | _(empty)_ | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. |
+| `TURN_BACKCHANNEL_MS` | `1500` | Soft listener signal (`Mmm.`) while a turn is held longer than this. `0` disables it. |
+| `BACKCHANNEL_ENABLED` | `true` | Master switch for the backchannel phrase. |
+| `BACKCHANNEL_PHRASE` | `Mmm.` | Text synthesized for the listener signal. |
+| `TURN_REENGAGE_ENABLED` | `true` | At the max hold, play one re-engage phrase before committing. |
+| `TURN_REENGAGE_HOLD_MS` | `5000` | Extra wait granted after the re-engage phrase. |
+| `REENGAGE_PHRASE` | `¿Quieres continuar?` | Text synthesized for re-engagement. |
+| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset (historical); `adaptive` waits briefly for a transcript and ignores short affirmatives. |
+| `INTERRUPTION_MIN_MS` | `600` | Adaptive-interruption timeout before cancelling when no transcript is available. |
+| `TURN_ADAPTIVE_ENABLED` | `true` | Learn the user's continuation pauses in-session. |
+| `TURN_ADAPTIVE_ALPHA` | `0.3` | EMA coefficient for the learned pause (`0.05`–`0.95`). |
+| `TURN_ADAPTIVE_MARGIN_MS` | `200` | Safety margin added to the learned pause before using it as the commit grace. |
 | `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Silero VAD model (`.bin`) loaded once on CPU. Missing/unloadable logs a warning and selects the explicit amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
 | `GPU_AUTO` | `1` | Auto-assign the local ONNX models (Silero VAD, Parakeet, Kokoro TTS) round-robin over the GPUs with the most free VRAM (CUDA builds, issue #14). `0` = manual only. |

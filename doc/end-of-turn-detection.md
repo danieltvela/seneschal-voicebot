@@ -124,10 +124,12 @@ A pragmatic combination supported by the evidence: **B first** (fix the false-cu
 > policy separates acoustic segments from logical turns, supports
 > `legacy`/`command`/`conversation`/`dictation` profiles, and optionally scores
 > each closed segment with Smart Turn v3.2 (`--features eot-smart-turn` plus a
-> pinned `EOT_MODEL_PATH`/`EOT_MODEL_SHA256`). See
+> pinned `EOT_MODEL_PATH`/`EOT_MODEL_SHA256`). The same change adds early
+> scoring from `EotCandidate`, soft backchannels, one re-engage before commit,
+> adaptive interruption (`sí`/`no`) and an in-session pause EMA. See
 > [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
-> Backchannels, re-engage, speculative generation and adaptive interruption
-> remain follow-ups.
+> Speculative LLM generation remains a follow-up because it needs a
+> provisional-turn protocol across the LLM, DB/session and TTS actors.
 
 ## 8. Open questions
 

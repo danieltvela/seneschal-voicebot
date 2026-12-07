@@ -106,6 +106,7 @@ async fn collect_final_text(
         match event {
             SpeechEvent::SpeechStart { .. }
             | SpeechEvent::UtteranceReady { .. }
+            | SpeechEvent::EotCandidate { .. }
             | SpeechEvent::Speech(_)
             | SpeechEvent::Shadow(_) => {}
             SpeechEvent::SpeechEnd { quality, .. } => {
@@ -143,6 +144,7 @@ async fn collect_all_final_text(rx: &mut mpsc::Receiver<SpeechEvent>) -> anyhow:
         match event {
             SpeechEvent::SpeechStart { .. }
             | SpeechEvent::UtteranceReady { .. }
+            | SpeechEvent::EotCandidate { .. }
             | SpeechEvent::Speech(_)
             | SpeechEvent::Shadow(_) => {}
             SpeechEvent::SpeechEnd { quality, .. } => {

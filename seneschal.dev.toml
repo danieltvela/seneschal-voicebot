@@ -53,6 +53,17 @@ turn_eot_p_high = 0.70
 turn_eot_p_low = 0.35
 # eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
 # eot_model_sha256 = "<64-char-sha256>"
+turn_backchannel_ms = 1500
+backchannel_enabled = true
+backchannel_phrase = "Mmm."
+turn_reengage_enabled = true
+turn_reengage_hold_ms = 5000
+reengage_phrase = "¿Quieres continuar?"
+interruption_mode = "adaptive"
+interruption_min_ms = 600
+turn_adaptive_enabled = true
+turn_adaptive_alpha = 0.3
+turn_adaptive_margin_ms = 200
 
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.

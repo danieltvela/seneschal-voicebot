@@ -219,6 +219,43 @@ pub struct Config {
     /// (EOT_MODEL_SHA256). Required when `eot_model_path` is set.
     #[serde(default)]
     pub eot_model_sha256: Option<String>,
+    /// Soft listener signal while a logical turn is held (TURN_BACKCHANNEL_MS).
+    /// 0 disables it.
+    #[serde(default = "default_turn_backchannel_ms")]
+    pub turn_backchannel_ms: u64,
+    /// Master switch for the short backchannel phrase.
+    #[serde(default = "default_backchannel_enabled")]
+    pub backchannel_enabled: bool,
+    /// Short phrase played as a listener signal ("Mmm.").
+    #[serde(default = "default_backchannel_phrase")]
+    pub backchannel_phrase: String,
+    /// Re-engage the user after the max hold expires (TURN_REENGAGE_ENABLED).
+    #[serde(default = "default_turn_reengage_enabled")]
+    pub turn_reengage_enabled: bool,
+    /// Extra hold granted after the re-engage phrase (TURN_REENGAGE_HOLD_MS).
+    #[serde(default = "default_turn_reengage_hold_ms")]
+    pub turn_reengage_hold_ms: u64,
+    /// Short phrase played when re-engaging ("¿Quieres continuar?").
+    #[serde(default = "default_reengage_phrase")]
+    pub reengage_phrase: String,
+    /// Interruption handling: `vad` cancels on every acoustic onset;
+    /// `adaptive` waits for a short transcript and ignores backchannels.
+    #[serde(default = "default_interruption_mode")]
+    pub interruption_mode: String,
+    /// How long an adaptive interruption waits before canceling when no
+    /// transcript has arrived yet (INTERRUPTION_MIN_MS).
+    #[serde(default = "default_interruption_min_ms")]
+    pub interruption_min_ms: u64,
+    /// Adapt the commit grace from this user's observed continuation pauses
+    /// (TURN_ADAPTIVE_ENABLED).
+    #[serde(default = "default_turn_adaptive_enabled")]
+    pub turn_adaptive_enabled: bool,
+    /// EMA coefficient for the observed pause (higher = stickier history).
+    #[serde(default = "default_turn_adaptive_alpha")]
+    pub turn_adaptive_alpha: f32,
+    /// Safety margin added to the learned pause before using it as grace.
+    #[serde(default = "default_turn_adaptive_margin_ms")]
+    pub turn_adaptive_margin_ms: u64,
 
     // ── Language ─────────────────────────────────────────────────────────────
     /// "es" (default) or "en"
@@ -759,6 +796,50 @@ fn default_turn_eot_p_low() -> f32 {
     0.35
 }
 
+fn default_turn_backchannel_ms() -> u64 {
+    1_500
+}
+
+fn default_backchannel_enabled() -> bool {
+    true
+}
+
+fn default_backchannel_phrase() -> String {
+    "Mmm.".to_string()
+}
+
+fn default_turn_reengage_enabled() -> bool {
+    true
+}
+
+fn default_turn_reengage_hold_ms() -> u64 {
+    5_000
+}
+
+fn default_reengage_phrase() -> String {
+    "¿Quieres continuar?".to_string()
+}
+
+fn default_interruption_mode() -> String {
+    "adaptive".to_string()
+}
+
+fn default_interruption_min_ms() -> u64 {
+    600
+}
+
+fn default_turn_adaptive_enabled() -> bool {
+    true
+}
+
+fn default_turn_adaptive_alpha() -> f32 {
+    0.3
+}
+
+fn default_turn_adaptive_margin_ms() -> u64 {
+    200
+}
+
 /// Reference runtime STT deployment: `nemotron-asr` (Nemotron 3.5) served by
 /// NeMo-Speech.cpp at `http://localhost:8026`.
 fn default_stt_url() -> String {
@@ -1113,6 +1194,39 @@ impl Config {
         }
         if let Ok(v) = env::var("EOT_MODEL_SHA256") {
             self.eot_model_sha256 = Some(v);
+        }
+        if let Ok(v) = env::var("TURN_BACKCHANNEL_MS") {
+            self.turn_backchannel_ms = v.parse().context("Invalid TURN_BACKCHANNEL_MS")?;
+        }
+        if let Ok(v) = env::var("BACKCHANNEL_ENABLED") {
+            self.backchannel_enabled = v.parse().context("Invalid BACKCHANNEL_ENABLED")?;
+        }
+        if let Ok(v) = env::var("BACKCHANNEL_PHRASE") {
+            self.backchannel_phrase = v;
+        }
+        if let Ok(v) = env::var("TURN_REENGAGE_ENABLED") {
+            self.turn_reengage_enabled = v.parse().context("Invalid TURN_REENGAGE_ENABLED")?;
+        }
+        if let Ok(v) = env::var("TURN_REENGAGE_HOLD_MS") {
+            self.turn_reengage_hold_ms = v.parse().context("Invalid TURN_REENGAGE_HOLD_MS")?;
+        }
+        if let Ok(v) = env::var("REENGAGE_PHRASE") {
+            self.reengage_phrase = v;
+        }
+        if let Ok(v) = env::var("INTERRUPTION_MODE") {
+            self.interruption_mode = v;
+        }
+        if let Ok(v) = env::var("INTERRUPTION_MIN_MS") {
+            self.interruption_min_ms = v.parse().context("Invalid INTERRUPTION_MIN_MS")?;
+        }
+        if let Ok(v) = env::var("TURN_ADAPTIVE_ENABLED") {
+            self.turn_adaptive_enabled = v.parse().context("Invalid TURN_ADAPTIVE_ENABLED")?;
+        }
+        if let Ok(v) = env::var("TURN_ADAPTIVE_ALPHA") {
+            self.turn_adaptive_alpha = v.parse().context("Invalid TURN_ADAPTIVE_ALPHA")?;
+        }
+        if let Ok(v) = env::var("TURN_ADAPTIVE_MARGIN_MS") {
+            self.turn_adaptive_margin_ms = v.parse().context("Invalid TURN_ADAPTIVE_MARGIN_MS")?;
         }
 
         // Language

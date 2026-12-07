@@ -62,6 +62,22 @@ turn_eot_p_low = 0.35
 # Optional pinned Smart Turn v3.2 ONNX artifact. Empty disables the scorer.
 # eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
 # eot_model_sha256 = "<64-char-sha256>"
+# Soft listener signal while holding a turn (0 disables).
+turn_backchannel_ms = 1500
+backchannel_enabled = true
+backchannel_phrase = "Mmm."
+# At the max hold, re-engage once before committing the buffered turn.
+turn_reengage_enabled = true
+turn_reengage_hold_ms = 5000
+reengage_phrase = "¿Quieres continuar?"
+# `vad` = cancel on every onset (historical). `adaptive` = wait briefly for a
+# transcript; short affirmatives ("sí", "mm-hm") are treated as backchannels.
+interruption_mode = "adaptive"
+interruption_min_ms = 600
+# Learn the user's continuation pauses within the session (mono-user).
+turn_adaptive_enabled = true
+turn_adaptive_alpha = 0.3
+turn_adaptive_margin_ms = 200
 
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.

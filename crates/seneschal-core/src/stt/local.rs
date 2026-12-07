@@ -17,6 +17,8 @@
 //! Generic over the [`SpeechDetector`] so the orchestration is
 //! unit-testable without loading Silero or any model (see `tests`).
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use tokio::sync::mpsc;
 
@@ -102,6 +104,16 @@ where
                         "Finalizing segment {segment_seq}: {:.2}s",
                         audio.len() as f32 / SAMPLE_RATE as f32
                     );
+
+                    // Publish the closed segment before the final decode so a
+                    // read-only EOT scorer can run in parallel with ASR. This
+                    // event never carries a transcript and never gates the LLM.
+                    let _ = tx
+                        .send(SpeechEvent::EotCandidate {
+                            segment_seq,
+                            audio: Arc::new(audio.clone()),
+                        })
+                        .await;
 
                     let speech_end_offset = audio.len().saturating_sub(trailing_silence);
                     self.streamer.finish_detached(
@@ -268,16 +280,26 @@ mod tests {
         // The 5th probe reaches the silence threshold and closes the segment;
         // the final decode is detached, hence the timeout-bounded recv.
         p.process_audio(&chunk, &tx).await.unwrap();
-        match next_event(&mut rx).await {
-            SpeechEvent::SpeechEnd {
-                segment_seq,
-                quality,
-            } => {
-                assert_eq!(segment_seq, 1, "final must echo the start's seq");
-                assert_eq!(quality.text, "hola");
+        let mut saw_eot = false;
+        loop {
+            match next_event(&mut rx).await {
+                SpeechEvent::EotCandidate { segment_seq, audio } => {
+                    assert_eq!(segment_seq, 1, "EOT candidate echoes the start's seq");
+                    assert!(!audio.is_empty(), "EOT candidate carries the closed PCM");
+                    saw_eot = true;
+                }
+                SpeechEvent::SpeechEnd {
+                    segment_seq,
+                    quality,
+                } => {
+                    assert_eq!(segment_seq, 1, "final must echo the start's seq");
+                    assert_eq!(quality.text, "hola");
+                    break;
+                }
+                other => panic!("unexpected event {other:?}"),
             }
-            other => panic!("expected SpeechEnd, got {other:?}"),
         }
+        assert!(saw_eot, "closed segment must offer an EOT candidate");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one final decode only");
     }
 
@@ -382,6 +404,9 @@ mod tests {
                     assert_eq!(p.revision, 1);
                     assert!(!p.legacy_delta);
                     saw_partial = true;
+                }
+                SpeechEvent::EotCandidate { segment_seq, .. } => {
+                    assert_eq!(segment_seq, 1);
                 }
                 SpeechEvent::SpeechEnd {
                     segment_seq,

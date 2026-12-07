@@ -33,8 +33,9 @@ The production hot path (`VoiceController`) now separates three identities:
   previous segment is still held.
 - `tick(now)` — dispatch when the deadline expires.
 
-`VoiceController::run` selects on an optional deadline. When it expires,
-`tick_turn_policy()` commits the turn. There is no polling loop.
+`VoiceController::run` selects on the earliest of three deadlines: commit,
+backchannel and interruption. `handle_timer()` services whichever is due.
+There is no polling loop.
 
 ### Profiles
 
@@ -66,6 +67,49 @@ The scorer is optional. A missing model, a SHA mismatch or a build without the
 feature falls back to the timing-only policy with a warning. `make qa` never
 loads a model.
 
+Legacy providers emit `SpeechEvent::EotCandidate` at `SegmentReady`, before the
+final ASR decode. The controller scores that PCM in parallel and caches the
+probability per `segment_seq`; `SpeechEnd` consumes it. This removes the old
+serialization: the audio judge no longer waits for the transcript.
+
+### Backchannel and re-engage
+
+While a turn is held longer than `TURN_BACKCHANNEL_MS` and before its commit
+deadline, the controller plays a short listener signal (`Mmm.`) through
+`voice::backchannel::BackchannelPlayer`. It is best-effort, one per logical
+turn, and does not allocate an LLM turn or touch the FSM.
+
+If the max hold expires and the profile is `conversation`/`dictation`, the
+controller plays `REENGAGE_PHRASE` and grants `TURN_REENGAGE_HOLD_MS` more.
+Only after that second wait does it commit the buffered turn. `command` and
+`legacy` never re-engage.
+
+### Adaptive interruption
+
+With `INTERRUPTION_MODE=adaptive`, an onset while the assistant is speaking or
+thinking does **not** cancel immediately. The controller keeps the FSM in
+`Speaking`/`Thinking`, starts a short timer, and waits for the transcript:
+
+- empty transcript or a short affirmative (`sí`, `mm-hm`, `vale`, `ok`):
+  treated as a backchannel/noise; the assistant keeps speaking and the segment
+  does not become a user turn;
+- anything else (`no`, `espera`, a full sentence): real interruption; the
+  assistant is cancelled on the transcript;
+- no transcript before `INTERRUPTION_MIN_MS`: real interruption; cancel.
+
+`INTERRUPTION_MODE=vad` restores the historical cancel-on-onset behavior.
+The timeout is the trade-off: a transcript that arrives after cancellation is
+discarded, because resuming cancelled TTS would require replaying the response.
+Backchannels are expected to be short and finish before this window.
+
+### Adaptive grace
+
+With `TURN_ADAPTIVE_ENABLED`, every continuation onset contributes the observed
+pause (`last_final → next onset`) to an EMA. After three samples, the
+conversational grace becomes `EMA + TURN_ADAPTIVE_MARGIN_MS`, clamped to the
+configured `[grace, max_hold]`. The adjustment is session-local: no model and no
+recorded corpus.
+
 ### Explicit wait
 
 The final transcript may contain an explicit request for time (`déjame
@@ -93,8 +137,9 @@ User: "Quiero contarte"        [VAD closes]
 User: "una cosa importante"    [new onset]
   policy: on_start cancels the deadline; segment joins the same turn
 
-[final pause, 900 ms pass]
-  policy: Commit
+[1.5 s of hold] policy: play "Mmm." (soft listener signal)
+[max hold]      policy: play "¿Quieres continuar?" and grant a second wait
+[second wait]   policy: Commit
 LLM receives: "Quiero contarte una cosa importante"
 ```
 
@@ -104,20 +149,20 @@ dispatched. That is a deliberate hard cap: the assistant cannot wait forever.
 
 ## Files
 
-- `src/voice/policy.rs` — pure policy and unit tests.
+- `src/voice/policy.rs` — pure policy, turn timing and unit tests.
 - `src/voice/eot.rs` — optional Smart Turn adapter (`eot-smart-turn`).
-- `src/voice/controller.rs` — wiring, timer branch and tests.
+- `src/voice/backchannel.rs` — short listener signals outside the FSM.
+- `src/voice/controller.rs` — wiring, timers and tests.
 - `crates/seneschal-common/src/config.rs` — config fields and env parsing.
-- `seneschal.pro.toml` — defaults.
+- `seneschal.pro.toml` / `seneschal.dev.toml` — defaults.
 
-## Out of scope (next iterations)
+## Out of scope (next iteration)
 
-- Backchannel audio during a hold.
-- Re-engage prompt after a long hold.
-- Speculative LLM generation before the commit.
-- Adaptive EMA of the user's pause distribution.
-- Adaptive interruption (backchannel vs real barge-in).
+- **Speculative LLM generation before commit.** It needs a provisional-turn
+  protocol (LLM, session/DB, sentence splitter and TTS holding) so a discarded
+  draft never pollutes history. This change deliberately commits only final
+  logical turns; the latency is bounded by the grace, not by a speculation
+  layer.
 
-These are deliberately not in this change: they add models/audio and need
-their own evaluation. The current change is the structural fix: acoustic
-segments no longer equal conversational turns.
+The structural fix is complete: acoustic segments no longer equal
+conversational turns.

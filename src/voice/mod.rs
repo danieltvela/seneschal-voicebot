@@ -15,6 +15,7 @@
 //! actors are the existing `seneschal-core` tasks, reused unchanged so tools
 //! and session history keep working.
 
+pub mod backchannel;
 pub mod controller;
 pub mod eot;
 pub mod policy;
@@ -34,6 +35,7 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::db::Database;
+use crate::voice::backchannel::BackchannelPlayer;
 use seneschal_common::ControlBroadcast;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::settings::HotSettings;
@@ -204,6 +206,13 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
     }
 
     // ── Controller stage: STT events → one transcript per accepted turn ──────
+    let backchannel = Arc::new(BackchannelPlayer::new(
+        Arc::clone(&deps.tts),
+        Arc::clone(&deps.audio_output),
+        Arc::clone(&deps.play_cancel),
+        Arc::clone(&deps.tts_muted),
+        deps.config.backchannel_enabled,
+    ));
     let controller = VoiceController::new(VoiceControllerDeps {
         transcript_tx: transcript_tx.clone(),
         events: Arc::clone(&deps.events),
@@ -217,6 +226,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
         no_speech_gate: deps.no_speech_gate.clone(),
         identity_analyzer: deps.identity_analyzer.clone(),
         filler_controller: Some(Arc::clone(&deps.filler_controller)),
+        backchannel: Some(backchannel),
         config: deps.config.clone(),
         hot_settings: Arc::clone(&deps.hot_settings),
         t_vad_end: Arc::clone(&deps.t_vad_end),

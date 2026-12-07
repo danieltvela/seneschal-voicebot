@@ -161,6 +161,9 @@ pub struct TurnPolicy {
     config: TurnPolicyConfig,
     pending: Option<PendingTurn>,
     deadline: Option<Instant>,
+    /// True when the current deadline is the profile's max hold (the point at
+    /// which a re-engage is allowed), not the short commit grace.
+    deadline_is_max: bool,
 }
 
 impl TurnPolicy {
@@ -169,11 +172,29 @@ impl TurnPolicy {
             config,
             pending: None,
             deadline: None,
+            deadline_is_max: false,
         }
+    }
+
+    /// True when the held deadline is the max hold (not the short grace).
+    pub fn deadline_is_max(&self) -> bool {
+        self.deadline_is_max
     }
 
     pub fn profile(&self) -> TurnProfile {
         self.config.profile
+    }
+
+    /// Current conversational commit grace (after any adaptive update).
+    pub fn commit_grace_ms(&self) -> u64 {
+        self.config.commit_grace_ms
+    }
+
+    /// Update the conversational commit grace from the observed user pauses.
+    /// The max hold is kept at least as large as the new grace.
+    pub fn set_commit_grace_ms(&mut self, ms: u64) {
+        self.config.commit_grace_ms = ms;
+        self.config.max_hold_ms = self.config.max_hold_ms.max(ms);
     }
 
     pub fn is_pending(&self) -> bool {
@@ -211,6 +232,7 @@ impl TurnPolicy {
             });
         }
         self.deadline = None;
+        self.deadline_is_max = false;
         TurnAction::None
     }
 
@@ -270,6 +292,7 @@ impl TurnPolicy {
         if let Some(turn) = self.pending.as_mut() {
             turn.explicit_wait = explicit;
         }
+        self.deadline_is_max = delay >= self.bounds(&latest_text).1;
         self.deadline = Some(now + std::time::Duration::from_millis(delay));
         TurnAction::Wait {
             deadline: self.deadline.unwrap(),
@@ -294,6 +317,7 @@ impl TurnPolicy {
             if turn.segments.is_empty() {
                 self.pending = None;
                 self.deadline = None;
+                self.deadline_is_max = false;
                 return TurnAction::None;
             }
         }
@@ -321,6 +345,7 @@ impl TurnPolicy {
             if turn.segments.is_empty() {
                 self.pending = None;
                 self.deadline = None;
+                self.deadline_is_max = false;
                 return TurnAction::None;
             }
         }
@@ -342,6 +367,7 @@ impl TurnPolicy {
         if turn.segments.is_empty() {
             self.pending = None;
             self.deadline = None;
+            self.deadline_is_max = false;
             return TurnAction::None;
         }
         let Some(deadline) = self.deadline else {
@@ -356,10 +382,28 @@ impl TurnPolicy {
         }
     }
 
+    /// Extend the held turn by `ms` after a soft re-engage prompt. This is
+    /// the second, shorter wait granted before the buffered turn is committed.
+    pub fn extend(&mut self, now: Instant, ms: u64) -> TurnAction {
+        let has_text = self
+            .pending
+            .as_ref()
+            .is_some_and(|turn| !turn.segments.is_empty());
+        if !has_text {
+            return TurnAction::None;
+        }
+        self.deadline = Some(now + std::time::Duration::from_millis(ms));
+        self.deadline_is_max = false;
+        TurnAction::Wait {
+            deadline: self.deadline.expect("deadline just set"),
+        }
+    }
+
     /// Drop the held turn (shutdown, hard reset).
     pub fn reset(&mut self) {
         self.pending = None;
         self.deadline = None;
+        self.deadline_is_max = false;
     }
 
     fn ensure_pending(&mut self, seq: u64) -> &mut PendingTurn {
@@ -376,6 +420,7 @@ impl TurnPolicy {
 
     fn take_pending(&mut self) -> Option<PendingTurn> {
         self.deadline = None;
+        self.deadline_is_max = false;
         let turn = self.pending.take()?;
         if turn.segments.is_empty() || turn.text().trim().is_empty() {
             return None;
@@ -384,11 +429,17 @@ impl TurnPolicy {
     }
 
     fn rearm_pending(&mut self, now: Instant) -> Option<Instant> {
-        let delay = {
+        let (delay, max_hold) = {
             let turn = self.pending.as_ref()?;
-            self.rearm_delay(turn)
+            let text = turn
+                .segments
+                .last()
+                .map(|segment| segment.text.as_str())
+                .unwrap_or("");
+            (self.rearm_delay(turn), self.bounds(text).1)
         };
         self.deadline = Some(now + delay);
+        self.deadline_is_max = delay.as_millis() as u64 >= max_hold;
         self.deadline
     }
 
@@ -441,6 +492,76 @@ impl TurnPolicy {
         };
         delay.min(max_hold).max(grace)
     }
+}
+
+/// A short listener response while the assistant is speaking ("sí", "mm-hm").
+/// Negative tokens and any continuation ("sí, pero...") are real turns.
+pub fn is_backchannel(text: &str) -> bool {
+    let normalized = text.to_lowercase();
+    let words: Vec<&str> = normalized
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    if words.len() > 3 {
+        return false;
+    }
+    const NEGATIVE: &[&str] = &[
+        "no", "nunca", "nada", "espera", "para", "stop", "wait", "hold", "nah", "nope",
+    ];
+    const POSITIVE: &[&str] = &[
+        "sí",
+        "si",
+        "vale",
+        "ok",
+        "okay",
+        "okey",
+        "mm",
+        "mmm",
+        "mhm",
+        "mhmm",
+        "mm-hm",
+        "mmhmm",
+        "ajá",
+        "aja",
+        "ya",
+        "claro",
+        "correcto",
+        "entiendo",
+        "bueno",
+        "perfecto",
+        "genial",
+        "exacto",
+        "cierto",
+        "gracias",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "right",
+        "sure",
+        "got",
+        "it",
+        "thanks",
+        "thank",
+        "you",
+        "great",
+        "perfect",
+        "cool",
+        "exactly",
+        "correct",
+        "true",
+        "interesting",
+        "ah",
+        "oh",
+    ];
+    if words.iter().any(|word| NEGATIVE.contains(word)) {
+        return false;
+    }
+    words.iter().all(|word| POSITIVE.contains(word))
 }
 
 /// Explicit requests to give the user time to think.
@@ -736,6 +857,31 @@ mod tests {
         match policy.tick(later + Duration::from_millis(900)) {
             TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "quiero contarte una cosa"),
             other => panic!("expected Dispatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backchannel_tokens_are_classified_conservatively() {
+        assert!(is_backchannel("sí"));
+        assert!(is_backchannel("sí, claro"));
+        assert!(is_backchannel("mm-hm"));
+        assert!(is_backchannel(""));
+        assert!(!is_backchannel("sí, pero escucha"));
+        assert!(!is_backchannel("no"));
+        assert!(!is_backchannel("espera un momento"));
+    }
+
+    #[test]
+    fn extend_rearms_a_held_turn() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, now);
+        let _ = final_for(&mut policy, 1, "hola", Some(0.1), now);
+        match policy.extend(now, 500) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, now + Duration::from_millis(500))
+            }
+            other => panic!("expected Wait, got {other:?}"),
         }
     }
 

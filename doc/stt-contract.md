@@ -131,6 +131,10 @@ behavior.
 *Locked by `voice::policy::tests::*`, the conversational controller tests in
 `src/voice/controller.rs`, and `voice::tests::*` (which run `legacy`).*
 
+Legacy providers may emit a read-only `EotCandidate` at `SegmentReady`, before
+the final decode. It carries PCM for the optional audio EOT scorer and never
+becomes a transcript, dispatches a turn or changes the final/abort contract.
+
 ## Configuration
 
 | Key | Default | Effect |
