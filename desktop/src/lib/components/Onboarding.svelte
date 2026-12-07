@@ -74,14 +74,19 @@
     draft ? { sttProvider: draft.sttProvider, ttsProvider: draft.ttsProvider } : null,
   );
   const models = $derived(relevantModels($modelCatalog, selection ?? { sttProvider: "", ttsProvider: "" }));
+  const eotModels = $derived(models.filter((entry) => entry.backend === "smart_turn"));
+  const localModels = $derived(models.filter((entry) => entry.backend !== "smart_turn"));
+  const eotReady = $derived(
+    eotModels.length > 0 && eotModels.every((entry) => entry.state === "installed"),
+  );
   const missing = $derived(missingModels($modelCatalog, modelIds));
   const nemoSelected = $derived(
     selection?.sttProvider === "nemotron" && selection?.ttsProvider === "openai",
   );
   const nemoOk = $derived(nemoReady($nemoServices ?? []));
-  const localModelsReady = $derived(
-    !localBackend(selection ?? { sttProvider: "", ttsProvider: "" }) || missing.length === 0,
-  );
+  // The EOT model is required for every backend, including remote/native
+  // engines, so the missing closure is the single readiness signal.
+  const localModelsReady = $derived(missing.length === 0);
   const modelsReady = $derived(localModelsReady && (!nemoSelected || nemoOk));
   const selectedSttModel = $derived(
     modelIds.some((id) => $modelCatalog?.models.find((model) => model.id === id)?.backend === "whisper" ||
@@ -91,11 +96,11 @@
     modelIds.some((id) => $modelCatalog?.models.find((model) => model.id === id)?.backend === "kokoro"),
   );
   const modelsValid = $derived(
-    !localBackend(selection ?? { sttProvider: "", ttsProvider: "" }) ||
-      ((selection?.sttProvider === "whisper" || selection?.sttProvider === "parakeet"
-        ? selectedSttModel
-        : true) &&
-        (selection?.ttsProvider === "kokoro" ? selectedTtsModel : true)),
+    (selection?.sttProvider === "whisper" || selection?.sttProvider === "parakeet"
+      ? selectedSttModel
+      : true) &&
+      (selection?.ttsProvider === "kokoro" ? selectedTtsModel : true) &&
+      eotReady,
   );
 
   async function initialize(): Promise<void> {
@@ -204,7 +209,9 @@
   }
 
   function chooseModel(entry: ModelEntry, checked: boolean): void {
-    if (!draft || entry.backend === "silero") return;
+    // Smart Turn is required: the checkbox is informational and cannot be
+    // unchecked. Silero is pulled in as a dependency of the STT model.
+    if (!draft || entry.backend === "silero" || entry.backend === "smart_turn") return;
     const purpose = entry.purpose;
     let next = modelIds.filter((id) => {
       const candidate = $modelCatalog?.models.find((model) => model.id === id);
@@ -448,9 +455,49 @@
         <button type="button" onclick={() => goTo("models")} disabled={busy}>Continue</button>
       </div>
     {:else if step === "models" && selection}
-      {#if localBackend(selection)}
+      {#if eotModels.length > 0}
+        <h3>Turn detection (required)</h3>
         <div class="model-grid">
-          {#each models as entry (entry.id)}
+          {#each eotModels as entry (entry.id)}
+            {@const progress = effectiveProgress(entry, $modelProgress)}
+            <article class="card">
+              <label class="model-title">
+                <input
+                  type="checkbox"
+                  checked={isModelChecked(entry)}
+                  disabled
+                  onchange={() => {}}
+                />
+                <span>{entry.label}</span>
+                <span class="badge purpose">Required</span>
+              </label>
+              <p class="muted small">
+                {formatBytes(entry.total_bytes)} · {entry.state}
+                {#if progress}
+                  · {phaseLabel(progress.phase)}
+                  {#if progress.total}
+                    ({Math.round((progress.downloaded / progress.total) * 100)}%)
+                  {/if}
+                {/if}
+              </p>
+              {#if entry.state === "missing" || entry.state === "partial"}
+                <button
+                  type="button"
+                  onclick={() => downloadOne(entry)}
+                  disabled={downloading !== null}
+                >
+                  Download
+                </button>
+              {/if}
+            </article>
+          {/each}
+        </div>
+      {/if}
+
+      {#if localBackend(selection) && localModels.length > 0}
+        <h3>Speech engines</h3>
+        <div class="model-grid">
+          {#each localModels as entry (entry.id)}
             {@const progress = effectiveProgress(entry, $modelProgress)}
             <article class="card">
               <label class="model-title">
@@ -510,7 +557,9 @@
           <p class="hint">Start both NeMo services before continuing, or choose local engines.</p>
         {/if}
       {:else}
-        <p class="muted">No downloads are required for the selected native engines.</p>
+        <p class="muted">
+          The native engines need no speech-model downloads. The turn-detection model above is still required.
+        </p>
       {/if}
       <div class="nav">
         <button type="button" class="secondary" onclick={back} disabled={busy}>Back</button>

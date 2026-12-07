@@ -98,7 +98,7 @@ jobs:
           key: cli-${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked --bin seneschal --target ${{ matrix.target }} --features speech,avspeech,tui,parakeet
+        run: cargo build --release --locked --bin seneschal --target ${{ matrix.target }} --features speech,avspeech,tui,parakeet,eot-smart-turn
 
       - name: Package
         run: |
@@ -140,7 +140,7 @@ jobs:
           key: cli-linux
 
       - name: Build
-        run: cargo build --release --locked --bin seneschal --features kokoro
+        run: cargo build --release --locked --bin seneschal --features kokoro,eot-smart-turn
 
       - name: Package
         run: |

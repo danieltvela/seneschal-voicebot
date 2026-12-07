@@ -53,6 +53,7 @@
     "kokoro_model",
     "kokoro_voices",
     "vad_model",
+    "eot_model_path",
   ]);
 
   let form = $state<Record<string, FormValue>>({});
@@ -121,6 +122,12 @@
         (candidate) => candidate.value === value,
       );
       if (option?.voices) setForm("kokoro_voices", option.voices);
+    }
+    if (field.key === "eot_model_path") {
+      const option = modelOptionsFor("eot_model_path").find(
+        (candidate) => candidate.value === value,
+      );
+      if (option?.sha256) setForm("eot_model_sha256", option.sha256);
     }
   }
 

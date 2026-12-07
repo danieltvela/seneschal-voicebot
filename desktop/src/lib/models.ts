@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { settings, type SettingsApplyResponse } from "./settings";
 
-export type ModelPurpose = "stt" | "tts" | "vad" | "speaker";
+export type ModelPurpose = "stt" | "tts" | "vad" | "speaker" | "eot";
 export type ModelBackend =
   | "whisper"
   | "parakeet"
   | "silero"
   | "kokoro"
+  | "smart_turn"
   | "nemotron_asr"
   | "magpie_tts";
 export type ModelState = "missing" | "partial" | "installed" | "downloading";
@@ -220,6 +221,7 @@ export function purposeLabel(purpose: ModelPurpose): string {
     tts: "TTS",
     vad: "VAD",
     speaker: "Speaker",
+    eot: "EOT",
   };
   return labels[purpose] ?? purpose;
 }
@@ -271,6 +273,8 @@ export interface ModelOption {
   modelId: string;
   /** Paired voices path for Kokoro bundles. */
   voices?: string;
+  /** Pinned SHA-256, for the EOT model. */
+  sha256?: string;
 }
 
 /** Installed-model options for the Settings selectors (issue #35). */
@@ -332,6 +336,21 @@ export function modelOptionsForField(
           modelId: model.id,
         }))
         .filter((option) => option.value !== "");
+    case "eot_model_path":
+      return installed
+        .filter((model) => model.backend === "smart_turn")
+        .map((model) => {
+          const file = model.files.find(
+            (candidate) => candidate.present && candidate.path.endsWith(".onnx"),
+          );
+          return {
+            value: managedFilePath(catalog, model, (path) => path.endsWith(".onnx")) ?? "",
+            label: model.label,
+            modelId: model.id,
+            sha256: file?.sha256 ?? undefined,
+          };
+        })
+        .filter((option) => option.value !== "");
     default:
       return [];
   }
@@ -345,6 +364,7 @@ export function isModelField(key: string): boolean {
     "kokoro_model",
     "kokoro_voices",
     "vad_model",
+    "eot_model_path",
   ].includes(key);
 }
 

@@ -38,6 +38,8 @@ pub enum ModelError {
     NotInstalled(String),
     #[error("dependency '{1}' of model '{0}' is not installed")]
     DependencyMissing(String, String),
+    #[error("model '{0}' is required by the conversational turn policy")]
+    Required(String),
     #[error("model '{0}' is in use by the active configuration")]
     InUse(String),
     #[error("the NeMo weights are incomplete; download them before starting the service")]
@@ -60,6 +62,7 @@ impl ModelError {
             Self::DownloadNotRunning(_) => "download_not_running",
             Self::NotInstalled(_) => "model_not_installed",
             Self::DependencyMissing(..) => "dependency_missing",
+            Self::Required(_) => "model_required",
             Self::InUse(_) => "model_in_use",
             Self::WeightsMissing => "weights_missing",
             Self::Validation(_) => "validation_failed",
@@ -76,6 +79,7 @@ impl ModelError {
             | Self::DownloadNotRunning(_)
             | Self::NotInstalled(_)
             | Self::DependencyMissing(..)
+            | Self::Required(_)
             | Self::InUse(_)
             | Self::WeightsMissing => 409,
             Self::Validation(_) => 422,
@@ -90,6 +94,10 @@ impl ModelError {
             Self::DependencyMissing(model, dep) => {
                 Some(format!("Download '{dep}' first, then activate '{model}'."))
             }
+            Self::Required(_) => Some(
+                "Smart Turn is required: it detects thinking pauses for the conversational turn policy."
+                    .to_string(),
+            ),
             Self::InUse(_) => Some(
                 "Switch the active model in Settings first, then delete this one.".to_string(),
             ),
@@ -178,6 +186,10 @@ impl ModelControl {
                         && self.configured_file_matches(&config.kokoro_model, spec)
                         && self.configured_file_matches(&config.kokoro_voices, spec)
                 }
+                seneschal_models::ModelBackend::SmartTurn => config
+                    .eot_model_path
+                    .as_deref()
+                    .is_some_and(|path| self.configured_file_matches(path, spec)),
                 seneschal_models::ModelBackend::NemotronAsr
                 | seneschal_models::ModelBackend::MagpieTts => false,
             };
@@ -317,6 +329,12 @@ impl ModelControl {
                     }
                 }
             }
+            seneschal_models::ModelBackend::SmartTurn => {
+                if let Some(file) = spec.files.first() {
+                    patch.eot_model_path = Some(abs(&file.rel_path));
+                    patch.eot_model_sha256 = file.sha256.clone();
+                }
+            }
             _ => {}
         }
         if spec.requires.iter().any(|dep| dep == SILERO_VAD_ID)
@@ -331,6 +349,13 @@ impl ModelControl {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), ModelError> {
+        if self
+            .manager
+            .spec(id)
+            .is_some_and(|spec| spec.backend == seneschal_models::ModelBackend::SmartTurn)
+        {
+            return Err(ModelError::Required(id.to_string()));
+        }
         let config = self.settings.config().await;
         let active = self.active_ids(&config);
         let in_use = active.contains(id);
@@ -526,5 +551,10 @@ mod tests {
 
         let error = ModelError::UnknownModel("nope".to_string());
         assert_eq!(error.status_code(), 404);
+
+        let error = ModelError::Required("smart-turn-v3.2".to_string());
+        assert_eq!(error.code(), "model_required");
+        assert_eq!(error.status_code(), 409);
+        assert!(error.hint().is_some());
     }
 }

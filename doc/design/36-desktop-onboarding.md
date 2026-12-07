@@ -55,8 +55,11 @@ duplicating models or settings.
 7. **Model selection reuses the model manager.**
    The catalog is filtered to the selected backends, dependencies (for example
    Silero VAD) are included, downloads use the existing resumable progress flow,
-   and activation reuses `POST /control/models/{id}/activate`. Re-running does
-   not re-download installed models or reapply unchanged settings.
+   and activation reuses `POST /control/models/{id}/activate`. Smart Turn v3.2
+   is always included and cannot be skipped: it is the EOT signal the
+   conversational turn policy needs, including for remote/native STT and TTS.
+   Re-running does not re-download installed models or reapply unchanged
+   settings.
 
 8. **Completion requires audible confirmation.**
    After the final restart the wizard asks whether the greeting was heard. Only

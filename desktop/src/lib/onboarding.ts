@@ -159,6 +159,9 @@ export function relevantModels(
 ): ModelEntry[] {
   if (!catalog) return [];
   return catalog.models.filter((model) => {
+    // Turn detection is required regardless of the STT/TTS backend: it is the
+    // difference between a command and a thinking pause.
+    if (model.backend === "smart_turn") return true;
     if (model.backend === "silero") {
       return selection.sttProvider === "whisper" || selection.sttProvider === "parakeet";
     }
@@ -177,7 +180,10 @@ export function requiredModelClosure(
   if (!catalog) return [];
   const byId = new Map(catalog.models.map((model) => [model.id, model]));
   const selected = new Set(selectedIds);
-  const queue = [...selectedIds];
+  // The EOT model is a hard requirement of the conversational turn policy.
+  const eot = catalog.models.find((model) => model.backend === "smart_turn");
+  if (eot && !selected.has(eot.id)) selected.add(eot.id);
+  const queue = [...selected];
   while (queue.length > 0) {
     const model = byId.get(queue.pop() ?? "");
     for (const required of model?.requires ?? []) {
@@ -225,6 +231,9 @@ export function defaultModelIds(
     const kokoro = catalog.models.find((model) => model.backend === "kokoro");
     if (kokoro) ids.push(kokoro.id);
   }
+  // Smart Turn is required even when STT/TTS are remote/native.
+  const eot = catalog.models.find((model) => model.backend === "smart_turn");
+  if (eot) ids.push(eot.id);
   return requiredModelClosure(catalog, ids);
 }
 

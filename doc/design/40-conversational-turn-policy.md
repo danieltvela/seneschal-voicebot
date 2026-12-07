@@ -63,9 +63,11 @@ segment with Smart Turn v3.2:
 - no scorer: use the grace unless the transcript has an obviously incomplete
   tail (conjunction/preposition/article), then use the max hold.
 
-The scorer is optional. A missing model, a SHA mismatch or a build without the
-feature falls back to the timing-only policy with a warning. `make qa` never
-loads a model.
+The scorer is **required** in the installer and desktop model manager: Smart
+Turn is part of the model catalog and the first-run wizard cannot continue
+without it. A source build without the feature, or a runtime with a missing
+model/SHA mismatch, falls back to the timing-only policy with a warning.
+`make qa` never loads a model.
 
 Legacy providers emit `SpeechEvent::EotCandidate` at `SegmentReady`, before the
 final ASR decode. The controller scores that PCM in parallel and caches the

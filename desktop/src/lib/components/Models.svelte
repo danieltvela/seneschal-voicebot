@@ -221,7 +221,7 @@
               Use model
             </button>
           {/if}
-          {#if !entry.active && entry.state !== "downloading"}
+          {#if !entry.active && entry.state !== "downloading" && entry.backend !== "smart_turn"}
             {#if confirmingDelete === entry.id}
               <button
                 type="button"

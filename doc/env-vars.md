@@ -36,8 +36,8 @@ Read from `.env` (dotenvy loads automatically):
 | `TURN_EXPLICIT_WAIT_MS` | `12000` | Hold duration when the transcript explicitly asks for time (`déjame pensar`, `un momento`, `let me think`). |
 | `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final uses the short commit grace. |
 | `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final uses the full max hold. |
-| `EOT_MODEL_PATH` | _(empty)_ | Optional pinned Smart Turn v3.2 ONNX artifact. Requires the `eot-smart-turn` build feature and `EOT_MODEL_SHA256`; empty selects the timing-only policy. |
-| `EOT_MODEL_SHA256` | _(empty)_ | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. |
+| `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to the timing-only policy. Requires the `eot-smart-turn` build feature. |
+| `EOT_MODEL_SHA256` | installer/desktop pinned SHA | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. The installer and model manager supply it automatically. |
 | `TURN_BACKCHANNEL_MS` | `1500` | Soft listener signal (`Mmm.`) while a turn is held longer than this. `0` disables it. |
 | `BACKCHANNEL_ENABLED` | `true` | Master switch for the backchannel phrase. |
 | `BACKCHANNEL_PHRASE` | `Mmm.` | Text synthesized for the listener signal. |

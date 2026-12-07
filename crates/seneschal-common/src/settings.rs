@@ -68,6 +68,12 @@ pub struct SettingsPatch {
     /// Path to the Silero VAD model used by the local STT providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vad_model: Option<String>,
+    /// Smart Turn v3.2 ONNX end-of-turn model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eot_model_path: Option<String>,
+    /// Pinned SHA-256 of the EOT model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eot_model_sha256: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_provider: Option<String>,
@@ -260,6 +266,20 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         label: "Parakeet model dir",
         category: "stt",
         env_var: "PARAKEET_MODEL_DIR",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "eot_model_path",
+        label: "End-of-turn model",
+        category: "stt",
+        env_var: "EOT_MODEL_PATH",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "eot_model_sha256",
+        label: "End-of-turn SHA-256",
+        category: "stt",
+        env_var: "EOT_MODEL_SHA256",
         tier: SettingTier::Restart,
     },
     SettingSpec {

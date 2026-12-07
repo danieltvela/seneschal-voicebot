@@ -76,6 +76,7 @@ describe("model manager helpers", () => {
     expect(modelStateLabel("partial")).toBe("Partial");
     expect(phaseLabel("cancelled")).toBe("Cancelled");
     expect(purposeLabel("stt")).toBe("STT");
+    expect(purposeLabel("eot")).toBe("EOT");
     expect(containerStateLabel("model_mismatch")).toBe("Model mismatch");
     expect(weightsStateLabel("downloading")).toBe("Downloading");
   });
@@ -167,9 +168,36 @@ describe("model manager helpers", () => {
     );
   });
 
+  it("exposes the Smart Turn bundle as an EOT Settings option", () => {
+    const eot = entry({
+      id: "smart-turn-v3.2",
+      label: "Smart Turn v3.2",
+      backend: "smart_turn",
+      purpose: "eot",
+      files: [
+        {
+          path: "smart-turn-v3.2-cpu.onnx",
+          url: "https://example.invalid/smart-turn-v3.2-cpu.onnx",
+          size_bytes: 8_679_182,
+          sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+          present: true,
+          verified: true,
+          legacy: false,
+        },
+      ],
+    });
+    const options = modelOptionsForField(catalog([eot]), "eot_model_path");
+    expect(options).toHaveLength(1);
+    expect(options[0].value).toContain("smart-turn-v3.2-cpu.onnx");
+    expect(options[0].sha256).toBe(
+      "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+    );
+  });
+
   it("classifies the Settings fields backed by the catalog", () => {
     expect(isModelField("kokoro_model")).toBe(true);
     expect(isModelField("vad_model")).toBe(true);
+    expect(isModelField("eot_model_path")).toBe(true);
     expect(isModelField("stt_model")).toBe(false);
     expect(isModelField("llm_model")).toBe(false);
   });

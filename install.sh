@@ -14,6 +14,8 @@
 #   SENESCHAL_VERSION — pin a release tag, e.g. v1.2.0 (default: latest)
 #   STT_PROVIDER        — parakeet | whisper (default: parakeet)
 #   PARAKEET_MODEL_BASE — base URL for Parakeet model files (default: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main)
+#   EOT_MODEL_URL       — Smart Turn v3.2 ONNX URL (required, downloaded by default)
+#   EOT_MODEL_SHA256    — expected Smart Turn SHA-256 (pinned; override only for a new artifact)
 #
 set -e
 
@@ -82,12 +84,10 @@ if [ "$_INTERACTIVE" = "0" ]; then
     # Non-interactive mode — skip all prompts, use defaults
     :
 elif [ ! -t 0 ]; then
-    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-        exec </dev/tty || {
-            warn "Could not redirect stdin to /dev/tty."
-            warn "Falling back to non-interactive mode (using defaults)."
-            _INTERACTIVE=0
-        }
+    # Test the open before `exec </dev/tty`: in containers /dev/tty may be
+    # listed as readable but the redirection itself fails under `set -e`.
+    if { : </dev/tty; } 2>/dev/null && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        exec </dev/tty
     else
         warn "stdin is not a TTY and /dev/tty is unavailable."
         warn "Falling back to non-interactive mode (using defaults)."
@@ -230,6 +230,12 @@ _apply_defaults() {
     KOKORO_VOICES_URL="${KOKORO_VOICES_URL:-https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin}"
     VAD_MODEL_URL="${VAD_MODEL_URL:-https://huggingface.co/ggml-org/silero-v5.1.2/resolve/main/ggml-silero-v5.1.2.bin}"
     PARAKEET_MODEL_BASE="${PARAKEET_MODEL_BASE:-https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main}"
+    # Smart Turn v3.2 is the end-of-turn model required by the conversational
+    # turn policy. The installer treats it as required, like the VAD.
+    EOT_MODEL_URL="${EOT_MODEL_URL:-https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx}"
+    EOT_MODEL_SHA256_DEFAULT="2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
+    EOT_MODEL_SHA256="${EOT_MODEL_SHA256:-$EOT_MODEL_SHA256_DEFAULT}"
+    EOT_MODEL_SHA256="$(printf '%s' "$EOT_MODEL_SHA256" | tr '[:upper:]' '[:lower:]')"
 
     SENESCHAL_BIN_DIR="$SENESCHAL_HOME/bin"
     SENESCHAL_MODELS_DIR="$SENESCHAL_HOME/models"
@@ -277,6 +283,17 @@ download() {
         }
     else
         error "Neither curl nor wget found. Please install one and re-run."
+    fi
+}
+
+# ── Utility: SHA-256 of a file (Linux sha256sum / macOS shasum) ───────────────
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        error "Neither sha256sum nor shasum found; cannot verify the EOT model."
     fi
 }
 
@@ -567,6 +584,35 @@ install_vad_model() {
     warn "  Downloading Silero VAD model (~10 MB)..."
     download "$VAD_MODEL_URL" "$_dest" "Silero VAD"
     info "  VAD model installed."
+}
+
+# ── Step 4.6: Download Smart Turn EOT model (required) ───────────────────────
+# The conversational turn policy uses this small ONNX model at every VAD
+# close. It is not optional: commands still work without it, but long
+# conversations lose the acoustic "is the user thinking?" signal.
+install_eot_model() {
+    step "Installing Smart Turn EOT model (required)"
+    _dest="$SENESCHAL_MODELS_DIR/smart-turn-v3.2-cpu.onnx"
+
+    if [ -f "$_dest" ]; then
+        _actual="$(sha256_file "$_dest")"
+        if [ "$_actual" = "$EOT_MODEL_SHA256" ]; then
+            info "  Already present and verified — skipping."
+            return
+        fi
+        warn "  Existing Smart Turn checksum mismatch — replacing it."
+        rm -f "$_dest"
+    fi
+
+    warn "  Downloading Smart Turn v3.2 (~8 MB)..."
+    download "$EOT_MODEL_URL" "$_dest" "Smart Turn v3.2 EOT model"
+
+    _actual="$(sha256_file "$_dest")"
+    if [ "$_actual" != "$EOT_MODEL_SHA256" ]; then
+        rm -f "$_dest"
+        error "Smart Turn checksum mismatch: expected $EOT_MODEL_SHA256, got $_actual"
+    fi
+    info "  Smart Turn EOT model installed and verified: $_dest"
 }
 
 # ── Step 4.2: Download Parakeet STT model ─────────────────────────────────
@@ -1584,6 +1630,12 @@ ${_SEARCH_CONFIG:-brave_public_search_enabled = true}
 # TTS
 $_tts_config
 
+# Turn-taking / end-of-turn (Smart Turn v3.2, required)
+eot_model_path = "${SENESCHAL_MODELS_DIR}/smart-turn-v3.2-cpu.onnx"
+eot_model_sha256 = "${EOT_MODEL_SHA256}"
+turn_policy = "conversation"
+interruption_mode = "adaptive"
+
 llm_system_prompt = """${_system_prompt}"""
 
 CONFIGEOF
@@ -1792,6 +1844,7 @@ main() {
         install_parakeet_model
     fi
     install_vad_model
+    install_eot_model
 
     # LLM provider config (own provider or install mlx-lm on macOS)
     configure_llm_provider

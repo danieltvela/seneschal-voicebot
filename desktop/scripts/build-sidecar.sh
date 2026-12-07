@@ -14,15 +14,6 @@ DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${DESKTOP_DIR}/.." && pwd)"
 BINARIES_DIR="${DESKTOP_DIR}/src-tauri/binaries"
 
-if [[ -n "${SENESCHAL_SIDECAR_FEATURES:-}" ]]; then
-    FEATURES="${SENESCHAL_SIDECAR_FEATURES}"
-elif [[ "$(uname -s)" = "Darwin" ]]; then
-    # Native STT/TTS baseline for first-run onboarding (#36), plus OpenAI TTS
-    # so provider switching stays first-class in Settings (#33).
-    FEATURES="control,avspeech,speech,openai-tts"
-else
-    FEATURES="control,kokoro,openai-tts"
-fi
 TARGET_TRIPLE="${1:-${SENESCHAL_SIDECAR_TARGET:-}}"
 if [[ -z "${TARGET_TRIPLE}" ]]; then
     TARGET_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
@@ -30,6 +21,21 @@ fi
 if [[ -z "${TARGET_TRIPLE}" ]]; then
     echo "could not determine the rustc host target triple" >&2
     exit 1
+fi
+
+if [[ -n "${SENESCHAL_SIDECAR_FEATURES:-}" ]]; then
+    FEATURES="${SENESCHAL_SIDECAR_FEATURES}"
+elif [[ "$(uname -s)" = "Darwin" ]]; then
+    # Native STT/TTS baseline for first-run onboarding (#36), plus OpenAI TTS
+    # so provider switching stays first-class in Settings (#33).
+    FEATURES="control,avspeech,speech,openai-tts"
+    # ONNX Runtime no longer ships Intel macOS binaries. Smart Turn is
+    # available on Apple Silicon; Intel Macs keep the timing-only policy.
+    if [[ "${TARGET_TRIPLE}" = "aarch64-apple-darwin" ]]; then
+        FEATURES="${FEATURES},eot-smart-turn"
+    fi
+else
+    FEATURES="control,kokoro,openai-tts,eot-smart-turn"
 fi
 
 mkdir -p "${BINARIES_DIR}"

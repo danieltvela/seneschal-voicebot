@@ -375,6 +375,20 @@ impl SettingsService {
                 non_empty(value, "VAD model path cannot be empty"),
             );
         }
+        if let Some(value) = &patch.eot_model_path {
+            consider("eot_model_path", SettingTier::Restart);
+            check(
+                "eot_model_path",
+                non_empty(value, "End-of-turn model path cannot be empty"),
+            );
+        }
+        if let Some(value) = &patch.eot_model_sha256 {
+            consider("eot_model_sha256", SettingTier::Restart);
+            check(
+                "eot_model_sha256",
+                validate_sha256(value, "End-of-turn SHA-256 must be 64 hex characters"),
+            );
+        }
         if patch.parakeet_model_dir.is_some() {
             consider("parakeet_model_dir", SettingTier::Restart);
             if config.stt_provider == "parakeet" && config.parakeet_model_dir.is_none() {
@@ -571,6 +585,12 @@ fn apply_patch_to_config(config: &mut seneschal_common::config::Config, patch: &
     if let Some(value) = &patch.vad_model {
         config.vad_model = value.trim().to_string();
     }
+    if let Some(value) = &patch.eot_model_path {
+        config.eot_model_path = Some(value.trim().to_string());
+    }
+    if let Some(value) = &patch.eot_model_sha256 {
+        config.eot_model_sha256 = Some(value.trim().to_ascii_lowercase());
+    }
     if let Some(value) = &patch.parakeet_model_dir {
         config.parakeet_model_dir = value
             .clone()
@@ -653,6 +673,8 @@ fn config_value(config: &seneschal_common::config::Config, key: &str) -> serde_j
         "stt_model" => serde_json::json!(config.stt_model),
         "whisper_model" => serde_json::json!(config.whisper_model),
         "vad_model" => serde_json::json!(config.vad_model),
+        "eot_model_path" => serde_json::json!(config.eot_model_path),
+        "eot_model_sha256" => serde_json::json!(config.eot_model_sha256),
         "parakeet_model_dir" => serde_json::json!(config.parakeet_model_dir),
         "tts_provider" => serde_json::json!(config.tts_provider),
         "avspeech_voice" => serde_json::json!(config.avspeech_voice),
@@ -692,6 +714,15 @@ fn non_empty(value: &str, message: &str) -> Result<(), String> {
         Err(message.to_string())
     } else {
         Ok(())
+    }
+}
+
+fn validate_sha256(value: &str, message: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(message.to_string())
     }
 }
 
@@ -766,6 +797,16 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
             "whisper_model" => {
                 document["whisper_model"] = toml_edit::value(patch.whisper_model.clone().unwrap())
             }
+            "vad_model" => {
+                document["vad_model"] = toml_edit::value(patch.vad_model.clone().unwrap())
+            }
+            "eot_model_path" => {
+                document["eot_model_path"] = toml_edit::value(patch.eot_model_path.clone().unwrap())
+            }
+            "eot_model_sha256" => {
+                document["eot_model_sha256"] =
+                    toml_edit::value(patch.eot_model_sha256.clone().unwrap())
+            }
             "parakeet_model_dir" => set_optional_string(
                 &mut document,
                 "parakeet_model_dir",
@@ -782,6 +823,12 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
             }
             "kokoro_voice" => {
                 document["kokoro_voice"] = toml_edit::value(patch.kokoro_voice.clone().unwrap())
+            }
+            "kokoro_model" => {
+                document["kokoro_model"] = toml_edit::value(patch.kokoro_model.clone().unwrap())
+            }
+            "kokoro_voices" => {
+                document["kokoro_voices"] = toml_edit::value(patch.kokoro_voices.clone().unwrap())
             }
             "kokoro_speed" => {
                 document["kokoro_speed"] = toml_f32_value(patch.kokoro_speed.unwrap())

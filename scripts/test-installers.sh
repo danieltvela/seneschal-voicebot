@@ -44,6 +44,16 @@ echo "STUB_PKE_ENCODER"      > "$FIXTURE_DIR/encoder-model.onnx"
 echo "STUB_PKE_ENCODER_DATA" > "$FIXTURE_DIR/encoder-model.onnx.data"
 echo "STUB_PKE_DECODER"      > "$FIXTURE_DIR/decoder_joint-model.onnx"
 echo "STUB_PKE_VOCAB"        > "$FIXTURE_DIR/vocab.txt"
+echo "STUB_SMART_TURN"       > "$FIXTURE_DIR/smart-turn-v3.2-cpu.onnx"
+
+# The installer verifies the Smart Turn SHA-256. Use the fixture's hash so the
+# smoke test exercises the verification path without the real 8 MB artifact.
+if command -v sha256sum >/dev/null 2>&1; then
+    EOT_FIXTURE_SHA="$(sha256sum "$FIXTURE_DIR/smart-turn-v3.2-cpu.onnx" | awk '{print $1}')"
+else
+    EOT_FIXTURE_SHA="$(shasum -a 256 "$FIXTURE_DIR/smart-turn-v3.2-cpu.onnx" | awk '{print $1}')"
+fi
+export EOT_MODEL_SHA256="$EOT_FIXTURE_SHA"
 
 # ── Mock curl ───────────────────────────────────────────────────────────────
 # Intercepts every call and serves fixture files. Also handles:
@@ -136,6 +146,8 @@ case "$URL" in
         cp "$MOCK_FIXTURE_DIR/decoder_joint-model.onnx" "$OUT_FILE" ;;
     *parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt*)
         cp "$MOCK_FIXTURE_DIR/vocab.txt" "$OUT_FILE" ;;
+    *smart-turn-v3.2-cpu.onnx*)
+        cp "$MOCK_FIXTURE_DIR/smart-turn-v3.2-cpu.onnx" "$OUT_FILE" ;;
     *)
         echo "Mock curl: unknown download URL: $URL" >&2
         exit 1
@@ -227,7 +239,7 @@ check_grep() {
 # are forwarded as KEY=VAL env pairs to `env` (no eval, no quoting gotchas).
 run_installer_noninteractive() {
     _installer="$1"; shift
-    env "$@" </dev/null sh "$_installer"
+    env "$@" </dev/null bash "$_installer"
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -260,11 +272,14 @@ check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/encoder-model.onnx.dat
 check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/decoder_joint-model.onnx" "Parakeet decoder"   || ERR=1
 check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/vocab.txt"              "Parakeet vocab"     || ERR=1
 check_file "$INSTALL_DIR/models/ggml-silero-vad.bin"            "VAD model"               || ERR=1
+check_file "$INSTALL_DIR/models/smart-turn-v3.2-cpu.onnx"       "Smart Turn EOT model"    || ERR=1
 check_file "$INSTALL_DIR/seneschal.pro.toml"                    "Default config (seneschal.pro.toml)" || ERR=1
 check_file "$INSTALL_DIR/launcher/seneschal"                   "Launcher script"         || ERR=1
 check_grep "$INSTALL_DIR/launcher/seneschal" "seneschal"        "Launcher references binary"            || ERR=1
 check_grep "$INSTALL_DIR/seneschal.pro.toml" '^stt_provider = "parakeet"'     "TOML has parakeet default" || ERR=1
 check_grep "$INSTALL_DIR/seneschal.pro.toml" '^parakeet_model_dir = ".*parakeet-tdt-0.6b-v3-onnx"' "TOML has parakeet_model_dir" || ERR=1
+check_grep "$INSTALL_DIR/seneschal.pro.toml" '^eot_model_path = ".*smart-turn-v3.2-cpu.onnx"' "TOML has eot_model_path" || ERR=1
+check_grep "$INSTALL_DIR/seneschal.pro.toml" "^eot_model_sha256 = \"$EOT_FIXTURE_SHA\"" "TOML has the EOT checksum" || ERR=1
 
 if [ "$(uname -s)" = "Linux" ]; then
     check_file "$INSTALL_DIR/models/kokoro-v1.0.onnx" "Kokoro model (Linux)" || ERR=1

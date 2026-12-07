@@ -137,6 +137,29 @@ describe("onboarding helpers", () => {
     expect(closure).toEqual(["silero", "whisper-large"]);
   });
 
+  it("keeps Smart Turn required for every backend selection", () => {
+    const entries = [
+      model({ id: "silero", backend: "silero", purpose: "vad" }),
+      model({ id: "whisper-large", backend: "whisper", purpose: "stt", requires: ["silero"] }),
+      model({ id: "kokoro", backend: "kokoro", purpose: "tts" }),
+      model({ id: "smart-turn", backend: "smart_turn", purpose: "eot", state: "missing" }),
+    ];
+    const cat = catalog(entries);
+
+    const native = relevantModels(cat, { sttProvider: "speech", ttsProvider: "avspeech" });
+    expect(native.map((entry) => entry.id)).toEqual(["smart-turn"]);
+
+    expect(requiredModelClosure(cat, ["whisper-large"])).toEqual([
+      "silero",
+      "whisper-large",
+      "smart-turn",
+    ]);
+
+    const selected = defaultModelIds(cat, { sttProvider: "whisper", ttsProvider: "kokoro" });
+    expect(selected).toEqual(["silero", "whisper-large", "kokoro", "smart-turn"]);
+    expect(missingModels(cat, selected).map((entry) => entry.id)).toEqual(["smart-turn"]);
+  });
+
   it("preselects installer-equivalent models and reports missing artifacts", () => {
     const entries = [
       model({ id: "silero", backend: "silero", purpose: "vad", state: "missing" }),

@@ -19,6 +19,8 @@ pub enum ModelPurpose {
     Tts,
     Vad,
     Speaker,
+    /// End-of-turn / turn-taking model.
+    Eot,
 }
 
 /// Which backend consumes the model. Drives activation (which settings keys
@@ -30,6 +32,8 @@ pub enum ModelBackend {
     Parakeet,
     Silero,
     Kokoro,
+    /// Smart Turn v3.2 ONNX end-of-turn detector.
+    SmartTurn,
     NemotronAsr,
     MagpieTts,
 }
@@ -96,6 +100,7 @@ const PARAKEET_BASE: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
 const KOKORO_BASE: &str =
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0";
+const SMART_TURN_BASE: &str = "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main";
 
 fn whisper(id: &str, label: &str, file_name: &str, size: u64, sha: &str) -> ModelSpec {
     ModelSpec {
@@ -136,6 +141,19 @@ pub static CATALOG: std::sync::LazyLock<Vec<ModelSpec>> = std::sync::LazyLock::n
                 "https://huggingface.co/ggml-org/silero-v5.1.2/resolve/main/ggml-silero-v5.1.2.bin",
                 885_098,
                 "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+            )],
+            requires: Vec::new(),
+        },
+        ModelSpec {
+            id: "smart-turn-v3.2".to_string(),
+            label: "Smart Turn v3.2 (end-of-turn)".to_string(),
+            purpose: ModelPurpose::Eot,
+            backend: ModelBackend::SmartTurn,
+            files: vec![file(
+                "smart-turn-v3.2-cpu.onnx",
+                &format!("{SMART_TURN_BASE}/smart-turn-v3.2-cpu.onnx"),
+                8_679_182,
+                "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
             )],
             requires: Vec::new(),
         },
@@ -248,6 +266,21 @@ mod tests {
                 assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
             }
         }
+    }
+
+    #[test]
+    fn smart_turn_is_the_required_eot_entry() {
+        let catalog = catalog();
+        let smart_turn = spec(&catalog, "smart-turn-v3.2").expect("Smart Turn entry");
+        assert_eq!(smart_turn.purpose, ModelPurpose::Eot);
+        assert_eq!(smart_turn.backend, ModelBackend::SmartTurn);
+        assert_eq!(smart_turn.files.len(), 1);
+        assert_eq!(smart_turn.files[0].rel_path, "smart-turn-v3.2-cpu.onnx");
+        assert_eq!(
+            smart_turn.files[0].sha256.as_deref(),
+            Some("2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f")
+        );
+        assert!(smart_turn.requires.is_empty());
     }
 
     #[test]
