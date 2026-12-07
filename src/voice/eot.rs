@@ -119,4 +119,22 @@ mod tests {
         assert!(config.eot_model_path.is_none());
         assert!(from_config(&config).is_none());
     }
+
+    #[test]
+    #[ignore = "requires EOT_MODEL_PATH + EOT_MODEL_SHA256 and the pinned ONNX artifact"]
+    fn smart_turn_scores_a_causal_audio_buffer() {
+        let path = std::env::var("EOT_MODEL_PATH").expect("EOT_MODEL_PATH");
+        let sha = std::env::var("EOT_MODEL_SHA256").expect("EOT_MODEL_SHA256");
+        let mut config = Config::embedded_defaults();
+        config.eot_model_path = Some(path);
+        config.eot_model_sha256 = Some(sha);
+        let scorer = from_config(&config).expect("pinned Smart Turn model loads");
+        let probability = scorer
+            .score(&vec![0.0_f32; 16_000])
+            .expect("inference on one second of silence succeeds");
+        assert!(
+            (0.0..=1.0).contains(&probability),
+            "probability out of range: {probability}"
+        );
+    }
 }

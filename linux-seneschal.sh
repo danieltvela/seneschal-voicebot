@@ -14,6 +14,8 @@
 #     idioma. Alternativa remota: nemotron-asr (:8026) vía STT_PROVIDER=nemotron.
 #   - TTS: Kokoro local (ONNX + espeak-ng embebido) fijado a CPU con
 #     `TTS_GPU=cpu`, para dejar toda la VRAM al LLM (magpie-tts no se usa).
+#   - Turn-taking: política conversacional (merge de pausas), backchannel,
+#     re-engage, interrupción adaptativa y EOT Smart Turn v3.2 local.
 #
 # Requisitos de build en Debian/Ubuntu (una sola vez):
 #   sudo apt-get install -y pkg-config libssl-dev libasound2-dev libclang-dev cmake build-essential
@@ -37,6 +39,7 @@ missing=()
 command -v cargo >/dev/null 2>&1 || missing+=("cargo (rustup: https://rustup.rs)")
 command -v cmake >/dev/null 2>&1 || missing+=("cmake")
 command -v g++   >/dev/null 2>&1 || missing+=("g++ (build-essential)")
+command -v curl  >/dev/null 2>&1 || missing+=("curl (descarga del modelo EOT)")
 
 # openssl-sys 0.9.x (sqlx/reqwest native-tls) solo soporta OpenSSL 1.x/3.x.
 # Homebrew en Linux coloca su pkg-config antes en PATH y, si tiene openssl@4,
@@ -199,7 +202,48 @@ if (( ${#kokoro_missing[@]} > 0 )); then
 fi
 echo "TTS: Kokoro en CPU (model=${KOKORO_MODEL}, lang=${KOKORO_LANGUAGE}, voice=${KOKORO_VOICE:-<config>})"
 
+# ── Turn-taking conversacional ──────────────────────────────────────────────
+# La política nueva separa el cierre acústico del fin de turno. El .env fija
+# VAD_SILENCE_MS=600; con la gracia de 900 ms eso supone ~1.5–1.8 s antes de
+# responder. El lanzador mantiene el cierre acústico corto para que los
+# comandos sigan siendo rápidos; la política añade su propia ventana.
+export VAD_SILENCE_MS="${SENECHAL_VAD_SILENCE_MS:-300}"
+export TURN_POLICY="${TURN_POLICY:-conversation}"
+export INTERRUPTION_MODE="${INTERRUPTION_MODE:-adaptive}"
+echo "Turn-taking: ${TURN_POLICY} / ${INTERRUPTION_MODE} / VAD close ${VAD_SILENCE_MS}ms"
 
+# ── EOT: Smart Turn v3.2 (ONNX local, CPU) ───────────────────────────────────
+# El artefacto se descarga una vez y se verifica con SHA-256. Requiere la
+# feature `eot-smart-turn` (incluida en FEATURES más abajo). El modelo corre
+# en CPU y no compite con Parakeet ni con el LLM.
+EOT_MODEL_URL="${EOT_MODEL_URL:-https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx}"
+EOT_MODEL_PATH="${EOT_MODEL_PATH:-$SCRIPT_DIR/models/smart-turn-v3.2-cpu.onnx}"
+mkdir -p "$(dirname "$EOT_MODEL_PATH")"
+if [[ ! -f "$EOT_MODEL_PATH" ]]; then
+    echo "EOT: descargando Smart Turn v3.2 en $EOT_MODEL_PATH ..." >&2
+    curl -L --fail --retry 3 --progress-bar -o "$EOT_MODEL_PATH" "$EOT_MODEL_URL"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    EOT_ACTUAL_SHA="$(sha256sum "$EOT_MODEL_PATH" | awk '{print $1}')"
+else
+    EOT_ACTUAL_SHA="$(shasum -a 256 "$EOT_MODEL_PATH" | awk '{print $1}')"
+fi
+EOT_EXPECTED_SHA="${EOT_MODEL_SHA256:-}"
+EOT_EXPECTED_SHA="$(printf '%s' "$EOT_EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+if [[ -n "$EOT_EXPECTED_SHA" && "$EOT_EXPECTED_SHA" != "$EOT_ACTUAL_SHA" ]]; then
+    echo "EOT: SHA-256 no coincide con EOT_MODEL_SHA256." >&2
+    echo "  esperado: $EOT_EXPECTED_SHA" >&2
+    echo "  real:     $EOT_ACTUAL_SHA" >&2
+    echo "Borra el fichero o corrige EOT_MODEL_SHA256." >&2
+    exit 1
+fi
+if [[ ! "$EOT_ACTUAL_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "EOT: no se pudo calcular un SHA-256 válido para $EOT_MODEL_PATH" >&2
+    exit 1
+fi
+export EOT_MODEL_PATH
+export EOT_MODEL_SHA256="${EOT_EXPECTED_SHA:-$EOT_ACTUAL_SHA}"
+echo "EOT: Smart Turn v3.2 (SHA ${EOT_MODEL_SHA256:0:12}…) en $EOT_MODEL_PATH"
 
 # ── GPU (issue #14): CUDA opt-in ─────────────────────────────────────────────
 # Con SENECHAL_CUDA=1 se compila con CUDA (whisper.cpp + ONNX Runtime GPU) y,
@@ -207,7 +251,7 @@ echo "TTS: Kokoro en CPU (model=${KOKORO_MODEL}, lang=${KOKORO_LANGUAGE}, voice=
 # Aquí TTS_GPU=cpu (arriba) mantiene Kokoro en CPU; usa VAD_GPU/PARAKEET_GPU
 # si quieres fijar los demás modelos en un reparto manual.
 # Requiere toolkit CUDA instalado (nvcc) en el host.
-FEATURES="control,parakeet,kokoro,tui,remote,openai-tts,openai-stt"
+FEATURES="control,parakeet,kokoro,tui,remote,openai-tts,openai-stt,eot-smart-turn"
 if [[ "${SENECHAL_CUDA:-0}" == "1" ]]; then
     FEATURES="$FEATURES,cuda"
 fi
