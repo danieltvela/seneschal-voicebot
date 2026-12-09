@@ -344,6 +344,33 @@ active_plugin = ""
 audio_input_device = "Vieta Pro Clear"
 audio_output_device = "Vieta Pro Clear"
 
+# ── Especialistas externos (taller del deep worker) ──────────────────────────
+# El deep worker los alcanza con el handoff awaitable
+# run_agent(agent="<nombre>", task="...").
+# Estas tablas deben quedar al final, junto a [[mcp_servers]]: las claves
+# globales posteriores a un array-of-tables pasan a formar parte de la tabla.
+
+# pi: sesión TUI persistente gestionada por Herdr. Requiere arrancar
+# Seneschal dentro de un pane gestionado por Herdr (HERDR_ENV=1).
+[[agents]]
+name = "pi"
+mode = "herdr"
+command = "pi"
+remote_dir = "/home/danielvela/projects/ai/voicebot"
+when_to_use = "Trabajo interactivo en el repositorio con pi, segunda opinión independiente o tareas que el usuario pida ejecutar expresamente con pi."
+description = "Delega una tarea a pi en una sesión persistente visible mediante Herdr."
+task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
+
+# OpenCode: sesión ACP persistente por stdio.
+[[agents]]
+name = "opencode"
+mode = "acp"
+acp_command = "opencode acp"
+when_to_use = "Implementación autónoma de código: modificar archivos, refactorizar, ejecutar tests, buscar en el repositorio y revisar diffs."
+description = "Delega una tarea de ingeniería de software a OpenCode mediante ACP."
+task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
+prompt = "Eres OpenCode, especialista en ingeniería de software. Trabaja en el repositorio indicado, ejecuta los tests relevantes y devuelve un resumen conciso del cambio y sus resultados."
+
 # ── MCP servers ───────────────────────────────────────────────────────────────
 # WARNING: [[mcp_servers]] MUST be the last section in this file. The toml 0.8
 # crate drops all keys that appear after an array-of-tables at root level.
