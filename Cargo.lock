@@ -4608,6 +4608,7 @@ dependencies = [
  "seneschal-worker",
  "serde",
  "serde_json",
+ "temp-env",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -4685,9 +4686,11 @@ dependencies = [
  "seneschal-mcp",
  "serde",
  "serde_json",
+ "temp-env",
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit 0.22.27",
  "tracing",
 ]
 

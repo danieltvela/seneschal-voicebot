@@ -201,6 +201,22 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Actions** | `profile`, `remember`, `rule`, `forget`, `list`. |
 | **Registered** | Concierge pool only. |
 
+#### `plugin_manage` — `crates/seneschal-extras/src/plugin_manage.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous |
+| **Description** | Lists, prepares, applies and rolls back local plugin feature packs. `prepare_create` takes `plugin.toml` plus optional sibling `config.toml`. |
+| **Approval** | The model cannot approve. Use `seneschal --approve-plugin <id>`. |
+| **Apply** | Writes the plugin directory, appends its path to the TOML `plugins` array and reloads the catalogue. Activation is a separate `switch_plugin`. |
+| **Gates** | `requires_permissions` and `prompt.mode = "replace"` are enforced by the plugin activation gates. |
+| **Registered** | Concierge pool only. |
+
+#### `switch_plugin` — `crates/seneschal-extras/src/switch_plugin.rs`
+
+Activates an installed, permission-approved plugin between turns. `off`,
+`none`, `deactivate` or `desactivar` request deactivation.
+
 #### `seneschal_mcp` — `crates/seneschal-extras/src/mcp_manage.rs`
 
 | Property | Value |
@@ -477,19 +493,6 @@ run.
 | **Dependencies** | `Arc<Mutex<PromptBuildState>>` |
 | **Registered** | Always |
 
-#### `switch_plugin` — `src/tools/switch_plugin.rs`
-
-| Property | Value |
-|---|---|
-| **File** | `switch_plugin.rs` |
-| **Type** | Synchronous |
-| **Description** | Activates or switches the active plugin. |
-| **Parameters** | `{ "plugin_name": "..." }` |
-| **Dependencies** | `PluginManager`, `PluginSwitchEvent` |
-| **Registered** | Only when plugins are available |
-
----
-
 ### Special Tools
 
 #### `take_screenshot` — `src/tools/take_screenshot.rs`
@@ -557,7 +560,7 @@ Tools are registered conditionally at startup based on configuration. The order 
 | 14 | `run_{name}` (RunAgent) | One per `AgentConfig` |
 | 15 | `open_terminal` | macOS + remote agents configured |
 | 16 | `mcp_tool` (McpToolProxy) | One per MCP-discovered tool |
-| 17 | `switch_plugin` | Plugins are available |
+| 17 | `switch_plugin` | Plugins are available and activation gates pass |
 | 18 | `recover_historical_context` | Database is available |
 | 19 | `noop` | `NOOP_TOOL_INSTRUCTIONS` is set |
 | 20 | `list_tasks` | Always (via `register_list_tasks()`) |
@@ -587,9 +590,10 @@ Tools are registered conditionally at startup based on configuration. The order 
 | `skill_list` / `skill_view` | < 20 ms |
 | `skill_manage` | < 100 ms |
 | `seneschal_mcp` | < 50 ms (`apply` includes a handshake) |
+| `plugin_manage` | < 100 ms |
+| `switch_plugin` | < 10 ms (applies between turns) |
 | `personal_context` | < 100 ms |
 | `set_prompt_build` | < 1 ms |
-| `switch_plugin` | ~10 ms |
 | `list_tasks` | < 1 ms |
 | `noop` | < 1 ms |
 | `run_{name}` (RunAgent) | Returns immediately (spawns internally) |

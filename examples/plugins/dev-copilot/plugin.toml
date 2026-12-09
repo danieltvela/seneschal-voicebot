@@ -33,7 +33,3 @@ Eres el copiloto de desarrollo por voz del usuario. Tu trabajo es:
 name = "gitea"
 command = "bunx gitea-mcp-server"
 tool_timeout_secs = 20
-
-[config_overrides]
-llm_temperature = 0.2
-llm_max_tokens = 512

@@ -51,6 +51,10 @@ Read from `.env` (dotenvy loads automatically):
 | `TURN_ADAPTIVE_MARGIN_MS` | `200` | Safety margin added to the learned pause before using it as the commit grace. |
 | `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Silero VAD model (`.bin`) loaded once on CPU. Missing/unloadable logs a warning and selects the explicit amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
+| `SENESCHAL_SKILLS_DIR` | app data `skills/` | Root for native `SKILL.md` skills. Pending writes and audit live under `.management/`. |
+| `SENECHAL_PLUGINS_DIR` | `<config dir>/plugins` | Destination for feature packs created by `plugin_manage`. Existing `plugins` paths are unchanged. |
+| `SENECHAL_PLUGIN_PERMISSIONS` | _(empty)_ | Comma-separated permissions granted to plugins (`requires_permissions`). A plugin with a missing permission is rejected. |
+| `SENECHAL_ALLOW_PROMPT_REPLACE` | `0` | Set to `1`/`true` to allow plugins whose `prompt.mode = "replace"` replaces the base prompt. |
 | `GPU_AUTO` | `1` | Auto-assign the local ONNX models (Silero VAD, Parakeet, Kokoro TTS) round-robin over the GPUs with the most free VRAM (CUDA builds, issue #14). `0` = manual only. |
 | `VAD_GPU` | — | Pin Silero VAD to a GPU index (`0`, `1`, ...) or `cpu`. Wins over `GPU_AUTO`. |
 | `PARAKEET_GPU` | — | Pin the Parakeet ONNX encoder/decoder to a GPU index or `cpu`. |

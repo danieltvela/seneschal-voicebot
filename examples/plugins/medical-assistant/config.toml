@@ -1,0 +1,3 @@
+# Optional sibling overrides for this plugin.
+llm_temperature = 0.1
+llm_max_tokens = 2048

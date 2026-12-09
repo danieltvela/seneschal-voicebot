@@ -77,11 +77,11 @@ use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
     AgentSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool,
-    McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool,
-    ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities,
-    SELF_HELP_WORKER_GUIDANCE, SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool,
-    SkillListTool, SkillManageTool, SkillService, SkillViewTool, run_agent::ActiveTask,
-    self_help::safe_endpoint,
+    McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
+    PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService, ProviderSnapshot,
+    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
+    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
+    SkillService, SkillViewTool, SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -255,6 +255,20 @@ async fn async_main() -> Result<()> {
         println!(
             "Cambio {} aprobado (tier={:?}). El asistente puede aplicarlo con seneschal_manage.",
             record.id, record.tier
+        );
+        return Ok(());
+    }
+
+    if let Some(position) = std::env::args().position(|arg| arg == "--approve-plugin") {
+        let id = std::env::args()
+            .nth(position + 1)
+            .context("--approve-plugin requires a change id")?;
+        let record = seneschal_extras::plugin_manage::approve_pending(&id)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to approve the pending plugin creation")?;
+        println!(
+            "Plugin {} aprobado. El asistente puede crearlo con plugin_manage.",
+            record.name
         );
         return Ok(());
     }
@@ -529,6 +543,14 @@ async fn async_main() -> Result<()> {
             None
         }
     };
+    let plugin_service: Option<Arc<PluginService>> =
+        match PluginService::from_env((*plugin_manager).clone()) {
+            Ok(service) => Some(Arc::new(service)),
+            Err(error) => {
+                warn!(target: "plugin", "Plugin management disabled: {error}");
+                None
+            }
+        };
 
     // ── Deep Worker = CONSERJE (native secondary LLM, issue #236) ────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
@@ -548,6 +570,9 @@ async fn async_main() -> Result<()> {
             .push_str(PERSONAL_CONTEXT_WORKER_GUIDANCE);
         if mcp_service.is_some() {
             params.system_prompt.push_str(MCP_WORKER_GUIDANCE);
+        }
+        if plugin_service.is_some() {
+            params.system_prompt.push_str(PLUGIN_WORKER_GUIDANCE);
         }
         info!(
             target: "deep_worker",
@@ -935,9 +960,9 @@ async fn async_main() -> Result<()> {
     }
 
     // ── Plugin activation, MCP spawn, agent registration ────────────────────
-    if let Some(ref active_plugin_id) = config.active_plugin {
+    if let Some(active_plugin_id) = config.active_plugin.clone() {
         let available = plugin_manager.list_available();
-        if !available.contains(active_plugin_id) {
+        if !available.contains(&active_plugin_id) {
             warn!(
                 plugin_id = %active_plugin_id,
                 available = ?available,
@@ -945,11 +970,14 @@ async fn async_main() -> Result<()> {
             );
             config.active_plugin = None;
         } else {
-            let activated = plugin_manager.activate(
-                active_plugin_id,
-                OriginalConfigSnapshot::from_config(&config),
-            );
+            let activated = activate_plugin_checked(&plugin_manager, &active_plugin_id, &config);
             if let Some(activated) = activated {
+                activated.config_overrides.apply_overrides(&mut config);
+                if let Err(error) =
+                    seneschal_plugins::persist_active_plugin(Some(&active_plugin_id))
+                {
+                    warn!(target: "plugin", "Failed to persist active plugin: {error:#}");
+                }
                 let activated_prompt_configs = activated.prompt.clone();
                 let activated_mcp_servers = activated.mcp_servers.clone();
                 let activated_agents = activated.agents.clone();
@@ -1079,15 +1107,14 @@ async fn async_main() -> Result<()> {
         tokio::sync::mpsc::channel::<PluginSwitchEvent>(8);
     let mut pending_plugin_switch: Option<PluginSwitchEvent> = None;
 
-    // Register switch_plugin tool if any plugins are available
-    // DISABLED (temp)
-    // if !plugin_manager.list_available().is_empty() {
-    //     tool_registry.register(SwitchPluginTool::new(
-    //         (*plugin_manager).clone(),
-    //         plugin_switch_tx,
-    //     ));
-    //     info!(target: "seneschal", "switch_plugin tool enabled");
-    // }
+    // Register switch_plugin for existing, permission-approved plugins.
+    if !plugin_manager.list_available().is_empty() {
+        tool_registry.register(SwitchPluginTool::new(
+            (*plugin_manager).clone(),
+            plugin_switch_tx.clone(),
+        ));
+        info!(target: "seneschal", "switch_plugin tool enabled");
+    }
 
     // ── Self-knowledge (Phase 1) ─────────────────────────────────────────────
     // A curated guide plus an effective runtime snapshot. Both surfaces share
@@ -1684,6 +1711,28 @@ async fn async_main() -> Result<()> {
         info!(
             target: "mcp",
             "seneschal_mcp management tool enabled in the concierge pool"
+        );
+    }
+    if let Some(ctx) = &deep_worker
+        && !plugin_manager.list_available().is_empty()
+    {
+        ctx.tools.lock().unwrap().register(SwitchPluginTool::new(
+            (*plugin_manager).clone(),
+            plugin_switch_tx.clone(),
+        ));
+        info!(
+            target: "plugin",
+            "switch_plugin enabled in the concierge pool"
+        );
+    }
+    if let (Some(ctx), Some(plugins)) = (&deep_worker, &plugin_service) {
+        ctx.tools.lock().unwrap().register(PluginManageTool::new(
+            Arc::clone(plugins),
+            Arc::clone(&runtime_capabilities),
+        ));
+        info!(
+            target: "plugin",
+            "plugin_manage enabled in the concierge pool"
         );
     }
     if let Some(ctx) = &deep_worker {
@@ -2386,7 +2435,7 @@ async fn async_main() -> Result<()> {
             llm_session: Arc::clone(&llm_session),
             db: db.clone(),
             permission_gate: Arc::clone(&permission_gate),
-            settings: settings_service,
+            settings: Arc::clone(&settings_service),
             management: Some(Arc::clone(&management_service)),
             audio: Some(audio_control),
             models: Some(models_control),
@@ -2976,10 +3025,26 @@ async fn async_main() -> Result<()> {
                     {
                          match switch_event {
                             PluginSwitchEvent::Activate { plugin_id } => {
-                                if let Some(activated) = plugin_manager.activate(
+                                // Pick up directories added to the configured
+                                // plugin paths since startup.
+                                plugin_manager.reload(&config.plugins);
+                                if let Some(activated) = activate_plugin_checked(
+                                    &plugin_manager,
                                     &plugin_id,
-                                    OriginalConfigSnapshot::from_config(&config),
+                                    &config,
                                 ) {
+                                    if let (Some(overrides), Some(snapshot)) = (
+                                        &activated.previous_config_overrides,
+                                        &activated.previous_config_snapshot,
+                                    ) {
+                                        overrides.revert_overrides(&mut config, snapshot);
+                                    }
+                                    activated.config_overrides.apply_overrides(&mut config);
+                                    if let Err(error) =
+                                        settings_service.reload_from_config(config.clone()).await
+                                    {
+                                        warn!(target: "plugin", "Failed to reload settings after plugin switch: {error:?}");
+                                    }
                                     // Plugin-contributed tools/agents never enter
                                     // the native concierge pool. Clean voice and
                                     // specialist catalogue entries separately.
@@ -3084,7 +3149,12 @@ async fn async_main() -> Result<()> {
                                         &voice_sections,
                                     );
                                     llm_session.lock().unwrap().set_system_prompt(new_sys_prompt);
-                                    plugin_runtime_active_id = Some(plugin_id);
+                                    plugin_runtime_active_id = Some(plugin_id.clone());
+                                    if let Err(error) =
+                                        seneschal_plugins::persist_active_plugin(Some(&plugin_id))
+                                    {
+                                        warn!(target: "plugin", "Failed to persist active plugin: {error:#}");
+                                    }
 
                                     info!(target: "pipeline", plugin = %activated.id, "Plugin activated between turns");
                                 }
@@ -3093,6 +3163,18 @@ async fn async_main() -> Result<()> {
                                 if let Some(deactivated) = plugin_manager.deactivate(
                                     OriginalConfigSnapshot::from_config(&config),
                                 ) {
+                                    deactivated.config_overrides.revert_overrides(
+                                        &mut config,
+                                        &deactivated.config_snapshot,
+                                    );
+                                    if let Err(error) = seneschal_plugins::persist_active_plugin(None) {
+                                        warn!(target: "plugin", "Failed to clear active plugin: {error:#}");
+                                    }
+                                    if let Err(error) =
+                                        settings_service.reload_from_config(config.clone()).await
+                                    {
+                                        warn!(target: "plugin", "Failed to reload settings after plugin deactivation: {error:?}");
+                                    }
                                     let target_reg = Arc::clone(&tools);
                                     // Unregister plugin tools and prune the
                                     // specialist catalogue so a deactivated plugin
@@ -3335,6 +3417,21 @@ async fn async_main() -> Result<()> {
 /// feature is disabled.
 #[cfg(not(feature = "control"))]
 fn ignore_audio_test<T>(_value: T) {}
+
+/// Activate a plugin only when its declared permissions and prompt mode pass
+/// the process-level gates. Returns `None` (and logs) when rejected.
+fn activate_plugin_checked(
+    manager: &PluginManager,
+    id: &str,
+    config: &Config,
+) -> Option<seneschal_plugins::manager::ActivatedPlugin> {
+    let manifest = manager.get_manifest(id)?;
+    if let Err(error) = seneschal_plugins::validate_for_activation(&manifest) {
+        warn!(target: "plugin", plugin_id = id, "{error}");
+        return None;
+    }
+    manager.activate(id, OriginalConfigSnapshot::from_config(config))
+}
 
 /// Build the secret-free runtime snapshot consumed by `seneschal_help`.
 ///

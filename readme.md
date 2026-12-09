@@ -233,15 +233,16 @@ Seneschal supports a **plugin system** that lets you bundle MCP servers, agents,
 - Override LLM config values (temperature, max tokens, context tokens, language)
 
 **How it works:**
-- Each plugin is a directory containing a `manifest.toml`
+- Each plugin is a directory containing a `plugin.toml`
 - Available plugins are configured in `seneschal.{env}.toml` via `plugins` array
 - One plugin can be active at a time (set via `active_plugin` config field)
 - The LLM can switch plugins at runtime using the `switch_plugin` tool
-- Plugin config overrides are cleanly reverted when deactivated
+- Plugin config overrides live in a sibling `config.toml` and are reverted when deactivated
+- `requires_permissions` must be granted in `SENECHAL_PLUGIN_PERMISSIONS`; `prompt.mode = "replace"` requires `SENECHAL_ALLOW_PROMPT_REPLACE=1`
 
 **Quick start:**
 
-1. Create a plugin directory with `manifest.toml`:
+1. Create a plugin directory with `plugin.toml`:
 
 ```toml
 name = "my_plugin"
@@ -257,8 +258,11 @@ content = "You are a specialized assistant. Be concise."
 name = "my_tool"
 command = "bunx my-mcp-server"
 tool_timeout_secs = 30
+```
 
-[config_overrides]
+Opcionalmente, crea un `config.toml` hermano:
+
+```toml
 llm_temperature = 0.1
 llm_max_tokens = 2048
 ```

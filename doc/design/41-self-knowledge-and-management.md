@@ -1,6 +1,6 @@
 # ADR — Self-knowledge and self-management
 
-**Status:** Phases 1–5 implemented; later phases pending
+**Status:** Phases 1–6 implemented
 **Date:** 2026-12-09
 **Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
 
@@ -159,13 +159,25 @@ a documented feature may not be compiled, configured or operational.
 - Arbitrary plugin MCP servers remain outside the native concierge pool; this
   tool manages only the base `[[mcp_servers]]` table.
 
-## Future phases
+## Phase 6 implementation
 
-| Phase | Scope |
-|---|---|
-| 4 | Native skills and bounded personal-context editing. |
-| 5 | `McpRuntimeManager` with health, scope and reversible activation. |
-| 6 | Plugin/specialist management after fixing permissions, overrides and reload. |
+- Plugin stabilization:
+  - `requires_permissions` is enforced against
+    `SENECHAL_PLUGIN_PERMISSIONS`;
+  - `prompt.mode = "replace"` requires `SENECHAL_ALLOW_PROMPT_REPLACE=1`;
+  - `PluginManager::reload` discovers new paths without disturbing loaded ones;
+  - config overrides are applied at startup and on activation, and the previous
+    plugin's overrides are reverted on switch/deactivate;
+  - `active_plugin` is persisted in the active TOML;
+  - `switch_plugin` is enabled in voice and concierge; `off`/`none`/`deactivate`
+    requests deactivation.
+- `plugin_manage` stages local feature-pack creation (`plugin.toml` plus
+  optional sibling `config.toml`), requires `seneschal --approve-plugin <id>`,
+  writes the directory, appends it to the `plugins` array and reloads the
+  catalogue. Activation is a separate `switch_plugin`.
+- Examples and docs now use `plugin.toml` and sibling `config.toml`.
+- Specialists continue to be registered from TOML/allowed config; this phase
+  does not add remote plugin/specialist installation or binary self-update.
 
 Every future phase must extend `doc/user/`, the help index and the snapshot in
 the same change.
@@ -191,5 +203,7 @@ the same change.
   category rejection.
 - MCP draft validation, TOML upsert/remove preserving comments, pending/approval
   behavior and change-id path rejection.
+- Plugin permission/prompt-replace gates, active-plugin persistence, config
+  override apply/revert, reload and staged creation/apply/rollback.
 - `make qa` covers formatting, clippy, workspace tests, feature tests, e2e and
   build.

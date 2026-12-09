@@ -59,6 +59,17 @@ pub fn get_active(&self) -> Option<String>;
 pub fn get_manifest(&self, id: &str) -> Option<PluginManifest>;
 ```
 
+## Activation gates
+
+- `requires_permissions` must be granted in `SENECHAL_PLUGIN_PERMISSIONS`
+  (comma-separated); otherwise activation is rejected.
+- `prompt.mode = "replace"` requires `SENECHAL_ALLOW_PROMPT_REPLACE=1`.
+- `switch_plugin` validates these gates before sending the activation event.
+- The active plugin is persisted in the active TOML (`active_plugin`).
+- `PluginManager::reload` discovers new paths without disturbing loaded ones.
+- Config overrides are applied at startup and on activation; the previous
+  plugin's overrides are reverted on switch/deactivate.
+
 ## Activation Result (ActivatedPlugin)
 
 ```rust

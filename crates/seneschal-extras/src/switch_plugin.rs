@@ -65,9 +65,30 @@ impl Tool for SwitchPluginTool {
             );
         }
 
+        if matches!(
+            plugin_name.as_str(),
+            "off" | "none" | "deactivate" | "desactivar"
+        ) {
+            if self
+                .event_tx
+                .try_send(PluginSwitchEvent::Deactivate)
+                .is_err()
+            {
+                return "No se pudo solicitar la desactivación.".to_string();
+            }
+            return "Desactivación solicitada; se aplicará entre turnos.".to_string();
+        }
+
         let current = self.manager.get_active();
         if current.as_deref() == Some(plugin_name.as_str()) {
             return format!("Plugin '{}' ya está activo.", plugin_name);
+        }
+
+        let Some(manifest) = self.manager.get_manifest(&plugin_name) else {
+            return format!("Plugin '{}' no encontrado.", plugin_name);
+        };
+        if let Err(error) = seneschal_plugins::validate_for_activation(&manifest) {
+            return format!("Plugin '{}' rechazado: {error}", plugin_name);
         }
 
         if self
@@ -78,8 +99,12 @@ impl Tool for SwitchPluginTool {
             .is_err()
         {
             warn!("Failed to send plugin switch event — channel full");
+            return "No se pudo solicitar el cambio de plugin; reinténtalo.".to_string();
         }
 
-        format!("Plugin '{}' activado con éxito.", plugin_name)
+        format!(
+            "Cambio a '{}' solicitado. Se aplicará entre turnos; confirma el resultado con get_conversation_mode o una consulta posterior.",
+            plugin_name
+        )
     }
 }

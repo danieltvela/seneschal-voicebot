@@ -32,6 +32,10 @@ pub struct ActivatedPlugin {
     pub previous_mcp_names: Vec<String>,
     /// Agent names from the previous plugin that should be removed.
     pub previous_agent_names: Vec<String>,
+    /// Config overrides from the previous plugin, if any.
+    pub previous_config_overrides: Option<PluginConfigOverrides>,
+    /// Config snapshot taken before the previous plugin's overrides.
+    pub previous_config_snapshot: Option<OriginalConfigSnapshot>,
 }
 
 /// Data returned by `deactivate()` so the caller can clean up what the plugin contributed.
@@ -219,6 +223,8 @@ impl PluginManager {
             .as_ref()
             .map(|p| p.agent_names.clone())
             .unwrap_or_default();
+        let previous_config_overrides = previous.as_ref().map(|p| p.config_overrides.clone());
+        let previous_config_snapshot = previous.as_ref().map(|p| p.config_snapshot.clone());
 
         Some(ActivatedPlugin {
             id: plugin.id,
@@ -230,7 +236,40 @@ impl PluginManager {
             previous_tool_names,
             previous_mcp_names,
             previous_agent_names,
+            previous_config_overrides,
+            previous_config_snapshot,
         })
+    }
+
+    /// Load any new plugin paths into the available catalogue without
+    /// disturbing already-loaded plugins. Returns the number of new entries.
+    pub fn reload(&self, plugin_paths: &[PathBuf]) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let mut loaded = 0;
+        for path in plugin_paths {
+            let manifest_path = if path.is_file() {
+                if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                    continue;
+                }
+                path.clone()
+            } else if path.is_dir() {
+                let candidate = path.join("plugin.toml");
+                if !candidate.exists() {
+                    continue;
+                }
+                candidate
+            } else {
+                continue;
+            };
+            let Ok(plugin) = Self::load_plugin(&manifest_path) else {
+                continue;
+            };
+            if !inner.available.contains_key(&plugin.id) {
+                inner.available.insert(plugin.id.clone(), plugin);
+                loaded += 1;
+            }
+        }
+        loaded
     }
 
     /// Record the tool names that the currently active plugin has registered.

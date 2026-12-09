@@ -88,14 +88,30 @@ content = "Responde de forma especialmente breve."
 ```
 
 Los plugins disponibles se declaran en `plugins = ["ruta/al/plugin"]`. Solo
-puede haber uno activo a la vez (`active_plugin`).
+puede haber uno activo a la vez (`active_plugin`). La activación se aplica
+entre turnos y se persiste en el TOML.
 
-En esta versión la activación ocurre al arrancar. La herramienta
-`switch_plugin` existe en el código, pero su registro está desactivado; no
-cuentes con cambio de plugins por voz. Los nuevos plugins requieren reinicio.
+`requires_permissions = ["network"]` no es decorativo: cada permiso debe estar
+en `SENECHAL_PLUGIN_PERMISSIONS` (lista separada por comas). Un plugin con
+`prompt.mode = "replace"` requiere además `SENECHAL_ALLOW_PROMPT_REPLACE=1`.
+Los overrides del `config.toml` hermano se aplican al activar y se revierten al
+desactivar.
 
-`requires_permissions` se lee del manifiesto, pero todavía no se aplica como
-control de acceso. Trata cualquier plugin como código de confianza.
+La herramienta `switch_plugin` activa plugins ya instalados y valida esos
+permisos; `switch_plugin off` desactiva el plugin activo. Los cambios de código
+o manifiesto de un plugin deben revisarse antes de activarlo.
+
+Desde el concierge puedes crear un feature pack local con `plugin_manage`:
+
+1. `prepare_create` recibe el `plugin.toml` y, opcionalmente, un `config.toml`.
+2. El usuario aprueba con `seneschal --approve-plugin <id>`.
+3. `apply` escribe el directorio, añade su ruta a `plugins` y recarga el
+   catálogo.
+4. `switch_plugin` lo activa; `rollback` elimina el plugin y restaura el TOML.
+
+El modelo no puede aprobar la creación. Los plugins con permisos o con
+`prompt.mode = "replace"` requieren autorización explícita del proceso. Trata
+cualquier plugin como código de confianza.
 
 ## Agentes
 

@@ -16,6 +16,7 @@ pub mod management_tool;
 pub mod mcp_manage;
 pub mod permission_tool;
 pub mod personal_context;
+pub mod plugin_manage;
 pub mod prompt_build;
 pub mod recover_historical_context;
 pub mod run_agent;
@@ -41,6 +42,7 @@ pub use management_tool::ManagementTool;
 pub use mcp_manage::{MCP_WORKER_GUIDANCE, McpManageTool, McpService};
 pub use permission_tool::RespondAgentPermissionTool;
 pub use personal_context::{PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool};
+pub use plugin_manage::{PLUGIN_WORKER_GUIDANCE, PluginManageTool, PluginService};
 pub use prompt_build::SetPromptBuildTool;
 pub use recover_historical_context::RecoverHistoricalContextTool;
 pub use run_agent::{
