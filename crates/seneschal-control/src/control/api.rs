@@ -82,6 +82,19 @@ pub fn router(state: Arc<ControlState>) -> Router {
         .route("/control/config", get(get_config))
         .route("/control/config/validate", post(post_config_validate))
         .route("/control/config/apply", post(post_config_apply))
+        .route("/control/management", get(get_management))
+        .route(
+            "/control/management/{id}/approve",
+            post(post_management_approve),
+        )
+        .route(
+            "/control/management/{id}/apply",
+            post(post_management_apply),
+        )
+        .route(
+            "/control/management/{id}/rollback",
+            post(post_management_rollback),
+        )
         .route("/control/onboarding/defaults", get(get_onboarding_defaults))
         .route("/control/models", get(get_models))
         .route("/control/models/{id}", delete(delete_model))
@@ -254,6 +267,89 @@ async fn post_config_apply(
             Json(serde_json::json!({ "ok": false, "errors": errors })),
         )
             .into_response(),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn management_control(
+    state: &ControlState,
+) -> Result<Arc<seneschal_settings::ManagementService>, Response> {
+    state.management.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "management_unavailable",
+                    "message": "Transactional settings management is not wired in this daemon",
+                }
+            })),
+        )
+            .into_response()
+    })
+}
+
+async fn get_management(State(state): State<Arc<ControlState>>) -> Response {
+    match management_control(&state) {
+        Ok(management) => match management.list() {
+            Ok(records) => Json(records).into_response(),
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response(),
+        },
+        Err(response) => response,
+    }
+}
+
+async fn post_management_approve(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match management_control(&state) {
+        Ok(management) => match management.approve(&id) {
+            Ok(record) => Json(record).into_response(),
+            Err(error) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response(),
+        },
+        Err(response) => response,
+    }
+}
+
+async fn post_management_apply(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match management_control(&state) {
+        Ok(management) => match management.apply(&id).await {
+            Ok(outcome) => Json(outcome).into_response(),
+            Err(error) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response(),
+        },
+        Err(response) => response,
+    }
+}
+
+async fn post_management_rollback(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match management_control(&state) {
+        Ok(management) => match management.rollback(&id).await {
+            Ok(outcome) => Json(outcome).into_response(),
+            Err(error) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response(),
+        },
+        Err(response) => response,
     }
 }
 
@@ -742,6 +838,7 @@ mod tests {
             db,
             permission_gate: Arc::new(seneschal_common::PermissionGate::new()),
             settings: Arc::new(settings),
+            management: None,
             audio,
             models: None,
             gpu_available: false,
@@ -841,6 +938,7 @@ mod tests {
             db,
             permission_gate: Arc::new(seneschal_common::PermissionGate::new()),
             settings,
+            management: None,
             audio: None,
             models: Some(models),
             gpu_available: false,

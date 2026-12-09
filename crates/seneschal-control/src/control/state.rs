@@ -12,6 +12,7 @@ use seneschal_common::tools::{ConversationMode, SharedConversationMode};
 use seneschal_core::llm::LlmSession;
 use seneschal_core::pipeline::frames::PipelineFrame;
 use seneschal_core::pipeline::fsm::PipelineState;
+use seneschal_settings::ManagementService;
 
 /// Build the `StateChanged` Control event for a pipeline transition.
 ///
@@ -64,6 +65,10 @@ pub struct ControlState {
     pub permission_gate: Arc<PermissionGate>,
     /// Settings read/validate/apply service (issue #33).
     pub settings: Arc<SettingsService>,
+    /// Transactional settings management with external approval.
+    /// `Option` keeps test-state constructors small; the endpoints return 503
+    /// when it is absent.
+    pub management: Option<Arc<ManagementService>>,
     /// Audio diagnostics (issue #34); always present when Control is wired by
     /// the daemon. `Option` keeps existing test-state constructors small while
     /// the endpoint returns a clear 503 when it is absent.

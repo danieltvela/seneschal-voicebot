@@ -9,6 +9,7 @@ members = [
     "crates/seneschal-mcp",
     "crates/seneschal-agents",
     "crates/seneschal-plugins",
+    "crates/seneschal-settings",
     "crates/seneschal-control",
     "crates/seneschal-remote",
     "crates/seneschal-search",
@@ -37,6 +38,7 @@ asr = { path = "crates/asr" }
 seneschal-eot = { path = "crates/seneschal-eot" }
 seneschal-common = { path = "crates/seneschal-common" }
 seneschal-core = { path = "crates/seneschal-core" }
+seneschal-settings = { path = "crates/seneschal-settings" }
 seneschal-worker = { path = "crates/seneschal-worker" }
 # Opt-in workspace crates (each gated by a feature flag)
 seneschal-search = { path = "crates/seneschal-search", optional = true }

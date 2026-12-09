@@ -179,6 +179,17 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Redaction** | No credentials, MCP commands, prompt text or personal context. Endpoints are reduced to scheme + authority. |
 | **Registered** | Voice registry and concierge pool. |
 
+#### `seneschal_manage` — `crates/seneschal-extras/src/management_tool.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous |
+| **Description** | Transactional settings changes: `prepare` (diff + validation), `status`, `apply` (only after external approval), `list`, `rollback`. |
+| **Approval** | The model cannot approve. Use `seneschal --approve-management <id>` or `POST /control/management/{id}/approve`; then `apply`. |
+| **Safety** | Only `SETTING_SPECS`; credentials rejected; 15-minute pending TTL; revision check; TOML backup; audit log; rollback reloads hot values. |
+| **Storage** | `management/pending`, `management/backups`, `management/audit.jsonl` next to the active TOML. |
+| **Registered** | Voice registry and concierge pool. |
+
 #### `seneschal_doctor` — `crates/seneschal-extras/src/doctor.rs`
 
 | Property | Value |
@@ -502,7 +513,8 @@ Tools are registered conditionally at startup based on configuration. The order 
 | 6 | `set_conversation_mode` | Always |
 | 7 | `seneschal_help` | Always (voice + concierge) |
 | 8 | `seneschal_doctor` | Always (voice + concierge) |
-| 9 | `set_prompt_build` | Always |
+| 9 | `seneschal_manage` | Always (voice + concierge) |
+| 10 | `set_prompt_build` | Always |
 | 8 | `apple_events` | `APPLE_EVENTS_ENABLED` is set |
 | 9 | `run_shell` | `SHELL_ENABLED=1` |
 | 10 | `take_screenshot` | Primary LLM provider (currently disabled) |
@@ -538,6 +550,7 @@ Tools are registered conditionally at startup based on configuration. The order 
 | `set_conversation_mode` | < 1 ms |
 | `seneschal_help` | < 1 ms |
 | `seneschal_doctor` | ~1.5 s with probes; < 100 ms without |
+| `seneschal_manage` | < 100 ms |
 | `set_prompt_build` | < 1 ms |
 | `switch_plugin` | ~10 ms |
 | `list_tasks` | < 1 ms |

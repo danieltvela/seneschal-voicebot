@@ -54,6 +54,24 @@ desde la aplicación, porque el entorno seguiría ganando.
 Las instantáneas de capacidades muestran solo si una credencial está
 configurada, nunca su valor.
 
+## Cambios asistidos con aprobación
+
+Seneschal puede preparar cambios de configuración desde la conversación:
+
+1. `prepare` valida el parche y muestra un diff con los cambios y el tier.
+2. El cambio queda pendiente durante 15 minutos. No se ha escrito nada.
+3. El usuario lo aprueba en una superficie local:
+   - `seneschal --approve-management <id>`, o
+   - `POST /control/management/<id>/approve` desde el escritorio/Control.
+4. `apply` aplica el cambio ya aprobado y guarda una copia del TOML anterior.
+5. `rollback` restaura la copia y recarga la configuración en memoria.
+
+El modelo no puede aprobar sus propios cambios y las credenciales quedan
+fuera de este canal. Los cambios `restart` requieren reiniciar el sidecar
+después de aplicarlos. El historial y los pendientes viven en el directorio
+`management/` junto al archivo de configuración; la auditoría no guarda
+secretos.
+
 ## Aplicación de cambios
 
 Control expone:

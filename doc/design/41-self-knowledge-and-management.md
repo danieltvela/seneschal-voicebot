@@ -1,6 +1,6 @@
 # ADR — Self-knowledge and self-management
 
-**Status:** Phases 1–2 implemented; later phases pending
+**Status:** Phases 1–3 implemented; later phases pending
 **Date:** 2026-12-09
 **Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
 
@@ -102,11 +102,33 @@ a documented feature may not be compiled, configured or operational.
 - Diagnostics are `ok`, `warning`, `error` or `skipped`; hints never contain
   credentials.
 
+## Phase 3 implementation
+
+- `SettingsService` moved to `crates/seneschal-settings` and is now created once
+  by the daemon; Control, desktop (through Control) and the agent use the same
+  validator/writer/hot-apply path.
+- `ManagementService`:
+  - `prepare` rejects credentials, validates, computes a per-field diff and
+    stores a pending record with a 15-minute TTL and the current revision.
+  - `apply` requires an external approval, re-checks the revision, backs up the
+    active TOML, applies through `SettingsService` and records the result.
+  - `rollback` restores the backup, reloads the active config and re-applies
+    hot values (`SettingsService::reload_from_config`).
+  - Audit entries and pending/backup files live under `management/` next to the
+    active TOML and never contain credentials.
+- Approval surfaces:
+  - `seneschal --approve-management <id>`;
+  - `GET /control/management`, `POST /control/management/{id}/approve`,
+    `POST /control/management/{id}/apply`,
+    `POST /control/management/{id}/rollback`.
+- The model tool `seneschal_manage` deliberately has no `approve` action.
+- Restart-tier changes write the TOML and report `restart_required`; the shell
+  or supervisor owns the restart.
+
 ## Future phases
 
 | Phase | Scope |
 |---|---|
-| 3 | Transactional settings changes with preview, approval, audit and rollback. |
 | 4 | Native skills and bounded personal-context editing. |
 | 5 | `McpRuntimeManager` with health, scope and reversible activation. |
 | 6 | Plugin/specialist management after fixing permissions, overrides and reload. |
@@ -121,7 +143,13 @@ the same change.
 - Unknown topic and path-traversal rejection.
 - Credential redaction in the capability renderer.
 - MCP/agent/plugin rendering.
-- Read truncation and tool actions (`search`, `read`, `capabilities`, plain
-  text fallback).
+- Read truncation and tool actions (`search`, `read`, `capabilities`, `config`,
+  plain text fallback).
+- Config inspection origin/tier/editability and credential redaction.
+- Doctor static checks, endpoint URL construction, unavailable specialists and
+  MCP without tools.
+- Management prepare diff, credential rejection, approval gate, revision
+  check, TOML backup, apply, hot reload and rollback.
+- Path traversal rejection for change ids.
 - `make qa` covers formatting, clippy, workspace tests, feature tests, e2e and
   build.

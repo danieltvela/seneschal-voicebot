@@ -76,15 +76,17 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, DoctorTool, GetConversationModeTool, McpSnapshot, ProviderSnapshot,
-    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
-    SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask, self_help::safe_endpoint,
+    AgentSnapshot, DoctorTool, GetConversationModeTool, ManagementTool, McpSnapshot,
+    ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities,
+    SELF_HELP_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask,
+    self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
 use seneschal_plugins::{
     OriginalConfigSnapshot, PluginManager, SpawnedMcpServers, build_plugin_prompt_section,
 };
+use seneschal_settings::{ManagementService, SettingsService};
 use seneschal_tools_core::CurrentTimeTool;
 use worker_context::ConciergeContextProvider;
 
@@ -237,6 +239,23 @@ async fn async_main() -> Result<()> {
     info!(target: "seneschal", "Active environment: {}", active_env.as_str());
     info!(target: "seneschal", "Starting seneschal...");
     let mut config = Config::from_env()?;
+
+    // ── Trusted local approval for management changes ─────────────────────────
+    // The agent can prepare a change but cannot approve it. This flag is the
+    // CLI surface for that missing human step.
+    if let Some(position) = std::env::args().position(|arg| arg == "--approve-management") {
+        let id = std::env::args()
+            .nth(position + 1)
+            .context("--approve-management requires a change id")?;
+        let record = seneschal_settings::management::approve_pending(&id)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to approve the pending management change")?;
+        println!(
+            "Cambio {} aprobado (tier={:?}). El asistente puede aplicarlo con seneschal_manage.",
+            record.id, record.tier
+        );
+        return Ok(());
+    }
 
     // ── GPU assignment (issue #14: multi-GPU hosts) ───────────────────────────
     // Discover the visible GPUs once and resolve the device for each local
@@ -1139,7 +1158,7 @@ async fn async_main() -> Result<()> {
         )
         .collect();
 
-    let tool_section = tools.lock().unwrap().system_prompt_section();
+    let mut tool_section = tools.lock().unwrap().system_prompt_section();
     // In concierge mode plugin prompts and skills belong to the external
     // harness. The voice model stays lean and does not receive them.
     let voice_plugin_sections = if deep_worker.is_some() {
@@ -1515,6 +1534,60 @@ async fn async_main() -> Result<()> {
     // Control applies TTS/volume directly and asks the audio loop to reload
     // language/wake-word/prompt; `hot_settings` is constructed with the tools.
     let (_settings_tx, mut settings_rx) = mpsc::channel::<HotSettings>(8);
+
+    // ── Shared settings + transactional management ───────────────────────────
+    // One SettingsService is used by Control, the desktop (through Control) and
+    // the agent-facing management tool. The tool can prepare a diff, but apply
+    // requires an external approval (`--approve-management` or Control).
+    let settings_service = Arc::new(SettingsService::new(
+        config.clone(),
+        Arc::clone(&tts),
+        Arc::clone(&audio_output),
+        Arc::clone(&hot_settings),
+        _settings_tx.clone(),
+    )?);
+    let management_service = Arc::new(ManagementService::new(Arc::clone(&settings_service))?);
+    tools
+        .lock()
+        .unwrap()
+        .register(ManagementTool::new(Arc::clone(&management_service)));
+    if let Some(ctx) = &deep_worker {
+        ctx.tools
+            .lock()
+            .unwrap()
+            .register(ManagementTool::new(Arc::clone(&management_service)));
+    }
+    // The initial prompt was assembled before TTS/settings existed. Rebuild it
+    // once so the management rules are present from the first turn.
+    tool_section = tools.lock().unwrap().system_prompt_section();
+    let management_prompt = build_system_prompt(
+        &config.llm_system_prompt,
+        config.primary_wake_word(),
+        &profile_facts,
+        &memories,
+        &agent_section,
+        &tool_section,
+        &immutable_rules,
+        &voice_plugin_sections,
+    );
+    llm_session
+        .lock()
+        .unwrap()
+        .set_system_prompt(management_prompt);
+    *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
+        &config,
+        &tools.lock().unwrap(),
+        deep_worker.as_ref(),
+        &agent_registry,
+        &mcp_registry,
+        &plugin_manager,
+        config.active_plugin.as_deref(),
+        herdr_session_manager.is_some(),
+    );
+    info!(
+        target: "management",
+        "seneschal_manage enabled (approval via --approve-management or Control)"
+    );
 
     // Pipeline FSM state — replaces AtomicBool flags (llm_busy, consolidation_active, etc.)
     // Each actor that owns a transition writes it directly; observers subscribe read-only.
@@ -2171,14 +2244,7 @@ async fn async_main() -> Result<()> {
     let (_audio_test_tx, mut audio_test_rx) = mpsc::channel::<()>(1);
     #[cfg(feature = "control")]
     if let Some(ctrl_port) = config.control_port {
-        let settings_service =
-            Arc::new(seneschal_control::control::settings::SettingsService::new(
-                config.clone(),
-                Arc::clone(&tts),
-                Arc::clone(&audio_output),
-                Arc::clone(&hot_settings),
-                _settings_tx.clone(),
-            )?);
+        // The daemon already owns the single SettingsService; Control shares it.
         // Audio diagnostics (issue #34): Control sends a request; the main
         // loop below owns the recorder and the STT provider.
         let audio_control = Arc::new(seneschal_control::control::audio::AudioControl::new(
@@ -2210,6 +2276,7 @@ async fn async_main() -> Result<()> {
             db: db.clone(),
             permission_gate: Arc::clone(&permission_gate),
             settings: settings_service,
+            management: Some(Arc::clone(&management_service)),
             audio: Some(audio_control),
             models: Some(models_control),
             gpu_available: !gpu_devices.is_empty(),

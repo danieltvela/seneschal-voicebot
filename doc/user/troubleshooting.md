@@ -55,6 +55,10 @@ bloqueados por entorno.
 - Si el tier es `restart`, el sidecar debe reiniciarse.
 - Si el campo no aparece en Settings, no forma parte del allowlist.
 - Un parche inválido no escribe el archivo; revisa el error por campo.
+- Un cambio preparado con `seneschal_manage` no se aplica hasta que se
+  aprueba con `--approve-management` o Control. Si caducó, vuelve a prepararlo.
+- Si la configuración cambió entre `prepare` y `apply`, el cambio se rechaza
+  para evitar aplicar un diff obsoleto.
 
 ## MCP no aparece
 

@@ -295,6 +295,15 @@ impl ToolRegistry {
                  una herramienta de solo lectura: no modifica ajustes.",
             );
         }
+        if self.tools.contains_key("seneschal_manage") {
+            section.push_str(
+                "\n\nREGLA ESPECÍFICA PARA seneschal_manage: \
+                 Usa prepare para mostrar el diff antes de cambiar un ajuste. No puedes \
+                 aprobar tus propios cambios: el usuario debe aprobar el change_id con \
+                 `seneschal --approve-management <id>` o desde Control. Aplica solo después \
+                 de esa aprobación y usa rollback si el resultado falla.",
+            );
+        }
         section
     }
 

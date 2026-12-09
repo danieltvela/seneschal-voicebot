@@ -26,6 +26,14 @@ The desktop Settings UI writes the same active file (the one selected by
 Writes are atomic and preserve unrelated TOML keys and comments. Values with an
 environment override remain read-only in Settings because env vars win over TOML.
 
+Agent-assisted changes use the same `SettingsService` through
+`seneschal_manage`. Pending changes, TOML backups and the audit log live under
+`management/` next to the active file. A prepared change is not applied until a
+trusted surface approves it with `seneschal --approve-management <id>` or
+`POST /control/management/{id}/approve`. Credentials are not accepted through
+this path. Restart-tier changes require the shell or supervisor to restart the
+sidecar.
+
 Desktop first-run onboarding (#36) resolves the same path before launching the
 sidecar and creates a minimal runnable TOML when it is absent. In a packaged
 app that path lives in the per-user app-data workdir; in development the

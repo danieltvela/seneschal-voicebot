@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 seneschal-common = { path = "../seneschal-common" }
 seneschal-core = { path = "../seneschal-core" }
+seneschal-settings = { path = "../seneschal-settings" }
 seneschal-agents = { path = "../seneschal-agents" }
 seneschal-plugins = { path = "../seneschal-plugins" }
 seneschal-search = { path = "../seneschal-search" }

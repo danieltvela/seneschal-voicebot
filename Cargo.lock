@@ -4412,6 +4412,7 @@ dependencies = [
  "seneschal-plugins",
  "seneschal-remote",
  "seneschal-search",
+ "seneschal-settings",
  "seneschal-tools-core",
  "seneschal-tui",
  "seneschal-worker",
@@ -4506,6 +4507,7 @@ dependencies = [
  "seneschal-common",
  "seneschal-core",
  "seneschal-models",
+ "seneschal-settings",
  "serde",
  "serde_json",
  "sha2",
@@ -4601,6 +4603,7 @@ dependencies = [
  "seneschal-mcp",
  "seneschal-plugins",
  "seneschal-search",
+ "seneschal-settings",
  "seneschal-worker",
  "serde",
  "serde_json",
@@ -4718,6 +4721,24 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "seneschal-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "seneschal-common",
+ "seneschal-core",
+ "serde",
+ "serde_json",
+ "temp-env",
+ "tempfile",
+ "tokio",
+ "toml",
+ "toml_edit 0.22.27",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -20,10 +20,11 @@ pub const SELF_HELP_WORKER_GUIDANCE: &str = "\n\n## AYUDA Y CAPACIDADES\n\
      Usa `seneschal_help` cuando el usuario pregunte cómo usar, configurar o \
      diagnosticar Seneschal, o qué capacidades tiene ahora mismo. Usa \
      `seneschal_doctor` para un diagnóstico de solo lectura de configuración, \
-     endpoints, modelos, audio e integraciones. La guía y la instantánea del \
-     runtime son la fuente de verdad: no inventes ajustes, comandos ni \
-     integraciones. Distingue entre «documentado», «compilado», «configurado» y \
-     «operativo».\n";
+     endpoints, modelos, audio e integraciones. Usa `seneschal_manage` para \
+     preparar cambios con diff y aprobación externa; nunca apruebes tus propios \
+     cambios. La guía y la instantánea del runtime son la fuente de verdad: no \
+     inventes ajustes, comandos ni integraciones. Distingue entre «documentado», \
+     «compilado», «configurado» y «operativo».\n";
 
 /// One curated user-guide page.
 #[derive(Debug, Clone, Copy)]
