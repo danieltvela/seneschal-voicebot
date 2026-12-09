@@ -1,6 +1,6 @@
 # ADR — Self-knowledge and self-management
 
-**Status:** Phases 1–3 implemented; later phases pending
+**Status:** Phases 1–4 implemented; later phases pending
 **Date:** 2026-12-09
 **Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
 
@@ -125,6 +125,25 @@ a documented feature may not be compiled, configured or operational.
 - Restart-tier changes write the TOML and report `restart_required`; the shell
   or supervisor owns the restart.
 
+## Phase 4 implementation
+
+- Native skills under `SENESCHAL_SKILLS_DIR` or the app data directory.
+- Agent Skills `SKILL.md` frontmatter (`name`, `description`) with bounded
+  content, description and file sizes.
+- Progressive disclosure: `skill_list` returns only the index; `skill_view`
+  loads `SKILL.md` or a referenced file under `references/`, `templates/`,
+  `scripts/`, `assets/` or `examples/`.
+- `skill_manage` stages `create`, `update`, `delete` and `write_file`; approval
+  is external (`seneschal --approve-skill <id>`), then `apply` or `rollback`.
+- Staged records, audit and backups live under `.management/` inside the skills
+  root; path traversal and absolute paths are rejected.
+- Skills are concierge-only tools. The voice model delegates through
+  `run_deep_task`, keeping the speech registry lean.
+- `personal_context` provides bounded `profile`, `remember`, `rule`, `forget`
+  and `list` operations through `ContextFiles`; successful writes request a
+  prompt rebuild for the next turn.
+- `RuntimeCapabilities.skills` is refreshed after skill changes.
+
 ## Future phases
 
 | Phase | Scope |
@@ -151,5 +170,9 @@ the same change.
 - Management prepare diff, credential rejection, approval gate, revision
   check, TOML backup, apply, hot reload and rollback.
 - Path traversal rejection for change ids.
+- Skill frontmatter validation, staged approval/apply/rollback, reference files,
+  absolute/parent path rejection and capability refresh.
+- Personal context profile/memory/rule persistence, deletion by id and invalid
+  category rejection.
 - `make qa` covers formatting, clippy, workspace tests, feature tests, e2e and
   build.

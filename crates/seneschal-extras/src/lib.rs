@@ -14,11 +14,13 @@ pub mod doctor;
 pub mod eyes;
 pub mod management_tool;
 pub mod permission_tool;
+pub mod personal_context;
 pub mod prompt_build;
 pub mod recover_historical_context;
 pub mod run_agent;
 pub mod screen_capture;
 pub mod self_help;
+pub mod skills;
 pub mod subtask;
 pub mod switch_plugin;
 pub mod take_screenshot;
@@ -36,6 +38,7 @@ pub use doctor::{DiagnosticStatus, DoctorReport, DoctorTool};
 pub use eyes::EyesDaemon;
 pub use management_tool::ManagementTool;
 pub use permission_tool::RespondAgentPermissionTool;
+pub use personal_context::{PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool};
 pub use prompt_build::SetPromptBuildTool;
 pub use recover_historical_context::RecoverHistoricalContextTool;
 pub use run_agent::{
@@ -46,6 +49,9 @@ pub use self_help::{
     SelfHelpTool,
 };
 pub use seneschal_common::tools::ConversationMode;
+pub use skills::{
+    SKILLS_WORKER_GUIDANCE, SkillListTool, SkillManageTool, SkillService, SkillViewTool,
+};
 pub use subtask::{ListTasksTool, SubtaskTracker};
 pub use switch_plugin::SwitchPluginTool;
 pub use take_screenshot::TakeScreenshotTool;

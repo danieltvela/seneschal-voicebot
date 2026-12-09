@@ -123,6 +123,7 @@ Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
 - **Native deep worker = concierge**: when `DEEP_WORKER_ENABLED=1`, `seneschal-worker` owns personal context (canonical files + recent conversation), the native read-only pool (`quick_search`, `read_file`, `list_dir`, calendar, historical archive), typed task lifecycle, `status`/`cancel` via the foreground `deep_task_control`, and routing. External harnesses are the workshop: specialists are reachable only through one awaitable `run_agent` handoff and keep their own skills/plugins/MCP. `run_deep_task` remains the sole background door from voice. See `doc/deep-worker.md`
 - **Personal context files**: `SENESCHAL.md`, `USER_PROFILE.md`, `INMUTABLE_RULES.md` and `MEMORIES.md` are the runtime source of truth for the base prompt, `[USER PROFILE]`, `[IMMUTABLE RULES]` and `[MEMORIES]`. Each file is resolved from the working directory first and from the directory containing the config file second (local wins); writes go to the working directory. Legacy SQLite tables are migration/inspection only. See `doc/context-files.md`
 - **Cold Path Memory (S-DREAM)**: L1/L2 consolidation, see `src/dream/`
+- **Native skills and self-management**: the concierge owns `skill_list`/`skill_view`/`skill_manage` and `personal_context`; skill writes are staged and approved with `--approve-skill`. Settings changes use the shared `seneschal-settings` service, `seneschal_manage`, external approval (`--approve-management` or Control), audit and rollback. See `doc/design/41-self-knowledge-and-management.md`
 
 ---
 

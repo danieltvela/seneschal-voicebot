@@ -71,6 +71,16 @@ en periodos de inactividad. S-DREAM consolida en frío y archiva los resultados.
 
 ## Edición
 
-Actualmente la edición de estos archivos es manual o mediante los procesos de
-consolidación. Todavía no existe una herramienta de voz para reescribirlos con
-aprobación; la autogestión persistente se añadirá en una fase posterior.
+Puedes pedir al concierge que recuerde, olvide o corrija algo. La herramienta
+`personal_context` escribe en estos archivos mediante el mismo almacén atómico
+y reconstruye el prompt para el siguiente turno:
+
+- `profile`: hecho del perfil con confianza.
+- `remember`: recuerdo nuevo con categoría.
+- `rule`: corrección permanente.
+- `forget`: elimina un recuerdo por id.
+- `list`: muestra el contexto actual.
+
+Son escrituras reales y solo deben usarse cuando el usuario lo pida. Para
+cambiar el prompt base `SENESCHAL.md` se sigue editando el archivo; esa edición
+asistida queda para una fase posterior.

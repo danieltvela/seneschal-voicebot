@@ -101,6 +101,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "tools-and-specialists.md"
     ),
     topic!(
+        "skills",
+        "Skills nativas",
+        "Formato SKILL.md, almacenamiento, índice progresivo, uso, aprobación y rollback.",
+        "skill skills SKILL.md procedimiento indice progressive disclosure aprobar rollback",
+        "skills.md"
+    ),
+    topic!(
         "integrations",
         "Integraciones",
         "MCP, plugins, agentes externos, formatos actuales y limitaciones de carga en caliente.",
@@ -168,6 +175,7 @@ pub struct RuntimeCapabilities {
     pub control_enabled: bool,
     pub remote_enabled: bool,
     pub skills_native: bool,
+    pub skills: Vec<String>,
     pub config_file: Option<String>,
     pub settings: Vec<ConfigFieldView>,
 }
@@ -526,6 +534,13 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         },
         capabilities.settings.len(),
     ));
+    if capabilities.skills_native {
+        output.push_str(&format!(
+            "Skills nativas ({}): {}\n",
+            capabilities.skills.len(),
+            list_or_none(&capabilities.skills)
+        ));
+    }
     output.push_str(
         "\nNota: una función documentada puede no estar compilada o configurada. \
          Esta instantánea describe lo que el proceso tiene registrado ahora mismo; \
@@ -688,7 +703,8 @@ mod tests {
             }],
             control_enabled: true,
             remote_enabled: false,
-            skills_native: false,
+            skills_native: true,
+            skills: vec!["pdf-tools".into()],
             config_file: Some("/tmp/seneschal.pro.toml".into()),
             settings: vec![ConfigFieldView {
                 key: "llm_model",
@@ -771,7 +787,7 @@ mod tests {
         assert!(rendered.contains("opencode [acp]"));
         assert!(rendered.contains("apple (stdio; timeout 30s"));
         assert!(rendered.contains("Plugins disponibles: focus; activo: focus"));
-        assert!(rendered.contains("Skills nativas: no disponibles"));
+        assert!(rendered.contains("Skills nativas (1): pdf-tools"));
     }
 
     #[test]

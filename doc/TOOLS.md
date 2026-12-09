@@ -179,6 +179,28 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Redaction** | No credentials, MCP commands, prompt text or personal context. Endpoints are reduced to scheme + authority. |
 | **Registered** | Voice registry and concierge pool. |
 
+#### `skill_list`, `skill_view`, `skill_manage` — `crates/seneschal-extras/src/skills.rs`
+
+| Tool | Purpose |
+|---|---|
+| `skill_list` | Compact index (name + description) of native skills. |
+| `skill_view` | Loads `SKILL.md` or a referenced file under allowed subdirectories; never executes scripts. |
+| `skill_manage` | Prepares `create`/`update`/`delete`/`write_file`, applies after external approval, lists pending and rolls back. |
+
+- **Storage**: `SENESCHAL_SKILLS_DIR` or the app data directory.
+- **Approval**: `seneschal --approve-skill <id>`; the model cannot approve.
+- **Limits**: `SKILL.md` ≤ 24,000 chars; description ≤ 1,024; read cap 16,000.
+- **Registered**: concierge pool only; the voice model delegates through `run_deep_task`.
+
+#### `personal_context` — `crates/seneschal-extras/src/personal_context.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous |
+| **Description** | Bounded profile/memory/rule writes and deletion through `ContextFiles`; refreshes the live prompt. |
+| **Actions** | `profile`, `remember`, `rule`, `forget`, `list`. |
+| **Registered** | Concierge pool only. |
+
 #### `seneschal_manage` — `crates/seneschal-extras/src/management_tool.rs`
 
 | Property | Value |
@@ -551,6 +573,9 @@ Tools are registered conditionally at startup based on configuration. The order 
 | `seneschal_help` | < 1 ms |
 | `seneschal_doctor` | ~1.5 s with probes; < 100 ms without |
 | `seneschal_manage` | < 100 ms |
+| `skill_list` / `skill_view` | < 20 ms |
+| `skill_manage` | < 100 ms |
+| `personal_context` | < 100 ms |
 | `set_prompt_build` | < 1 ms |
 | `switch_plugin` | ~10 ms |
 | `list_tasks` | < 1 ms |

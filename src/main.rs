@@ -77,9 +77,10 @@ use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
     AgentSnapshot, DoctorTool, GetConversationModeTool, ManagementTool, McpSnapshot,
-    ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities,
-    SELF_HELP_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask,
-    self_help::safe_endpoint,
+    PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool, ProviderSnapshot,
+    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
+    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
+    SkillService, SkillViewTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -253,6 +254,20 @@ async fn async_main() -> Result<()> {
         println!(
             "Cambio {} aprobado (tier={:?}). El asistente puede aplicarlo con seneschal_manage.",
             record.id, record.tier
+        );
+        return Ok(());
+    }
+
+    if let Some(position) = std::env::args().position(|arg| arg == "--approve-skill") {
+        let id = std::env::args()
+            .nth(position + 1)
+            .context("--approve-skill requires a change id")?;
+        let record = seneschal_extras::skills::approve_pending(&id)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to approve the pending skill change")?;
+        println!(
+            "Cambio de skill {} aprobado ({}). El asistente puede aplicarlo con skill_manage.",
+            record.id, record.skill
         );
         return Ok(());
     }
@@ -479,6 +494,20 @@ async fn async_main() -> Result<()> {
     let search_provider: Option<Arc<dyn seneschal_search::SearchProvider>> =
         seneschal_search::from_config(&config).map(Arc::from);
 
+    // Native skills live outside the repository, under the user data directory
+    // or SENESCHAL_SKILLS_DIR. A failure disables the skill tools without
+    // blocking the voice pipeline.
+    let skill_service: Option<Arc<SkillService>> = match SkillService::from_env() {
+        Ok(service) => {
+            info!(target: "skills", root = %service.root().display(), "skills directory ready");
+            Some(Arc::new(service))
+        }
+        Err(error) => {
+            warn!(target: "skills", "Native skills disabled: {error:#}");
+            None
+        }
+    };
+
     // ── Deep Worker = CONSERJE (native secondary LLM, issue #236) ────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
     // delegates through `run_deep_task`; the concierge owns personal context,
@@ -489,6 +518,12 @@ async fn async_main() -> Result<()> {
         let provider = seneschal_core::llm::create_deep_worker_provider(&config)?;
         let mut params = seneschal_worker::DeepWorkerParams::from_config(&config);
         params.system_prompt.push_str(SELF_HELP_WORKER_GUIDANCE);
+        if skill_service.is_some() {
+            params.system_prompt.push_str(SKILLS_WORKER_GUIDANCE);
+        }
+        params
+            .system_prompt
+            .push_str(PERSONAL_CONTEXT_WORKER_GUIDANCE);
         info!(
             target: "deep_worker",
             "Deep worker enabled (url={}, model={}, thinking={}, mode={})",
@@ -1060,6 +1095,7 @@ async fn async_main() -> Result<()> {
         &plugin_manager,
         config.active_plugin.as_deref(),
         herdr_session_manager.is_some(),
+        skill_service.as_deref(),
     );
     info!(
         target: "seneschal",
@@ -1139,6 +1175,7 @@ async fn async_main() -> Result<()> {
             &plugin_manager,
             config.active_plugin.as_deref(),
             herdr_session_manager.is_some(),
+            skill_service.as_deref(),
         );
     }
 
@@ -1583,11 +1620,48 @@ async fn async_main() -> Result<()> {
         &plugin_manager,
         config.active_plugin.as_deref(),
         herdr_session_manager.is_some(),
+        skill_service.as_deref(),
     );
     info!(
         target: "management",
         "seneschal_manage enabled (approval via --approve-management or Control)"
     );
+    if let (Some(ctx), Some(skills)) = (&deep_worker, &skill_service) {
+        let mut worker = ctx.tools.lock().unwrap();
+        worker.register(SkillListTool::new(Arc::clone(skills)));
+        worker.register(SkillViewTool::new(Arc::clone(skills)));
+        worker.register(SkillManageTool::new(
+            Arc::clone(skills),
+            Arc::clone(&runtime_capabilities),
+        ));
+        drop(worker);
+        info!(
+            target: "skills",
+            "skill_list + skill_view + skill_manage enabled in the concierge pool"
+        );
+    }
+    if let Some(ctx) = &deep_worker {
+        ctx.tools.lock().unwrap().register(PersonalContextTool::new(
+            context.clone(),
+            Arc::clone(&hot_settings),
+            _settings_tx.clone(),
+        ));
+        info!(
+            target: "personal_context",
+            "personal_context tool enabled in the concierge pool"
+        );
+        *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
+            &config,
+            &tools.lock().unwrap(),
+            deep_worker.as_ref(),
+            &agent_registry,
+            &mcp_registry,
+            &plugin_manager,
+            config.active_plugin.as_deref(),
+            herdr_session_manager.is_some(),
+            skill_service.as_deref(),
+        );
+    }
 
     // Pipeline FSM state — replaces AtomicBool flags (llm_busy, consolidation_active, etc.)
     // Each actor that owns a transition writes it directly; observers subscribe read-only.
@@ -3045,6 +3119,7 @@ async fn async_main() -> Result<()> {
                                 &plugin_manager,
                                 plugin_runtime_active_id.as_deref(),
                                 herdr_session_manager.is_some(),
+                                skill_service.as_deref(),
                             );
                         }
                     }
@@ -3239,6 +3314,7 @@ fn build_runtime_capabilities(
     plugin_manager: &PluginManager,
     active_plugin: Option<&str>,
     herdr_available: bool,
+    skills: Option<&SkillService>,
 ) -> RuntimeCapabilities {
     let mut voice_tool_names = voice_tools.list_registered();
     voice_tool_names.sort();
@@ -3299,6 +3375,9 @@ fn build_runtime_capabilities(
         })
         .unwrap_or_default();
     let settings = seneschal_common::settings::inspect_settings(config, &file_keys);
+    let skill_names: Vec<String> = skills
+        .map(|service| service.list().into_iter().map(|skill| skill.name).collect())
+        .unwrap_or_default();
 
     RuntimeCapabilities {
         assistant_name: config.primary_wake_word().to_string(),
@@ -3357,7 +3436,8 @@ fn build_runtime_capabilities(
         mcp_servers,
         control_enabled: cfg!(feature = "control") && config.control_port.is_some(),
         remote_enabled: cfg!(feature = "remote") && config.ws_port.is_some(),
-        skills_native: false,
+        skills_native: skills.is_some(),
+        skills: skill_names,
         config_file: config_path.map(|path| path.display().to_string()),
         settings,
     }

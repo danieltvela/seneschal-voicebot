@@ -25,6 +25,7 @@ instalación, debe decirlo en vez de inventarlo.
 - `settings`: configuración, precedencia, aplicación en caliente y reinicio.
 - `memory-and-personalization`: perfil, reglas, recuerdos y consolidación.
 - `tools-and-specialists`: herramientas de voz, concierge y especialistas.
+- `skills`: skills nativas, formato, uso y aprobación de cambios.
 - `integrations`: MCP, plugins y agentes externos.
 - `control-and-desktop`: Control API, escritorio y onboarding.
 - `troubleshooting`: diagnóstico de problemas frecuentes.

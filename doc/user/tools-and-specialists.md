@@ -58,9 +58,13 @@ concierge, que lo resume.
 
 ## Skills nativas
 
-En esta versión Seneschal no tiene un sistema nativo de skills. Las skills que
-usan OpenCode, Hermes o pi pertenecen a esos especialistas y no se copian al
-pool del concierge. El sistema nativo se añadirá en una fase posterior.
+El concierge tiene un sistema nativo de skills: documentos de procedimiento que
+se cargan solo cuando son relevantes. `skill_list` muestra el índice,
+`skill_view` carga una skill y `skill_manage` prepara cambios con aprobación
+externa. Consulta `skills` para el formato y el flujo de aprobación.
+
+Las skills que usan OpenCode, Hermes o pi pertenecen a esos especialistas y no
+se copian al pool del concierge.
 
 ## Seguridad
 
