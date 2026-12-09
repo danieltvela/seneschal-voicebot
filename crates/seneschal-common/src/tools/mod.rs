@@ -277,6 +277,16 @@ impl ToolRegistry {
                  Nunca respondas de memoria ni inventes la fecha.",
             );
         }
+        if self.tools.contains_key("seneschal_help") {
+            section.push_str(
+                "\n\nREGLA ESPECÍFICA PARA seneschal_help: \
+                 Cuando el usuario pregunte cómo usar, configurar, cambiar o diagnosticar \
+                 Seneschal, o qué capacidades tiene, llama a seneschal_help antes de \
+                 responder. No inventes ajustes, comandos ni integraciones; si la guía no \
+                 lo cubre, dilo. Distingue entre una función documentada y una disponible \
+                 ahora mismo.",
+            );
+        }
         section
     }
 

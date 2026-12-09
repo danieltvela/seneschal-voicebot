@@ -1,0 +1,53 @@
+# Control API y escritorio
+
+## Control API
+
+Con la feature `control`, Seneschal expone HTTP y SSE en `CONTROL_PORT`.
+
+Endpoints principales:
+
+- `GET /control/state`: estado del pipeline.
+- `GET /control/events`: flujo SSE de eventos.
+- `GET /control/history`: historial de conversación.
+- `GET /control/health`: comprobación de salud.
+- `POST /control/input`: inyectar texto como entrada.
+- `POST /control/mute`: silenciar o reactivar TTS.
+- `POST /control/barge_in`: interrumpir la reproducción.
+- `GET /control/config`, `/validate`, `/apply`: Settings.
+- `GET /control/models` y acciones de descarga/activación.
+- `GET /control/audio/*`: dispositivos, pruebas y diagnóstico.
+
+`CONTROL_HOST` decide la interfaz de escucha. El valor por defecto es
+`0.0.0.0` para companions y uso headless. El escritorio empaquetado fija
+`127.0.0.1`.
+
+La API no tiene autenticación. No la expongas a una red no confiable.
+
+## Escritorio
+
+La app Tauri arranca el binario como sidecar y consume Control REST/SSE.
+Incluye:
+
+- Settings por categorías, con origen y tier.
+- Onboarding de primera ejecución.
+- Diagnóstico de audio (permisos, loopback, pruebas).
+- Gestor de modelos y servicios NeMo.
+- Reinicio coordinado del sidecar.
+
+Los cambios con tier `restart` hacen que el shell reinicie el sidecar y espere
+la próxima conexión. Los cambios `hot` se aplican sin reiniciar.
+
+## Primer arranque
+
+El onboarding resuelve el archivo de configuración, crea un TOML mínimo si no
+existe, guía la elección de LLM, backends, modelos y audio, y exige una
+confirmación audible antes de marcar la instalación como completada.
+
+El marcador del onboarding vive en el directorio de configuración de la app y
+nunca guarda secretos.
+
+## Companion remoto
+
+Con la feature `remote`, `WS_PORT` abre el servidor WebSocket para audio
+remoto. Requiere `control` para los eventos compartidos. Consulta
+`doc/IOS_COMPANION.md` para el protocolo y las limitaciones de red.

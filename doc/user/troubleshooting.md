@@ -1,0 +1,69 @@
+# Diagnóstico
+
+## Seneschal no responde
+
+1. Comprueba que el pipeline está en modo activo o que has dicho la palabra de
+   activación.
+2. Revisa el estado del LLM en `LLM_URL`.
+3. Revisa el estado del STT en `STT_URL`.
+4. Comprueba los logs de `seneschal`, `stt`, `llm` y `tts`.
+5. Pide el estado de capacidades a `seneschal_help` para ver qué proveedores y
+   herramientas están activos.
+
+## No hay audio de salida
+
+- Comprueba `AUDIO_OUTPUT_VOLUME` y que TTS no esté silenciado.
+- Verifica el dispositivo con `--list-devices`.
+- Prueba el altavoz desde el escritorio.
+- En OpenAI TTS, revisa URL, voz y frecuencia de muestreo.
+
+## El micrófono no captura
+
+- Revisa los permisos del sistema.
+- Usa el nombre CPAL exacto; en Linux puede diferir del nombre comercial.
+- Prueba sin Bluetooth para descartar el perfil HFP.
+- Comprueba el nivel de entrada en el escritorio.
+
+## Transcripción vacía o incorrecta
+
+- Revisa `VAD_MODEL` y `STT_URL`.
+- Ajusta `VAD_START_THRESHOLD`, `VAD_END_THRESHOLD` y `VAD_SILENCE_MS`.
+- Activa `STT_DUMP_DIR` y reproduce el WAV enviado.
+- Confirma el idioma del servicio STT.
+
+## Latencia alta
+
+- Usa el perfil `command` para órdenes o mantén `conversation` y revisa la
+  espera configurada.
+- Comprueba la latencia del LLM y del STT por separado.
+- Evita cargar modelos pesados en la misma GPU que el LLM.
+- Revisa si hay una consolidación en curso.
+
+## Un ajuste no se aplica
+
+- Si el origen es `environment`, una variable de entorno está ganando.
+- Si el tier es `restart`, el sidecar debe reiniciarse.
+- Si el campo no aparece en Settings, no forma parte del allowlist.
+- Un parche inválido no escribe el archivo; revisa el error por campo.
+
+## MCP no aparece
+
+- Comprueba la prioridad `MCPS`/`MCP_COMMAND` frente a `[[mcp_servers]]`.
+- Revisa que el comando arranque manualmente.
+- En modo concierge, los MCP base no se exponen al modelo de voz.
+- Reinicia tras cambiar la configuración.
+
+## Un plugin no se activa
+
+- Confirma que la ruta apunta a un directorio con `plugin.toml` o a un `.toml`.
+- Revisa el nombre en `active_plugin`.
+- En esta versión, añadir un plugin nuevo requiere reiniciar.
+- Un plugin con `prompt.mode = "replace"` puede cambiar el comportamiento por
+  completo; actívalo solo si confías en él.
+
+## El concierge no encuentra un especialista
+
+- Comprueba que el agente esté en `[[agents]]` y que su modo sea válido.
+- Para Herdr, confirma `HERDR_ENV=1` y que `herdr` esté en `PATH`.
+- Pide `deep_task_control` con `status` para ver si la tarea sigue activa.
+- Si el especialista falló, el concierge no repetirá ciegamente la tarea.

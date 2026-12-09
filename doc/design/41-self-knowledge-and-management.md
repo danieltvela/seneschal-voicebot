@@ -1,0 +1,108 @@
+# ADR — Self-knowledge and self-management
+
+**Status:** Phase 1 implemented; later phases pending
+**Date:** 2026-12-09
+**Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
+
+## Context
+
+Seneschal has accumulated many user-facing capabilities — STT/TTS providers,
+LLM endpoints, listening modes, personal context files, the concierge, external
+specialists, MCP servers, plugins, Control API and desktop workflows. The
+documentation is written for developers and sometimes describes planned or
+disabled features as available. Neither the voice model nor the concierge can
+answer questions about the running installation, and there is no safe path for
+the assistant to modify its own configuration.
+
+Pi and Hermes solve a related problem with progressive disclosure: a small
+index is always available, full instructions are loaded only when relevant.
+Seneschal needs the same property, plus an effective runtime snapshot, because
+a documented feature may not be compiled, configured or operational.
+
+## Decisions
+
+1. **Separate self-knowledge from self-management.**
+   Phase 1 is read-only. The assistant can explain, inspect and diagnose.
+   Mutations arrive later behind a transactional service, explicit approval and
+   rollback. The self-help surface must never imply a write capability that is
+   not implemented.
+
+2. **Curate a user guide, do not index all developer docs.**
+   `doc/user/` contains user-facing pages with a stable identifier, title,
+   summary, keywords and Markdown body. The pages are embedded into the binary
+   at compile time, so the runtime does not depend on the repository layout.
+   ADRs, module maps and internal references stay outside the model-facing
+   index.
+
+3. **Use progressive disclosure.**
+   `seneschal_help` exposes three actions: `search`, `read` and `capabilities`.
+   The system prompt carries only a short rule. The full guide is loaded on
+   demand and each read is bounded.
+
+4. **Report effective availability, not intentions.**
+   The runtime snapshot is built from initialized registries: effective
+   providers, registered tools, specialists, plugins, MCP servers, Control and
+   remote feature state. It never reads MCP commands, prompt text or
+   credentials. Endpoints are reduced to scheme and authority.
+
+5. **One snapshot shared by voice and concierge.**
+   The binary registers the same tool implementation in both pools. Plugin
+   activation/deactivation and hot language/wake-word changes refresh the
+   snapshot, so both models answer from the same state.
+
+6. **Guide updates are part of the definition of done.**
+   `AGENTS.md` makes the user guide, help index and capability snapshot
+   mandatory for every future user-facing change. New configurable fields must
+   declare validation, origin, hot/restart tier, secret handling, approval risk
+   and rollback behaviour.
+
+## Phase 1 implementation
+
+- `crates/seneschal-extras/src/self_help.rs`:
+  - `HELP_TOPICS` with embedded `doc/user/*.md` pages.
+  - Deterministic search by identifier, keywords, title, summary and content.
+  - `RuntimeCapabilities` projection and Spanish renderer.
+  - `SelfHelpTool` (`search`, `read`, `capabilities`).
+- `src/main.rs`:
+  - Builds the snapshot after MCP/plugin startup and registers the tool in the
+    voice and concierge registries.
+  - Refreshes it after plugin switches, hot settings and archive-tool wiring.
+- `crates/seneschal-common/src/tools/mod.rs`:
+  - Adds the voice prompt rule when `seneschal_help` is registered.
+- `crates/seneschal-worker/src/engine.rs` callers:
+  - The binary appends `SELF_HELP_WORKER_GUIDANCE` to the concierge prompt.
+
+## Security and privacy
+
+- No filesystem path is accepted by the tool; topics are fixed identifiers.
+- Reads are capped at 12,000 characters.
+- Credentials appear only as `configurada`/`no configurada`.
+- URLs are reduced to scheme + authority, dropping userinfo, paths and query
+  strings.
+- MCP commands and plugin manifests are not rendered.
+- Personal context files are not copied into the help snapshot.
+
+## Future phases
+
+| Phase | Scope |
+|---|---|
+| 2 | Read-only configuration view and `seneschal_doctor` diagnostics. |
+| 3 | Transactional settings changes with preview, approval, audit and rollback. |
+| 4 | Native skills and bounded personal-context editing. |
+| 5 | `McpRuntimeManager` with health, scope and reversible activation. |
+| 6 | Plugin/specialist management after fixing permissions, overrides and reload. |
+
+Every future phase must extend `doc/user/`, the help index and the snapshot in
+the same change.
+
+## Tests
+
+- Topic metadata, unique identifiers and embedded Markdown.
+- Search routing for voice, settings and specialist questions.
+- Unknown topic and path-traversal rejection.
+- Credential redaction in the capability renderer.
+- MCP/agent/plugin rendering.
+- Read truncation and tool actions (`search`, `read`, `capabilities`, plain
+  text fallback).
+- `make qa` covers formatting, clippy, workspace tests, feature tests, e2e and
+  build.

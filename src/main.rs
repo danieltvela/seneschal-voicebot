@@ -35,7 +35,7 @@ use seneschal_common::tools::PromptBuildState;
 use seneschal_worker::AgentDelegate;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -76,8 +76,9 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    GetConversationModeTool, RespondAgentPermissionTool, RunAgentTool, SetConversationModeTool,
-    run_agent::ActiveTask,
+    AgentSnapshot, GetConversationModeTool, McpSnapshot, ProviderSnapshot,
+    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
+    SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -467,7 +468,8 @@ async fn async_main() -> Result<()> {
     let mut deep_worker: Option<DeepWorkerCtx> = None;
     if config.deep_worker_enabled {
         let provider = seneschal_core::llm::create_deep_worker_provider(&config)?;
-        let params = seneschal_worker::DeepWorkerParams::from_config(&config);
+        let mut params = seneschal_worker::DeepWorkerParams::from_config(&config);
+        params.system_prompt.push_str(SELF_HELP_WORKER_GUIDANCE);
         info!(
             target: "deep_worker",
             "Deep worker enabled (url={}, model={}, thinking={}, mode={})",
@@ -1008,6 +1010,35 @@ async fn async_main() -> Result<()> {
     //     info!(target: "seneschal", "switch_plugin tool enabled");
     // }
 
+    // ── Self-knowledge (Phase 1) ─────────────────────────────────────────────
+    // A curated guide plus an effective runtime snapshot. Both surfaces share
+    // the same snapshot so the voice model and the concierge cannot disagree
+    // about what is available. The snapshot is refreshed after plugin changes
+    // and hot settings updates below.
+    let runtime_capabilities = Arc::new(RwLock::new(RuntimeCapabilities::default()));
+    tool_registry.register(SelfHelpTool::new(Arc::clone(&runtime_capabilities)));
+    if let Some(ctx) = &deep_worker {
+        ctx.tools
+            .lock()
+            .unwrap()
+            .register(SelfHelpTool::new(Arc::clone(&runtime_capabilities)));
+    }
+    *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
+        &config,
+        &tool_registry,
+        deep_worker.as_ref(),
+        &agent_registry,
+        &mcp_registry,
+        &plugin_manager,
+        config.active_plugin.as_deref(),
+        herdr_session_manager.is_some(),
+    );
+    info!(
+        target: "seneschal",
+        "seneschal_help enabled with {} user-guide topics",
+        seneschal_extras::self_help::HELP_TOPICS.len()
+    );
+
     // ── Database ──────────────────────────────────────────────────────────────
     let db = Database::new(&config.db_path).await?;
     let is_first_launch = match db.is_first_launch().await {
@@ -1068,6 +1099,18 @@ async fn async_main() -> Result<()> {
         info!(
             target: "deep_worker",
             "recover_historical_context enabled in the concierge pool"
+        );
+        // The worker pool grew after the first snapshot; refresh so
+        // `seneschal_help` reports the archive tool immediately.
+        *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
+            &config,
+            &tool_registry,
+            deep_worker.as_ref(),
+            &agent_registry,
+            &mcp_registry,
+            &plugin_manager,
+            config.active_plugin.as_deref(),
+            herdr_session_manager.is_some(),
         );
     }
 
@@ -2911,6 +2954,23 @@ async fn async_main() -> Result<()> {
                                 }
                             }
                         }
+
+                        // Keep the self-knowledge snapshot aligned with the
+                        // resources that just changed. Plugin switches can add
+                        // or remove agents, tools and MCP servers.
+                        if let Ok(mut capabilities) = runtime_capabilities.write() {
+                            let voice_tools = tools.lock().unwrap();
+                            *capabilities = build_runtime_capabilities(
+                                &config,
+                                &voice_tools,
+                                deep_worker.as_ref(),
+                                &agent_registry,
+                                &mcp_registry,
+                                &plugin_manager,
+                                plugin_runtime_active_id.as_deref(),
+                                herdr_session_manager.is_some(),
+                            );
+                        }
                     }
 
                     let mono: Vec<f32> = if chunk.channels > 1 {
@@ -3037,6 +3097,10 @@ async fn async_main() -> Result<()> {
                 // rebuilt without dropping conversation history.
                 config.language = hot.language;
                 config.wake_word = hot.wake_word;
+                if let Ok(mut capabilities) = runtime_capabilities.write() {
+                    capabilities.language = config.language.clone();
+                    capabilities.assistant_name = config.primary_wake_word().to_string();
+                }
                 let (profile_facts, memories, immutable_rules) =
                     load_personal_context(&context).await?;
                 let new_system_prompt = build_system_prompt(
@@ -3082,6 +3146,148 @@ async fn async_main() -> Result<()> {
 /// feature is disabled.
 #[cfg(not(feature = "control"))]
 fn ignore_audio_test<T>(_value: T) {}
+
+/// Build the secret-free runtime snapshot consumed by `seneschal_help`.
+///
+/// This is a pure projection of already-initialized registries; it must never
+/// read credentials, MCP commands or prompt text. Endpoints are reduced to
+/// scheme + authority so userinfo, paths and query strings cannot leak.
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_capabilities(
+    config: &Config,
+    voice_tools: &ToolRegistry,
+    deep_worker: Option<&DeepWorkerCtx>,
+    agents: &AgentRegistry,
+    mcp_registry: &seneschal_mcp::mcp::McpRegistry,
+    plugin_manager: &PluginManager,
+    active_plugin: Option<&str>,
+    herdr_available: bool,
+) -> RuntimeCapabilities {
+    let mut voice_tool_names = voice_tools.list_registered();
+    voice_tool_names.sort();
+    let mut worker_tool_names = deep_worker
+        .map(|ctx| ctx.tools.lock().unwrap().list_registered())
+        .unwrap_or_default();
+    worker_tool_names.sort();
+
+    let mcp_servers = mcp_registry
+        .servers
+        .iter()
+        .map(|server| {
+            let prefix = format!("{}_mcp__", server.name);
+            let mut tools: Vec<String> = voice_tool_names
+                .iter()
+                .chain(worker_tool_names.iter())
+                .filter_map(|name| name.strip_prefix(prefix.as_str()).map(str::to_string))
+                .collect();
+            tools.sort();
+            tools.dedup();
+            let transport = match &server.transport {
+                seneschal_mcp::mcp::McpTransportKind::Stdio { .. } => "stdio",
+                seneschal_mcp::mcp::McpTransportKind::Http { .. } => "http",
+            };
+            McpSnapshot {
+                name: server.name.clone(),
+                transport: transport.to_string(),
+                timeout_secs: server.tool_timeout_secs,
+                tools,
+            }
+        })
+        .collect();
+
+    let tts_voice = match config.tts_provider.as_str() {
+        "avspeech" => config.avspeech_voice.clone(),
+        "kokoro" => config.kokoro_voice.clone(),
+        "openai" => config.openai_tts_voice.clone(),
+        _ => String::new(),
+    };
+    let tts_endpoint = if config.tts_provider == "openai" {
+        safe_endpoint(&config.openai_tts_url)
+    } else {
+        String::new()
+    };
+
+    let mut plugins = plugin_manager.list_available();
+    plugins.sort();
+
+    RuntimeCapabilities {
+        assistant_name: config.primary_wake_word().to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        language: config.language.clone(),
+        stt: ProviderSnapshot {
+            provider: config.stt_provider.clone(),
+            model: config.stt_model.clone(),
+            endpoint: safe_endpoint(&config.stt_url),
+            auth_configured: !config.stt_api_key.trim().is_empty(),
+        },
+        llm: ProviderSnapshot {
+            provider: "openai-compatible".to_string(),
+            model: config.llm_model.clone(),
+            endpoint: safe_endpoint(&config.llm_url),
+            auth_configured: !config.llm_api_key.trim().is_empty(),
+        },
+        tts: ProviderSnapshot {
+            provider: config.tts_provider.clone(),
+            model: tts_voice,
+            endpoint: tts_endpoint,
+            auth_configured: false,
+        },
+        deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {
+            provider: "deep_worker".to_string(),
+            model: config.deep_worker_model.clone(),
+            endpoint: safe_endpoint(&config.deep_worker_url),
+            auth_configured: !config.deep_worker_api_key.trim().is_empty(),
+        }),
+        voice_tools: voice_tool_names,
+        worker_tools: worker_tool_names,
+        agents: agents
+            .agents
+            .iter()
+            .map(|agent| {
+                let description = if agent.description.trim().is_empty() {
+                    agent.when_to_use.clone()
+                } else {
+                    agent.description.clone()
+                };
+                AgentSnapshot {
+                    name: agent.name.clone(),
+                    mode: agent.mode.clone(),
+                    description,
+                    // Only Herdr has a startup-time environment requirement
+                    // that can be checked without probing a subprocess.
+                    available: agent.mode != "herdr" || herdr_available,
+                }
+            })
+            .collect(),
+        plugins,
+        active_plugin: active_plugin
+            .map(str::to_string)
+            .or_else(|| plugin_manager.get_active()),
+        mcp_servers,
+        control_enabled: cfg!(feature = "control") && config.control_port.is_some(),
+        remote_enabled: cfg!(feature = "remote") && config.ws_port.is_some(),
+        skills_native: false,
+    }
+}
+
+/// Reduce an endpoint to scheme + authority, dropping userinfo, path and query.
+fn safe_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_string(),
+    }
+}
 
 /// Concierge wiring context. Present only when `deep_worker_enabled`, so the
 /// disabled path stays byte-for-byte identical to the legacy behavior.

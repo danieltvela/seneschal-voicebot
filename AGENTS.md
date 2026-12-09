@@ -71,6 +71,29 @@ scripts/ready-issues.sh --resume         # resume after a BLOCKED/failure
 
 ---
 
+## Self-documentation and self-management invariants
+
+- Every user-facing capability, setting, tool, provider, skill, plugin, MCP
+  server or specialist must update the curated user guide (`doc/user/`), the
+  `seneschal_help` index and the runtime capability snapshot in the same change.
+- `seneschal_help` must report effective runtime availability, not merely
+  compiled or documented support. Never expose secrets, private prompts or
+  unrestricted environment/configuration dumps.
+- New configurable fields must define schema, validation, environment origin,
+  hot/restart tier, secret handling, approval risk and persistence/rollback
+  behaviour. Do not add arbitrary TOML, filesystem or shell mutation tools.
+- Control, desktop and agent-facing tools must use the same management
+  services and validation paths. HTTP is an adapter, never a second source of
+  truth or a way to bypass approvals.
+- Skills, plugins, MCP servers and prompt changes require bounded content,
+  provenance, explicit trust/approval and a reversible apply path.
+- Update `doc/user/` and the relevant design/reference documentation whenever
+  behaviour changes. Do not document planned functionality as available.
+- Add tests for discovery, redaction, validation, approval, apply, restart or
+  reload, failure and rollback as applicable.
+
+---
+
 ## Architecture
 
 Mono-user voice AI chatbot in Rust. Streaming STT→LLM→TTS pipeline, single process, tokio channels.
@@ -109,6 +132,8 @@ Detailed reference docs live in `doc/`. Read the relevant file when needed:
 
 | Topic | File |
 |-------|------|
+| Curated user guide (`seneschal_help`) | [`doc/user/index.md`](doc/user/index.md) |
+| Self-knowledge and self-management design | [`doc/design/41-self-knowledge-and-management.md`](doc/design/41-self-knowledge-and-management.md) |
 | STT/VAD pipeline contract (P1–P6) | [`doc/stt-contract.md`](doc/stt-contract.md) |
 | Native deep worker / concierge and specialist handoff | [`doc/deep-worker.md`](doc/deep-worker.md) |
 | Personal context files (profile, rules, memories) | [`doc/context-files.md`](doc/context-files.md) |

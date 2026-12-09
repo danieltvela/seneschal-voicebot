@@ -16,6 +16,7 @@ pub mod prompt_build;
 pub mod recover_historical_context;
 pub mod run_agent;
 pub mod screen_capture;
+pub mod self_help;
 pub mod subtask;
 pub mod switch_plugin;
 pub mod take_screenshot;
@@ -35,6 +36,10 @@ pub use prompt_build::SetPromptBuildTool;
 pub use recover_historical_context::RecoverHistoricalContextTool;
 pub use run_agent::{
     ActiveTask, AgentTaskHandle, PendingInteractionEntry, RunAgentTool, TaskState,
+};
+pub use self_help::{
+    AgentSnapshot, McpSnapshot, ProviderSnapshot, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
+    SelfHelpTool,
 };
 pub use seneschal_common::tools::ConversationMode;
 pub use subtask::{ListTasksTool, SubtaskTracker};

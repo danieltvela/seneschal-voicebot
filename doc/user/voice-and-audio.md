@@ -1,0 +1,55 @@
+# Voz y audio
+
+## Entrada de audio
+
+Seneschal captura con CPAL en el dispositivo configurado. Si no se especifica
+uno, elige el dispositivo por defecto y prefiere un candidato de 16 kHz mono
+para micrófonos Bluetooth HFP.
+
+`AUDIO_INPUT_DEVICE` acepta coincidencia parcial sin distinguir mayúsculas.
+Añade `#N` para elegir la N-ésima coincidencia. En Linux/ALSA usa el nombre de
+CPAL, que puede diferir del nombre comercial del sistema.
+
+## VAD y transcripción
+
+El runtime usa VAD Silero local y el proveedor STT configurado. El valor por
+defecto es `nemotron`, que segmenta localmente y hace una petición REST
+independiente por utterance.
+
+Ajustes relevantes:
+
+- `VAD_START_THRESHOLD` y `VAD_END_THRESHOLD`: histéresis de voz.
+- `VAD_SILENCE_MS`: cierre acústico del segmento.
+- `VAD_PREROLL_MS` y `VAD_POST_ROLL_MS`: contexto alrededor de la voz.
+- `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`.
+
+El cierre acústico no es el cierre del turno. `TURN_COMMIT_GRACE_MS` decide
+cuánto se espera después.
+
+## Salida y TTS
+
+Proveedores disponibles según la compilación:
+
+- `kokoro`: ONNX local, multiplataforma.
+- `avspeech`: AVSpeechSynthesizer en macOS.
+- `openai`: cualquier servicio compatible con `/v1/audio/speech`.
+
+La voz y la velocidad se pueden cambiar en caliente. El volumen maestro
+(`AUDIO_OUTPUT_VOLUME`) también.
+
+`OPENAI_TTS_URL`, `OPENAI_TTS_VOICE`, `OPENAI_TTS_SPEED` y
+`OPENAI_TTS_SAMPLE_RATE` configuran el proveedor OpenAI. MagpieTTS requiere
+un código de idioma real, no `auto`, y una velocidad de `1.0`.
+
+## Diagnóstico de audio
+
+El escritorio incluye permisos de micrófono, prueba de altavoz, prueba de
+micrófono, loopback y vista previa de TTS. En CLI, `--list-devices` y
+`--list-voices` comprueban la enumeración básica.
+
+Problemas típicos:
+
+- **No hay dispositivo**: revisa el nombre exacto y los permisos del sistema.
+- **No se oye nada**: comprueba `AUDIO_OUTPUT_VOLUME`, el mute y el backend TTS.
+- **Corta palabras**: aumenta `VAD_PREROLL_MS` y revisa `VAD_SILENCE_MS`.
+- **Latencia alta**: revisa el perfil de turno y la salud del LLM/STT.

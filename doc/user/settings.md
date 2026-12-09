@@ -1,0 +1,76 @@
+# Configuración
+
+## Archivo activo
+
+El archivo efectivo se elige en este orden:
+
+1. `SENECHAL_CONFIG_FILE`, si está definida.
+2. `seneschal.pro.toml` o `seneschal.dev.toml` en el directorio de trabajo.
+3. Configuración embebida en el binario.
+
+`SENECHAL_ENV` selecciona `pro` o `dev`. Los archivos parciales se mezclan con
+los valores embebidos, así que solo hace falta indicar lo que cambia.
+
+El escritorio escribe el mismo archivo activo. Las escrituras son atómicas y
+conservan comentarios y claves no relacionadas.
+
+## Precedencia
+
+Las variables de entorno ganan sobre el archivo. Si un valor tiene override de
+entorno, Settings lo muestra como no editable para no simular un cambio que no
+tendría efecto.
+
+`SENESCHAL.md` y los archivos personales se resuelven primero en el directorio
+de trabajo y después en el directorio del archivo de configuración.
+
+## Cambios en caliente y cambios con reinicio
+
+En caliente, sin reiniciar:
+
+- Volumen de salida.
+- Voz y velocidad del TTS activo.
+- Idioma.
+- Palabra de activación.
+
+Requieren reinicio:
+
+- Endpoint o modelo del LLM.
+- Proveedor o endpoint de STT.
+- Proveedor de TTS y rutas de modelos.
+- Dispositivos de audio.
+- Puertos de Control y WebSocket.
+- Concierge, MCP y plugins.
+
+En el escritorio, un cambio con reinicio hace que el shell detenga el sidecar,
+lo arranque de nuevo y espere a la próxima conexión Control. El daemon no se
+mata a sí mismo.
+
+## Secretos
+
+`LLM_API_KEY` puede escribirse desde Settings, pero nunca se devuelve en las
+instantáneas. Una variable de entorno con el mismo nombre impide cambiarla
+desde la aplicación, porque el entorno seguiría ganando.
+
+Las instantáneas de capacidades muestran solo si una credencial está
+configurada, nunca su valor.
+
+## Aplicación de cambios
+
+Control expone:
+
+- `GET /control/config`: valores efectivos, origen, tier y editabilidad.
+- `POST /control/config/validate`: validación sin escribir.
+- `POST /control/config/apply`: validación, escritura atómica y respuesta
+  `hot` o `restart`.
+
+Un parche inválido no escribe el archivo. Los errores son por campo.
+
+## Prompt y archivos personales
+
+`SENESCHAL.md` es el prompt base. `USER_PROFILE.md`,
+`INMUTABLE_RULES.md` y `MEMORIES.md` se inyectan en el prompt y se describen
+en `memory-and-personalization`.
+
+`set_prompt_build` no persiste cambios en `SENESCHAL.md`: solo mantiene estado
+en memoria mientras se construye un prompt. La edición persistente se hace en
+el archivo o, en el futuro, mediante el sistema de autogestión.

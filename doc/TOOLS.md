@@ -168,6 +168,17 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Dependencies** | `chrono::Local` |
 | **Registered** | Always |
 
+#### `seneschal_help` — `crates/seneschal-extras/src/self_help.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous |
+| **Description** | Answers questions about Seneschal itself: usage, configuration, listening modes, models, personal context, tools, specialists, MCP, plugins, desktop and troubleshooting. |
+| **Actions** | `search` (query), `read` (topic) and `capabilities` (effective runtime snapshot). |
+| **Sources** | Curated `doc/user/*.md` embedded at compile time plus registries initialized by the binary. |
+| **Redaction** | No credentials, MCP commands, prompt text or personal context. Endpoints are reduced to scheme + authority. |
+| **Registered** | Voice registry and concierge pool. |
+
 #### `noop` — `src/tools/noop.rs`
 
 | Property | Value |
@@ -479,7 +490,8 @@ Tools are registered conditionally at startup based on configuration. The order 
 | 4 | `set_clipboard` | Always |
 | 5 | `open_app` | Always |
 | 6 | `set_conversation_mode` | Always |
-| 7 | `set_prompt_build` | Always |
+| 7 | `seneschal_help` | Always (voice + concierge) |
+| 8 | `set_prompt_build` | Always |
 | 8 | `apple_events` | `APPLE_EVENTS_ENABLED` is set |
 | 9 | `run_shell` | `SHELL_ENABLED=1` |
 | 10 | `take_screenshot` | Primary LLM provider (currently disabled) |
@@ -513,6 +525,7 @@ Tools are registered conditionally at startup based on configuration. The order 
 | `recover_historical_context` | ~10–100 ms |
 | `quick_search` | ~1–3 s |
 | `set_conversation_mode` | < 1 ms |
+| `seneschal_help` | < 1 ms |
 | `set_prompt_build` | < 1 ms |
 | `switch_plugin` | ~10 ms |
 | `list_tasks` | < 1 ms |

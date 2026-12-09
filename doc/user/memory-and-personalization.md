@@ -1,0 +1,76 @@
+# Memoria y personalización
+
+Seneschal usa cuatro archivos Markdown como fuente de verdad del contexto
+personal:
+
+- `SENESCHAL.md`: prompt base y personalidad.
+- `USER_PROFILE.md`: hechos del usuario con confianza.
+- `INMUTABLE_RULES.md`: correcciones que debe seguir siempre.
+- `MEMORIES.md`: recuerdos de larga duración.
+
+Se leen al arrancar y se reconstruyen cuando hay consolidación o cambios en
+caliente. Son datos personales y están ignorados por git.
+
+## Ubicación
+
+Cada archivo se resuelve primero en el directorio de trabajo y después en el
+directorio del archivo de configuración. La copia local gana. Las escrituras
+van siempre al directorio de trabajo, de modo que los valores empaquetados no
+se modifican.
+
+## Formato del perfil
+
+```markdown
+# User Profile
+
+## name
+<!-- confidence: 1.00 -->
+Daniel
+
+## city
+<!-- confidence: 0.80 -->
+Madrid
+```
+
+Cada entrada empieza por `## clave`. La confianza es opcional; si falta, se
+asume `1.0`. Solo se inyectan las entradas con confianza suficiente.
+
+## Reglas inmutables
+
+```markdown
+# Immutable Rules
+
+## name
+Llámame Daniel.
+
+## units
+Usa siempre el sistema métrico.
+```
+
+Cada regla tiene confianza implícita `1.0` y se inyecta como
+`[IMMUTABLE RULES]`.
+
+## Recuerdos
+
+```markdown
+# Memories
+
+## Memory 1 — project
+Trabajando en el asistente de voz Seneschal.
+```
+
+Las categorías son `general`, `project`, `preference`, `decision` y
+`relationship`. Los identificadores deben ser únicos y positivos. Solo se
+inyectan los primeros 50.
+
+## Consolidación
+
+Cuando el contexto se acerca al límite, Seneschal resume turnos antiguos y
+extrae hechos y recuerdos. La consolidación puede ser anunciada o silenciosa
+en periodos de inactividad. S-DREAM consolida en frío y archiva los resultados.
+
+## Edición
+
+Actualmente la edición de estos archivos es manual o mediante los procesos de
+consolidación. Todavía no existe una herramienta de voz para reescribirlos con
+aprobación; la autogestión persistente se añadirá en una fase posterior.

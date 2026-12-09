@@ -1,0 +1,69 @@
+# Herramientas y especialistas
+
+Seneschal separa dos superficies para mantener la voz rápida.
+
+## Herramientas de voz
+
+El modelo de voz solo ve herramientas ligeras y de respuesta rápida:
+
+- `current_time`: hora y fecha actuales.
+- `set_conversation_mode` y `get_conversation_mode`: modos de escucha.
+- `respond_agent_permission`: responder a permisos de agentes externos.
+- `quick_search`: búsqueda rápida cuando hay proveedor configurado.
+- `seneschal_help`: guía de usuario y estado real de capacidades.
+- `run_deep_task` y `deep_task_control`: puerta y control del concierge,
+  cuando `DEEP_WORKER_ENABLED=1`.
+
+La disponibilidad real depende de la compilación y la configuración; la acción
+`capabilities` de `seneschal_help` la muestra.
+
+## Concierge
+
+Con `DEEP_WORKER_ENABLED=1`, el concierge es un segundo LLM dentro del proceso
+con su propio endpoint y su propio pool de herramientas de solo lectura:
+
+- `quick_search`
+- `read_file` y `list_dir`
+- `apple_events` si está habilitado
+- `recover_historical_context`
+- `seneschal_help`
+- `run_agent`, cuando hay especialistas registrados
+
+El modelo de voz llama a `run_deep_task` y sigue conversando. El resultado
+llega después como un anuncio único. Los detalles internos del worker no se
+guardan en el historial de voz.
+
+Para consultar o cancelar:
+
+- `deep_task_control` con `action=status`.
+- `deep_task_control` con `action=cancel` y un `task_id` concreto.
+- `task_id="all"` cancela todo de forma explícita.
+
+## Especialistas externos
+
+Los especialistas son harnesses externos con sus propias skills, plugins y
+MCP. Ejemplos habituales: OpenCode, Hermes y pi. El concierge les entrega una
+tarea autocontenida mediante `run_agent` y espera el resultado.
+
+Modos soportados:
+
+- `cli`: subproceso de una sola ejecución.
+- `acp`: sesión JSON-RPC persistente por stdio.
+- `remote`: HTTP compatible con OpenCode o Hermes.
+- `visible`: PTY visible en Terminal.
+- `herdr`: panel gestionado por Herdr; requiere `HERDR_ENV=1`.
+
+Los especialistas no hablan directamente al usuario. Su resultado vuelve al
+concierge, que lo resume.
+
+## Skills nativas
+
+En esta versión Seneschal no tiene un sistema nativo de skills. Las skills que
+usan OpenCode, Hermes o pi pertenecen a esos especialistas y no se copian al
+pool del concierge. El sistema nativo se añadirá en una fase posterior.
+
+## Seguridad
+
+Antes de acciones destructivas, Seneschal pide confirmación. Los permisos de
+agentes ACP se resuelven con `respond_agent_permission`. Una tarea despachada
+al concierge no se cancela con barge-in: se cancela explícitamente.

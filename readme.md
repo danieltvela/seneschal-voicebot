@@ -179,7 +179,8 @@ Seneschal is built from the ground up for voice interaction:
 - Context consolidation with persistent memory (Claude-like context management)
 - User profile extraction from conversations (injects into system prompt)
 - Startup greeting with name recognition
-- Tool calling system (`current_time`, `read_file`, `read_clipboard`/`set_clipboard`, `open_app`, `run_shell`, `run_agent`, `take_screenshot`, `web_search`, `set_conversation_mode`, `mcp_tool`)
+- Tool calling system (`current_time`, `read_file`, `read_clipboard`/`set_clipboard`, `open_app`, `run_shell`, `run_agent`, `take_screenshot`, `web_search`, `set_conversation_mode`, `seneschal_help`, `mcp_tool`)
+- **Self-documentation** — `seneschal_help` answers questions about usage, configuration and capabilities from the curated user guide plus an effective, secret-free runtime snapshot
 - Web search via SearXNG with multiturn agent support
 - Multi-speaker registry (auto-enrolls up to N speakers, ONNX-based embeddings)
 - Ambient context buffer - transcribes all ambient speech for contextual responses

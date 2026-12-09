@@ -1,0 +1,711 @@
+//! User-facing self-knowledge: curated guide plus effective runtime snapshot.
+//!
+//! The voice model and the concierge can call [`SelfHelpTool`] to answer
+//! questions about Seneschal itself. The guide is embedded at compile time so
+//! the binary never depends on the repository layout; the runtime snapshot is
+//! refreshed by the binary when settings or plugins change.
+
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+
+use seneschal_common::tools::Tool;
+
+/// Maximum characters returned by one `read` action.
+const MAX_READ_CHARS: usize = 12_000;
+
+/// Short prompt rule injected into the concierge prompt.
+pub const SELF_HELP_WORKER_GUIDANCE: &str = "\n\n## AYUDA Y CAPACIDADES\n\
+     Usa `seneschal_help` cuando el usuario pregunte cómo usar, configurar o \
+     diagnosticar Seneschal, o qué capacidades tiene ahora mismo. La guía y la \
+     instantánea del runtime son la fuente de verdad: no inventes ajustes, \
+     comandos ni integraciones. Distingue entre «documentado», «compilado», \
+     «configurado» y «operativo».\n";
+
+/// One curated user-guide page.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpTopic {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub keywords: &'static str,
+    pub content: &'static str,
+}
+
+macro_rules! topic {
+    ($id:literal, $title:literal, $summary:literal, $keywords:literal, $file:literal) => {
+        HelpTopic {
+            id: $id,
+            title: $title,
+            summary: $summary,
+            keywords: $keywords,
+            content: include_str!(concat!("../../../doc/user/", $file)),
+        }
+    };
+}
+
+/// Curated pages. Only user-facing documentation belongs here; developer
+/// references and ADRs stay outside the model-facing index.
+pub const HELP_TOPICS: &[HelpTopic] = &[
+    topic!(
+        "getting-started",
+        "Arranque y primeros pasos",
+        "Requisitos, comandos de arranque, configuración inicial y primeras comprobaciones.",
+        "instalar arrancar ejecutar requisitos comandos desarrollo escritorio configuracion",
+        "getting-started.md"
+    ),
+    topic!(
+        "listening-modes",
+        "Modos de escucha y turnos",
+        "Modo activo, ambiente, palabra de activación, perfiles de turno, barge-in y señales de espera.",
+        "modo activo ambiente wake word palabra activacion turno pausa barge-in interrumpir",
+        "listening-modes.md"
+    ),
+    topic!(
+        "voice-and-audio",
+        "Voz y audio",
+        "Micrófono, VAD, transcripción, proveedores TTS, volumen y diagnóstico de audio.",
+        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth latencia",
+        "voice-and-audio.md"
+    ),
+    topic!(
+        "models-and-providers",
+        "Modelos y proveedores",
+        "Endpoints y modelos de LLM, STT, TTS, modelos locales, gestor de modelos y concierge.",
+        "llm stt tts modelo proveedor endpoint nemotron kokoro whisper parakeet nemotron magpie neMo",
+        "models-and-providers.md"
+    ),
+    topic!(
+        "settings",
+        "Configuración",
+        "Archivo activo, precedencia, cambios en caliente frente a reinicio, secretos y Control.",
+        "configuracion toml env variable precedencia settings hot restart secreto api key ajuste aplica",
+        "settings.md"
+    ),
+    topic!(
+        "memory-and-personalization",
+        "Memoria y personalización",
+        "Perfil, reglas inmutables, recuerdos, formato Markdown y consolidación.",
+        "memoria perfil reglas recuerdos personalidad consolidacion seneschal.md user_profile",
+        "memory-and-personalization.md"
+    ),
+    topic!(
+        "tools-and-specialists",
+        "Herramientas y especialistas",
+        "Herramientas de voz, concierge, tareas profundas, especialistas externos y skills actuales.",
+        "herramienta tool especialista agente concierge deep worker run_deep_task run_agent opencode hermes pi skills",
+        "tools-and-specialists.md"
+    ),
+    topic!(
+        "integrations",
+        "Integraciones",
+        "MCP, plugins, agentes externos, formatos actuales y limitaciones de carga en caliente.",
+        "mcp plugin integracion servidor agente externo acp herdr stdio http",
+        "integrations.md"
+    ),
+    topic!(
+        "control-and-desktop",
+        "Control API y escritorio",
+        "Endpoints Control, app de escritorio, onboarding, modelos, audio y companion remoto.",
+        "control api http sse escritorio desktop tauri onboarding remoto websocket",
+        "control-and-desktop.md"
+    ),
+    topic!(
+        "troubleshooting",
+        "Diagnóstico",
+        "Problemas frecuentes de audio, transcripción, latencia, ajustes, MCP, plugins y especialistas.",
+        "problema error falla no responde diagnostico troubleshooting latencia audio",
+        "troubleshooting.md"
+    ),
+];
+
+/// Safe provider information. Credentials are represented only as a boolean.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderSnapshot {
+    pub provider: String,
+    pub model: String,
+    pub endpoint: String,
+    pub auth_configured: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSnapshot {
+    pub name: String,
+    pub mode: String,
+    pub description: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpSnapshot {
+    pub name: String,
+    pub transport: String,
+    pub timeout_secs: u64,
+    pub tools: Vec<String>,
+}
+
+/// Effective, secret-free view of the running installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeCapabilities {
+    pub assistant_name: String,
+    pub version: String,
+    pub platform: String,
+    pub language: String,
+    pub stt: ProviderSnapshot,
+    pub llm: ProviderSnapshot,
+    pub tts: ProviderSnapshot,
+    pub deep_worker: Option<ProviderSnapshot>,
+    pub voice_tools: Vec<String>,
+    pub worker_tools: Vec<String>,
+    pub agents: Vec<AgentSnapshot>,
+    pub plugins: Vec<String>,
+    pub active_plugin: Option<String>,
+    pub mcp_servers: Vec<McpSnapshot>,
+    pub control_enabled: bool,
+    pub remote_enabled: bool,
+    pub skills_native: bool,
+}
+
+/// Tool exposed to the voice model and the concierge.
+pub struct SelfHelpTool {
+    capabilities: Arc<RwLock<RuntimeCapabilities>>,
+}
+
+impl SelfHelpTool {
+    pub fn new(capabilities: Arc<RwLock<RuntimeCapabilities>>) -> Self {
+        Self { capabilities }
+    }
+}
+
+#[async_trait]
+impl Tool for SelfHelpTool {
+    fn name(&self) -> &str {
+        "seneschal_help"
+    }
+
+    fn description(&self) -> &str {
+        "Consulta la guía de usuario y el estado real de Seneschal. Úsala SIEMPRE que \
+         el usuario pregunte cómo usar, configurar, cambiar o diagnosticar Seneschal, o \
+         qué capacidades tiene. Acciones: search (query), read (topic) y capabilities. \
+         No inventes ajustes, comandos ni integraciones; si la guía no lo cubre, dilo."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "read", "capabilities"],
+                    "description": "search busca en la guía; read lee un tema; capabilities informa del estado efectivo del runtime."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Texto de búsqueda para action=search."
+                },
+                "topic": {
+                    "type": "string",
+                    "description": "Identificador exacto del tema para action=read (por ejemplo listening-modes)."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn run(&self, args: &str) -> String {
+        let parsed: serde_json::Value = match serde_json::from_str(args) {
+            Ok(value) => value,
+            Err(_) => {
+                let query = args.trim();
+                if query.is_empty() {
+                    serde_json::json!({ "action": "capabilities" })
+                } else {
+                    serde_json::json!({ "action": "search", "query": query })
+                }
+            }
+        };
+
+        let action = parsed
+            .get("action")
+            .and_then(|value| value.as_str())
+            .unwrap_or("search");
+
+        match action {
+            "search" => {
+                let query = parsed
+                    .get("query")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let topics = search_topics(query);
+                format_search(query, &topics)
+            }
+            "read" => {
+                let topic = parsed
+                    .get("topic")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                match read_topic(topic) {
+                    Some(topic) => format_read(topic),
+                    None => format!(
+                        "No existe el tema '{topic}'. Usa action=search para encontrar el identificador correcto."
+                    ),
+                }
+            }
+            "capabilities" => {
+                let snapshot = self
+                    .capabilities
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                format_capabilities(&snapshot)
+            }
+            other => format!("Acción desconocida '{other}'. Usa search, read o capabilities."),
+        }
+    }
+}
+
+/// Find the best topics for a free-text query.
+pub fn search_topics(query: &str) -> Vec<&'static HelpTopic> {
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return HELP_TOPICS.iter().collect();
+    }
+
+    let normalized_query = normalize(query);
+    let mut scored: Vec<(usize, &'static HelpTopic)> = HELP_TOPICS
+        .iter()
+        .map(|topic| (score_topic(topic, &tokens, &normalized_query), topic))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|(score_a, topic_a), (score_b, topic_b)| {
+        score_b
+            .cmp(score_a)
+            .then_with(|| topic_a.id.cmp(topic_b.id))
+    });
+
+    if scored.is_empty() {
+        return HELP_TOPICS.iter().collect();
+    }
+    scored.into_iter().map(|(_, topic)| topic).collect()
+}
+
+/// Read a topic by its exact identifier. No filesystem access is involved.
+pub fn read_topic(id: &str) -> Option<&'static HelpTopic> {
+    HELP_TOPICS.iter().find(|topic| topic.id == id)
+}
+
+fn score_topic(topic: &HelpTopic, tokens: &[String], normalized_query: &str) -> usize {
+    let title = normalize(topic.title);
+    let summary = normalize(topic.summary);
+    let keywords = normalize(topic.keywords);
+    let content = normalize(topic.content);
+    let id = normalize(topic.id);
+
+    let mut score = 0;
+    if !normalized_query.is_empty() && title.contains(normalized_query) {
+        score += 8;
+    }
+    if !normalized_query.is_empty() && summary.contains(normalized_query) {
+        score += 5;
+    }
+    for token in tokens {
+        if keywords.split_whitespace().any(|word| word == token) {
+            score += 4;
+        }
+        if id.split_whitespace().any(|word| word == token) {
+            score += 3;
+        }
+        if title.split_whitespace().any(|word| word == token) {
+            score += 3;
+        }
+        if summary.split_whitespace().any(|word| word == token) {
+            score += 2;
+        }
+        if content.split_whitespace().any(|word| word == token) {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn query_tokens(query: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "a", "al", "algo", "como", "con", "cómo", "de", "del", "el", "en", "es", "esta", "este",
+        "hacer", "la", "las", "lo", "los", "me", "mi", "mí", "o", "para", "pero", "por", "que",
+        "qué", "se", "sin", "su", "sus", "the", "to", "and", "or", "of", "in", "is", "how", "do",
+        "does", "what", "where", "when", "why", "can", "i", "you", "my",
+    ];
+    normalize(query)
+        .split_whitespace()
+        .filter(|token| token.len() >= 2 && !STOPWORDS.contains(token))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Lowercase, strip common Spanish accents and keep alphanumeric words.
+fn normalize(text: &str) -> String {
+    let folded: String = text
+        .to_lowercase()
+        .chars()
+        .map(|character| match character {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            other => other,
+        })
+        .map(|character| {
+            if character.is_alphanumeric() || character == '-' {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_search(query: &str, topics: &[&HelpTopic]) -> String {
+    let mut output = if query.trim().is_empty() {
+        "Temas de la guía de usuario de Seneschal:\n".to_string()
+    } else {
+        format!("Resultados de la guía para «{}»:\n", query.trim())
+    };
+    for topic in topics.iter().take(5) {
+        output.push_str(&format!(
+            "- {} — {}: {}\n",
+            topic.id, topic.title, topic.summary
+        ));
+    }
+    output.push_str(
+        "\nUsa action=read con el identificador del tema para leer el documento completo.",
+    );
+    output
+}
+
+fn format_read(topic: &HelpTopic) -> String {
+    let content = truncate_chars(topic.content, MAX_READ_CHARS);
+    format!(
+        "[Guía de usuario: {}]\n\n{}",
+        topic.title,
+        content.trim_end()
+    )
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push_str("\n\n[Documento truncado]");
+    truncated
+}
+
+/// Render the effective runtime snapshot for the model.
+pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
+    let mut output = String::from("[CAPACIDADES EFECTIVAS DE SENESCHAL]\n");
+    output.push_str(&format!(
+        "Identidad: {}\nIdioma: {}\nVersión: {} ({})\n",
+        empty_as_dash(&capabilities.assistant_name),
+        empty_as_dash(&capabilities.language),
+        empty_as_dash(&capabilities.version),
+        empty_as_dash(&capabilities.platform),
+    ));
+
+    output.push_str(&format!(
+        "\nLLM de voz: {}\n",
+        format_provider(&capabilities.llm)
+    ));
+    output.push_str(&format!("STT: {}\n", format_provider(&capabilities.stt)));
+    output.push_str(&format!("TTS: {}\n", format_provider(&capabilities.tts)));
+
+    match &capabilities.deep_worker {
+        Some(worker) => {
+            output.push_str(&format!(
+                "Concierge: activado; {}\n",
+                format_provider(worker)
+            ));
+        }
+        None => output.push_str("Concierge: desactivado\n"),
+    }
+
+    output.push_str(&format!(
+        "\nHerramientas de voz ({}): {}\n",
+        capabilities.voice_tools.len(),
+        list_or_none(&capabilities.voice_tools)
+    ));
+    if capabilities.deep_worker.is_some() {
+        output.push_str(&format!(
+            "Herramientas del concierge ({}): {}\n",
+            capabilities.worker_tools.len(),
+            list_or_none(&capabilities.worker_tools)
+        ));
+    }
+
+    if capabilities.agents.is_empty() {
+        output.push_str("Especialistas: ninguno registrado\n");
+    } else {
+        output.push_str(&format!("Especialistas ({}):\n", capabilities.agents.len()));
+        for agent in &capabilities.agents {
+            output.push_str(&format!(
+                "- {} [{}]{}: {}\n",
+                agent.name,
+                empty_as_dash(&agent.mode),
+                if agent.available {
+                    ""
+                } else {
+                    " (no operativo en este entorno)"
+                },
+                empty_as_dash(&agent.description),
+            ));
+        }
+    }
+
+    if capabilities.plugins.is_empty() {
+        output.push_str("Plugins: ninguno disponible\n");
+    } else {
+        output.push_str(&format!(
+            "Plugins disponibles: {}; activo: {}\n",
+            capabilities.plugins.join(", "),
+            capabilities
+                .active_plugin
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or("ninguno"),
+        ));
+    }
+
+    if capabilities.mcp_servers.is_empty() {
+        output.push_str("MCP: ninguno configurado\n");
+    } else {
+        output.push_str("MCP configurados:\n");
+        for server in &capabilities.mcp_servers {
+            let tools = if server.tools.is_empty() {
+                "sin herramientas registradas".to_string()
+            } else {
+                format!(
+                    "{} herramienta(s): {}",
+                    server.tools.len(),
+                    server.tools.join(", ")
+                )
+            };
+            output.push_str(&format!(
+                "- {} ({}; timeout {}s; {})\n",
+                server.name, server.transport, server.timeout_secs, tools
+            ));
+        }
+    }
+
+    output.push_str(&format!(
+        "Control API: {}\nRemote WebSocket: {}\nSkills nativas: {}\n",
+        enabled_label(capabilities.control_enabled),
+        enabled_label(capabilities.remote_enabled),
+        if capabilities.skills_native {
+            "disponibles"
+        } else {
+            "no disponibles en esta versión"
+        },
+    ));
+    output.push_str(
+        "\nNota: una función documentada puede no estar compilada o configurada. \
+         Esta instantánea describe lo que el proceso tiene registrado ahora mismo; \
+         no muestra credenciales.",
+    );
+    output
+}
+
+fn format_provider(provider: &ProviderSnapshot) -> String {
+    let mut parts = vec![empty_as_dash(&provider.provider).to_string()];
+    if !provider.model.trim().is_empty() {
+        parts.push(format!("modelo={}", provider.model.trim()));
+    }
+    if !provider.endpoint.trim().is_empty() {
+        parts.push(format!("endpoint={}", provider.endpoint.trim()));
+    }
+    parts.push(format!(
+        "credencial={}",
+        if provider.auth_configured {
+            "configurada"
+        } else {
+            "no configurada"
+        }
+    ));
+    parts.join(", ")
+}
+
+fn enabled_label(enabled: bool) -> &'static str {
+    if enabled { "activada" } else { "desactivada" }
+}
+
+fn empty_as_dash(value: &str) -> &str {
+    if value.trim().is_empty() { "-" } else { value }
+}
+
+fn list_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "ninguna".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_capabilities() -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            assistant_name: "seneschal".into(),
+            version: "0.1.0".into(),
+            platform: "linux x86_64".into(),
+            language: "es".into(),
+            stt: ProviderSnapshot {
+                provider: "nemotron".into(),
+                model: "nemotron-3.5".into(),
+                endpoint: "http://127.0.0.1:8026".into(),
+                auth_configured: true,
+            },
+            llm: ProviderSnapshot {
+                provider: "openai-compatible".into(),
+                model: "qwen3".into(),
+                endpoint: "http://127.0.0.1:8000".into(),
+                auth_configured: true,
+            },
+            tts: ProviderSnapshot {
+                provider: "kokoro".into(),
+                model: "af_heart".into(),
+                endpoint: String::new(),
+                auth_configured: false,
+            },
+            deep_worker: None,
+            voice_tools: vec!["current_time".into(), "seneschal_help".into()],
+            worker_tools: vec![],
+            agents: vec![AgentSnapshot {
+                name: "opencode".into(),
+                mode: "acp".into(),
+                description: "Ingeniería de software".into(),
+                available: true,
+            }],
+            plugins: vec!["focus".into()],
+            active_plugin: Some("focus".into()),
+            mcp_servers: vec![McpSnapshot {
+                name: "apple".into(),
+                transport: "stdio".into(),
+                timeout_secs: 30,
+                tools: vec!["reminders".into()],
+            }],
+            control_enabled: true,
+            remote_enabled: false,
+            skills_native: false,
+        }
+    }
+
+    #[test]
+    fn every_topic_has_metadata_and_content() {
+        for topic in HELP_TOPICS {
+            assert!(!topic.id.is_empty(), "topic id is empty");
+            assert!(!topic.title.is_empty(), "{} has no title", topic.id);
+            assert!(!topic.summary.is_empty(), "{} has no summary", topic.id);
+            assert!(!topic.keywords.is_empty(), "{} has no keywords", topic.id);
+            assert!(
+                topic.content.len() > 200,
+                "{} content is too small",
+                topic.id
+            );
+            assert!(
+                topic.content.starts_with('#'),
+                "{} does not look like Markdown",
+                topic.id
+            );
+        }
+    }
+
+    #[test]
+    fn topic_ids_are_unique() {
+        let mut ids = std::collections::HashSet::new();
+        for topic in HELP_TOPICS {
+            assert!(ids.insert(topic.id), "duplicate topic id: {}", topic.id);
+        }
+    }
+
+    #[test]
+    fn search_finds_voice_and_settings_topics() {
+        let voice = search_topics("cómo cambio la voz y el volumen");
+        assert_eq!(voice[0].id, "voice-and-audio");
+
+        let settings = search_topics("por qué un ajuste no se aplica");
+        assert_eq!(settings[0].id, "settings");
+
+        let specialists = search_topics("qué especialistas tengo");
+        assert_eq!(specialists[0].id, "tools-and-specialists");
+    }
+
+    #[test]
+    fn empty_search_lists_all_topics() {
+        let topics = search_topics("");
+        assert_eq!(topics.len(), HELP_TOPICS.len());
+    }
+
+    #[test]
+    fn read_topic_only_accepts_known_ids() {
+        assert!(read_topic("settings").is_some());
+        assert!(read_topic("../SENESCHAL.md").is_none());
+        assert!(read_topic("unknown").is_none());
+    }
+
+    #[test]
+    fn capabilities_never_render_credential_values() {
+        let mut capabilities = sample_capabilities();
+        capabilities.llm.auth_configured = true;
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains("credencial=configurada"));
+        assert!(!rendered.contains("sk-"));
+        assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn capabilities_show_configured_mcp_and_agents() {
+        let rendered = format_capabilities(&sample_capabilities());
+        assert!(rendered.contains("opencode [acp]"));
+        assert!(rendered.contains("apple (stdio; timeout 30s"));
+        assert!(rendered.contains("Plugins disponibles: focus; activo: focus"));
+        assert!(rendered.contains("Skills nativas: no disponibles"));
+    }
+
+    #[test]
+    fn read_is_truncated_at_the_character_limit() {
+        let long = "a".repeat(MAX_READ_CHARS + 10);
+        let truncated = truncate_chars(&long, MAX_READ_CHARS);
+        assert!(truncated.ends_with("[Documento truncado]"));
+        assert!(truncated.chars().count() <= MAX_READ_CHARS + 25);
+    }
+
+    #[tokio::test]
+    async fn tool_search_read_and_capabilities_work() {
+        let capabilities = Arc::new(RwLock::new(sample_capabilities()));
+        let tool = SelfHelpTool::new(capabilities);
+
+        let search = tool
+            .run(r#"{"action":"search","query":"palabra de activación"}"#)
+            .await;
+        assert!(search.contains("listening-modes"));
+
+        let read = tool
+            .run(r#"{"action":"read","topic":"listening-modes"}"#)
+            .await;
+        assert!(read.contains("Modos de escucha y turnos"));
+
+        let status = tool.run(r#"{"action":"capabilities"}"#).await;
+        assert!(status.contains("CAPACIDADES EFECTIVAS"));
+    }
+
+    #[tokio::test]
+    async fn plain_text_is_treated_as_search() {
+        let capabilities = Arc::new(RwLock::new(sample_capabilities()));
+        let tool = SelfHelpTool::new(capabilities);
+        let result = tool.run("cómo cambio la voz").await;
+        assert!(result.contains("voice-and-audio"));
+    }
+}
