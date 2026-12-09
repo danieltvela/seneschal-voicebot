@@ -34,8 +34,24 @@ Prioridad: `MCPS` y sus variables, luego `MCP_COMMAND` legacy, luego
 En modo concierge, los MCP base no se copian al pool nativo: pertenecen al
 taller y a los especialistas. En modo legacy se registran en el modelo de voz.
 
-Actualmente los MCP se cargan al arrancar. No existe todavía alta, baja o
-recarga en caliente desde la conversación. Un cambio de MCP requiere reiniciar.
+Los MCP se cargan al arrancar. Desde el concierge puedes preparar altas y
+bajas con `seneschal_mcp`:
+
+1. `list` muestra los servidores configurados, su transporte, timeout, scope y
+   las herramientas registradas.
+2. `prepare_upsert` o `prepare_remove` valida el cambio y crea un `change_id`.
+3. El usuario lo aprueba con `seneschal --approve-mcp <id>`.
+4. `apply` hace un handshake real, descubre herramientas y solo entonces
+   persiste `[[mcp_servers]]`.
+5. `rollback` restaura la copia anterior.
+
+El modelo no puede aprobar sus propios cambios. Si `MCPS` o `MCP_COMMAND` están
+definidos en el entorno, el TOML no tendría efecto y la preparación se rechaza.
+El proceso sigue cargando MCP al arrancar: tras `apply` hay que reiniciar
+Seneschal para que el servidor esté operativo.
+
+En modo concierge, los MCP base pertenecen al taller y no se copian al pool
+nativo del modelo de voz. El scope mostrado por `list` lo refleja.
 
 Un servidor MCP ejecuta código con los permisos de Seneschal. No instales
 servidores de fuentes no confiables.

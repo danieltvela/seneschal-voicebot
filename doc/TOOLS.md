@@ -201,6 +201,17 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Actions** | `profile`, `remember`, `rule`, `forget`, `list`. |
 | **Registered** | Concierge pool only. |
 
+#### `seneschal_mcp` — `crates/seneschal-extras/src/mcp_manage.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous, with an async handshake during `apply` |
+| **Description** | Inventory and staged MCP server changes: `list`, `prepare_upsert`, `prepare_remove`, `status`, `list_pending`, `apply`, `rollback`. |
+| **Approval** | The model cannot approve. Use `seneschal --approve-mcp <id>`. |
+| **Apply** | Spawns/connects the server, discovers tools, persists `[[mcp_servers]]`, then reports `restart_required`. |
+| **Safety** | Exactly one transport; env overrides (`MCPS`/`MCP_COMMAND`) block TOML changes; backups, audit and path-traversal checks. |
+| **Registered** | Concierge pool only. |
+
 #### `seneschal_manage` — `crates/seneschal-extras/src/management_tool.rs`
 
 | Property | Value |
@@ -575,6 +586,7 @@ Tools are registered conditionally at startup based on configuration. The order 
 | `seneschal_manage` | < 100 ms |
 | `skill_list` / `skill_view` | < 20 ms |
 | `skill_manage` | < 100 ms |
+| `seneschal_mcp` | < 50 ms (`apply` includes a handshake) |
 | `personal_context` | < 100 ms |
 | `set_prompt_build` | < 1 ms |
 | `switch_plugin` | ~10 ms |

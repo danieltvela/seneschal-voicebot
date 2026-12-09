@@ -4611,6 +4611,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
+ "toml_edit 0.22.27",
  "tracing",
  "uuid",
  "wiremock",

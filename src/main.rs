@@ -76,11 +76,12 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, DoctorTool, GetConversationModeTool, ManagementTool, McpSnapshot,
-    PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool, ProviderSnapshot,
-    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
-    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
-    SkillService, SkillViewTool, run_agent::ActiveTask, self_help::safe_endpoint,
+    AgentSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool,
+    McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE, PersonalContextTool,
+    ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities,
+    SELF_HELP_WORKER_GUIDANCE, SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool,
+    SkillListTool, SkillManageTool, SkillService, SkillViewTool, run_agent::ActiveTask,
+    self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -254,6 +255,20 @@ async fn async_main() -> Result<()> {
         println!(
             "Cambio {} aprobado (tier={:?}). El asistente puede aplicarlo con seneschal_manage.",
             record.id, record.tier
+        );
+        return Ok(());
+    }
+
+    if let Some(position) = std::env::args().position(|arg| arg == "--approve-mcp") {
+        let id = std::env::args()
+            .nth(position + 1)
+            .context("--approve-mcp requires a change id")?;
+        let record = seneschal_extras::mcp_manage::approve_pending(&id)
+            .map_err(anyhow::Error::msg)
+            .context("Failed to approve the pending MCP change")?;
+        println!(
+            "Cambio MCP {} aprobado. El asistente puede aplicarlo con seneschal_mcp.",
+            record.id
         );
         return Ok(());
     }
@@ -507,6 +522,13 @@ async fn async_main() -> Result<()> {
             None
         }
     };
+    let mcp_service: Option<Arc<McpService>> = match McpService::from_env(true) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            warn!(target: "mcp", "MCP management disabled: {error}");
+            None
+        }
+    };
 
     // ── Deep Worker = CONSERJE (native secondary LLM, issue #236) ────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
@@ -524,6 +546,9 @@ async fn async_main() -> Result<()> {
         params
             .system_prompt
             .push_str(PERSONAL_CONTEXT_WORKER_GUIDANCE);
+        if mcp_service.is_some() {
+            params.system_prompt.push_str(MCP_WORKER_GUIDANCE);
+        }
         info!(
             target: "deep_worker",
             "Deep worker enabled (url={}, model={}, thinking={}, mode={})",
@@ -1650,6 +1675,18 @@ async fn async_main() -> Result<()> {
             target: "personal_context",
             "personal_context tool enabled in the concierge pool"
         );
+    }
+    if let (Some(ctx), Some(mcp)) = (&deep_worker, &mcp_service) {
+        ctx.tools.lock().unwrap().register(McpManageTool::new(
+            Arc::clone(mcp),
+            Arc::clone(&runtime_capabilities),
+        ));
+        info!(
+            target: "mcp",
+            "seneschal_mcp management tool enabled in the concierge pool"
+        );
+    }
+    if let Some(ctx) = &deep_worker {
         *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
             &config,
             &tools.lock().unwrap(),

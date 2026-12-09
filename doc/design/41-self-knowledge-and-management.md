@@ -1,6 +1,6 @@
 # ADR — Self-knowledge and self-management
 
-**Status:** Phases 1–4 implemented; later phases pending
+**Status:** Phases 1–5 implemented; later phases pending
 **Date:** 2026-12-09
 **Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
 
@@ -144,6 +144,21 @@ a documented feature may not be compiled, configured or operational.
   prompt rebuild for the next turn.
 - `RuntimeCapabilities.skills` is refreshed after skill changes.
 
+## Phase 5 implementation
+
+- `seneschal_mcp` (`crates/seneschal-extras/src/mcp_manage.rs`) provides
+  inventory and staged `upsert`/`remove` changes for `[[mcp_servers]]`.
+- `list` reports configured servers, transport, timeout, effective scope
+  (`voice` or `workshop`), registered tools and environment override state.
+- `prepare_*` validates exactly one transport and blocks changes when `MCPS` or
+  `MCP_COMMAND` would keep winning.
+- `apply` requires external approval (`seneschal --approve-mcp <id>`), performs
+  a real MCP handshake and tool discovery, then persists the TOML. The process
+  still loads MCP at startup, so the result reports `restart_required`.
+- Backups, pending records and audit live under `management/mcp/`.
+- Arbitrary plugin MCP servers remain outside the native concierge pool; this
+  tool manages only the base `[[mcp_servers]]` table.
+
 ## Future phases
 
 | Phase | Scope |
@@ -174,5 +189,7 @@ the same change.
   absolute/parent path rejection and capability refresh.
 - Personal context profile/memory/rule persistence, deletion by id and invalid
   category rejection.
+- MCP draft validation, TOML upsert/remove preserving comments, pending/approval
+  behavior and change-id path rejection.
 - `make qa` covers formatting, clippy, workspace tests, feature tests, e2e and
   build.
