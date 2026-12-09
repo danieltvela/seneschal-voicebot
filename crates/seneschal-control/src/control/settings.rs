@@ -16,7 +16,7 @@ use tokio::sync::{RwLock, mpsc};
 use seneschal_common::settings::{
     FieldError, HotSettings, SettingOrigin, SettingTier, SettingsApplyResponse, SettingsFieldWire,
     SettingsPatch, SettingsProviders, SettingsSnapshot, ValidationResponse, active_config_path,
-    setting_spec,
+    config_value, setting_spec,
 };
 use seneschal_core::audio::output::AudioOutput;
 use seneschal_core::stt;
@@ -658,42 +658,6 @@ fn apply_patch_to_config(config: &mut seneschal_common::config::Config, patch: &
     }
     if let Some(value) = patch.ws_port {
         config.ws_port = value;
-    }
-}
-
-fn config_value(config: &seneschal_common::config::Config, key: &str) -> serde_json::Value {
-    match key {
-        "llm_url" => serde_json::json!(config.llm_url),
-        "llm_model" => serde_json::json!(config.llm_model),
-        "llm_temperature" => serde_json::json!(config.llm_temperature),
-        "llm_max_tokens" => serde_json::json!(config.llm_max_tokens),
-        "llm_thinking" => serde_json::json!(config.llm_thinking),
-        "stt_provider" => serde_json::json!(config.stt_provider),
-        "stt_url" => serde_json::json!(config.stt_url),
-        "stt_model" => serde_json::json!(config.stt_model),
-        "whisper_model" => serde_json::json!(config.whisper_model),
-        "vad_model" => serde_json::json!(config.vad_model),
-        "eot_model_path" => serde_json::json!(config.eot_model_path),
-        "eot_model_sha256" => serde_json::json!(config.eot_model_sha256),
-        "parakeet_model_dir" => serde_json::json!(config.parakeet_model_dir),
-        "tts_provider" => serde_json::json!(config.tts_provider),
-        "avspeech_voice" => serde_json::json!(config.avspeech_voice),
-        "avspeech_rate" => serde_json::json!(config.avspeech_rate),
-        "kokoro_voice" => serde_json::json!(config.kokoro_voice),
-        "kokoro_model" => serde_json::json!(config.kokoro_model),
-        "kokoro_voices" => serde_json::json!(config.kokoro_voices),
-        "kokoro_speed" => serde_json::json!(config.kokoro_speed),
-        "openai_tts_url" => serde_json::json!(config.openai_tts_url),
-        "openai_tts_voice" => serde_json::json!(config.openai_tts_voice),
-        "openai_tts_speed" => serde_json::json!(config.openai_tts_speed),
-        "language" => serde_json::json!(config.language),
-        "wake_word" => serde_json::json!(config.wake_word),
-        "output_volume" => serde_json::json!(config.output_volume),
-        "audio_input_device" => serde_json::json!(config.audio_input_device),
-        "audio_output_device" => serde_json::json!(config.audio_output_device),
-        "control_port" => serde_json::json!(config.control_port),
-        "ws_port" => serde_json::json!(config.ws_port),
-        _ => serde_json::Value::Null,
     }
 }
 

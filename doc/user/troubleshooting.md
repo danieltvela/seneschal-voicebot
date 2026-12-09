@@ -1,5 +1,15 @@
 # Diagnóstico
 
+Seneschal puede ejecutar un diagnóstico de solo lectura. Pídelo en lenguaje
+natural («hazme un diagnóstico», «¿por qué no funciona el TTS?») o usa
+`seneschal_doctor` directamente. Comprueba el archivo de configuración,
+overrides de entorno, endpoints, modelos, audio, especialistas y MCP. Nunca
+modifica ajustes ni muestra credenciales.
+
+Con `probe_endpoints=false` se omite la comprobación HTTP. La acción `config`
+de `seneschal_help` muestra los ajustes permitidos, su origen y si están
+bloqueados por entorno.
+
 ## Seneschal no responde
 
 1. Comprueba que el pipeline está en modo activo o que has dicho la palabra de

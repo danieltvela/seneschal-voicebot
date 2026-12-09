@@ -7,6 +7,7 @@
 //! changed while an env override is active.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::config::{Config, SeneschalEnv};
@@ -405,6 +406,83 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
 
 pub fn setting_spec(key: &str) -> Option<&'static SettingSpec> {
     SETTING_SPECS.iter().find(|spec| spec.key == key)
+}
+
+/// One read-only, secret-free Settings field for agent introspection.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfigFieldView {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub value: serde_json::Value,
+    pub origin: SettingOrigin,
+    pub tier: SettingTier,
+    pub editable: bool,
+}
+
+/// Project the allow-listed Settings fields with their effective origin.
+///
+/// `file_keys` contains the root keys present in the active TOML file. The
+/// result never includes credentials: `llm_api_key` is outside the allow-list.
+pub fn inspect_settings(config: &Config, file_keys: &HashSet<String>) -> Vec<ConfigFieldView> {
+    SETTING_SPECS
+        .iter()
+        .map(|spec| {
+            let origin = if std::env::var(spec.env_var).is_ok() {
+                SettingOrigin::Environment
+            } else if file_keys.contains(spec.key) {
+                SettingOrigin::File
+            } else {
+                SettingOrigin::Default
+            };
+            ConfigFieldView {
+                key: spec.key,
+                label: spec.label,
+                category: spec.category,
+                value: config_value(config, spec.key),
+                origin,
+                tier: spec.tier,
+                editable: origin != SettingOrigin::Environment,
+            }
+        })
+        .collect()
+}
+
+/// Effective JSON value for one allow-listed key.
+pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
+    match key {
+        "llm_url" => serde_json::json!(config.llm_url),
+        "llm_model" => serde_json::json!(config.llm_model),
+        "llm_temperature" => serde_json::json!(config.llm_temperature),
+        "llm_max_tokens" => serde_json::json!(config.llm_max_tokens),
+        "llm_thinking" => serde_json::json!(config.llm_thinking),
+        "stt_provider" => serde_json::json!(config.stt_provider),
+        "stt_url" => serde_json::json!(config.stt_url),
+        "stt_model" => serde_json::json!(config.stt_model),
+        "whisper_model" => serde_json::json!(config.whisper_model),
+        "vad_model" => serde_json::json!(config.vad_model),
+        "eot_model_path" => serde_json::json!(config.eot_model_path),
+        "eot_model_sha256" => serde_json::json!(config.eot_model_sha256),
+        "parakeet_model_dir" => serde_json::json!(config.parakeet_model_dir),
+        "tts_provider" => serde_json::json!(config.tts_provider),
+        "avspeech_voice" => serde_json::json!(config.avspeech_voice),
+        "avspeech_rate" => serde_json::json!(config.avspeech_rate),
+        "kokoro_voice" => serde_json::json!(config.kokoro_voice),
+        "kokoro_model" => serde_json::json!(config.kokoro_model),
+        "kokoro_voices" => serde_json::json!(config.kokoro_voices),
+        "kokoro_speed" => serde_json::json!(config.kokoro_speed),
+        "openai_tts_url" => serde_json::json!(config.openai_tts_url),
+        "openai_tts_voice" => serde_json::json!(config.openai_tts_voice),
+        "openai_tts_speed" => serde_json::json!(config.openai_tts_speed),
+        "language" => serde_json::json!(config.language),
+        "wake_word" => serde_json::json!(config.wake_word),
+        "output_volume" => serde_json::json!(config.output_volume),
+        "audio_input_device" => serde_json::json!(config.audio_input_device),
+        "audio_output_device" => serde_json::json!(config.audio_output_device),
+        "control_port" => serde_json::json!(config.control_port),
+        "ws_port" => serde_json::json!(config.ws_port),
+        _ => serde_json::Value::Null,
+    }
 }
 
 /// Resolve the TOML file Settings writes to, respecting `SENESCHAL_CONFIG_FILE`.

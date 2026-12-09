@@ -76,9 +76,9 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, GetConversationModeTool, McpSnapshot, ProviderSnapshot,
+    AgentSnapshot, DoctorTool, GetConversationModeTool, McpSnapshot, ProviderSnapshot,
     RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
-    SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask,
+    SelfHelpTool, SetConversationModeTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -1016,12 +1016,21 @@ async fn async_main() -> Result<()> {
     // about what is available. The snapshot is refreshed after plugin changes
     // and hot settings updates below.
     let runtime_capabilities = Arc::new(RwLock::new(RuntimeCapabilities::default()));
+    let doctor_config = Arc::new(RwLock::new(config.clone()));
     tool_registry.register(SelfHelpTool::new(Arc::clone(&runtime_capabilities)));
+    tool_registry.register(DoctorTool::new(
+        Arc::clone(&doctor_config),
+        Arc::clone(&runtime_capabilities),
+    ));
     if let Some(ctx) = &deep_worker {
         ctx.tools
             .lock()
             .unwrap()
             .register(SelfHelpTool::new(Arc::clone(&runtime_capabilities)));
+        ctx.tools.lock().unwrap().register(DoctorTool::new(
+            Arc::clone(&doctor_config),
+            Arc::clone(&runtime_capabilities),
+        ));
     }
     *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
         &config,
@@ -3101,6 +3110,7 @@ async fn async_main() -> Result<()> {
                     capabilities.language = config.language.clone();
                     capabilities.assistant_name = config.primary_wake_word().to_string();
                 }
+                *doctor_config.write().unwrap() = config.clone();
                 let (profile_facts, memories, immutable_rules) =
                     load_personal_context(&context).await?;
                 let new_system_prompt = build_system_prompt(
@@ -3210,6 +3220,19 @@ fn build_runtime_capabilities(
     let mut plugins = plugin_manager.list_available();
     plugins.sort();
 
+    let config_path = seneschal_common::settings::active_config_path().ok();
+    let file_keys: HashSet<String> = config_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .as_table()
+                .map(|table| table.keys().cloned().collect::<HashSet<_>>())
+        })
+        .unwrap_or_default();
+    let settings = seneschal_common::settings::inspect_settings(config, &file_keys);
+
     RuntimeCapabilities {
         assistant_name: config.primary_wake_word().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -3268,24 +3291,8 @@ fn build_runtime_capabilities(
         control_enabled: cfg!(feature = "control") && config.control_port.is_some(),
         remote_enabled: cfg!(feature = "remote") && config.ws_port.is_some(),
         skills_native: false,
-    }
-}
-
-/// Reduce an endpoint to scheme + authority, dropping userinfo, path and query.
-fn safe_endpoint(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, trimmed),
-    };
-    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    match scheme {
-        Some(scheme) => format!("{scheme}://{host}"),
-        None => host.to_string(),
+        config_file: config_path.map(|path| path.display().to_string()),
+        settings,
     }
 }
 

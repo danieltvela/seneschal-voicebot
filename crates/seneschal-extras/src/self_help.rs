@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
+use seneschal_common::settings::{ConfigFieldView, SettingOrigin, SettingTier};
 use seneschal_common::tools::Tool;
 
 /// Maximum characters returned by one `read` action.
@@ -17,10 +18,12 @@ const MAX_READ_CHARS: usize = 12_000;
 /// Short prompt rule injected into the concierge prompt.
 pub const SELF_HELP_WORKER_GUIDANCE: &str = "\n\n## AYUDA Y CAPACIDADES\n\
      Usa `seneschal_help` cuando el usuario pregunte cómo usar, configurar o \
-     diagnosticar Seneschal, o qué capacidades tiene ahora mismo. La guía y la \
-     instantánea del runtime son la fuente de verdad: no inventes ajustes, \
-     comandos ni integraciones. Distingue entre «documentado», «compilado», \
-     «configurado» y «operativo».\n";
+     diagnosticar Seneschal, o qué capacidades tiene ahora mismo. Usa \
+     `seneschal_doctor` para un diagnóstico de solo lectura de configuración, \
+     endpoints, modelos, audio e integraciones. La guía y la instantánea del \
+     runtime son la fuente de verdad: no inventes ajustes, comandos ni \
+     integraciones. Distingue entre «documentado», «compilado», «configurado» y \
+     «operativo».\n";
 
 /// One curated user-guide page.
 #[derive(Debug, Clone, Copy)]
@@ -145,7 +148,7 @@ pub struct McpSnapshot {
 }
 
 /// Effective, secret-free view of the running installation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeCapabilities {
     pub assistant_name: String,
     pub version: String,
@@ -164,6 +167,8 @@ pub struct RuntimeCapabilities {
     pub control_enabled: bool,
     pub remote_enabled: bool,
     pub skills_native: bool,
+    pub config_file: Option<String>,
+    pub settings: Vec<ConfigFieldView>,
 }
 
 /// Tool exposed to the voice model and the concierge.
@@ -186,8 +191,9 @@ impl Tool for SelfHelpTool {
     fn description(&self) -> &str {
         "Consulta la guía de usuario y el estado real de Seneschal. Úsala SIEMPRE que \
          el usuario pregunte cómo usar, configurar, cambiar o diagnosticar Seneschal, o \
-         qué capacidades tiene. Acciones: search (query), read (topic) y capabilities. \
-         No inventes ajustes, comandos ni integraciones; si la guía no lo cubre, dilo."
+         qué capacidades tiene. Acciones: search (query), read (topic), capabilities y \
+         config (vista redactada de los ajustes permitidos). No inventes ajustes, \
+         comandos ni integraciones; si la guía no lo cubre, dilo."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -196,8 +202,8 @@ impl Tool for SelfHelpTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["search", "read", "capabilities"],
-                    "description": "search busca en la guía; read lee un tema; capabilities informa del estado efectivo del runtime."
+                    "enum": ["search", "read", "capabilities", "config"],
+                    "description": "search busca en la guía; read lee un tema; capabilities informa del estado efectivo del runtime; config muestra los ajustes permitidos con su origen."
                 },
                 "query": {
                     "type": "string",
@@ -259,7 +265,16 @@ impl Tool for SelfHelpTool {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 format_capabilities(&snapshot)
             }
-            other => format!("Acción desconocida '{other}'. Usa search, read o capabilities."),
+            "config" => {
+                let snapshot = self
+                    .capabilities
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                format_config(&snapshot)
+            }
+            other => {
+                format!("Acción desconocida '{other}'. Usa search, read, capabilities o config.")
+            }
         }
     }
 }
@@ -499,7 +514,8 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     }
 
     output.push_str(&format!(
-        "Control API: {}\nRemote WebSocket: {}\nSkills nativas: {}\n",
+        "Control API: {}\nRemote WebSocket: {}\nSkills nativas: {}\n\
+         Configuración inspeccionable: {} campo(s) (action=config)\n",
         enabled_label(capabilities.control_enabled),
         enabled_label(capabilities.remote_enabled),
         if capabilities.skills_native {
@@ -507,6 +523,7 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         } else {
             "no disponibles en esta versión"
         },
+        capabilities.settings.len(),
     ));
     output.push_str(
         "\nNota: una función documentada puede no estar compilada o configurada. \
@@ -514,6 +531,78 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
          no muestra credenciales.",
     );
     output
+}
+
+/// Render the allow-listed effective settings and their origin.
+pub fn format_config(capabilities: &RuntimeCapabilities) -> String {
+    let mut output = String::from("[CONFIGURACIÓN EFECTIVA PERMITIDA]\n");
+    output.push_str(&format!(
+        "Archivo: {}\nCampos: {}\n",
+        capabilities.config_file.as_deref().unwrap_or("-"),
+        capabilities.settings.len()
+    ));
+    for field in &capabilities.settings {
+        output.push_str(&format!(
+            "- {}.{} = {} ({}; {}; {})\n",
+            field.category,
+            field.key,
+            render_setting_value(&field.value),
+            origin_label(field.origin),
+            tier_label(field.tier),
+            if field.editable {
+                "editable"
+            } else {
+                "bloqueado por entorno"
+            },
+        ));
+    }
+    output.push_str(
+        "\nSolo se muestran campos del allowlist de Settings. Las credenciales no se \
+         incluyen. Un valor bloqueado por entorno no puede cambiarse desde la aplicación.",
+    );
+    output
+}
+
+fn render_setting_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "-".to_string(),
+        serde_json::Value::String(text) if text.is_empty() => "(vacío)".to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn origin_label(origin: SettingOrigin) -> &'static str {
+    match origin {
+        SettingOrigin::Default => "default",
+        SettingOrigin::File => "file",
+        SettingOrigin::Environment => "environment",
+    }
+}
+
+fn tier_label(tier: SettingTier) -> &'static str {
+    match tier {
+        SettingTier::Hot => "hot",
+        SettingTier::Restart => "restart",
+    }
+}
+
+/// Reduce an endpoint to scheme + authority, dropping userinfo, path and query.
+pub fn safe_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_string(),
+    }
 }
 
 fn format_provider(provider: &ProviderSnapshot) -> String {
@@ -599,6 +688,16 @@ mod tests {
             control_enabled: true,
             remote_enabled: false,
             skills_native: false,
+            config_file: Some("/tmp/seneschal.pro.toml".into()),
+            settings: vec![ConfigFieldView {
+                key: "llm_model",
+                label: "LLM model",
+                category: "llm",
+                value: serde_json::json!("qwen3"),
+                origin: SettingOrigin::File,
+                tier: SettingTier::Restart,
+                editable: true,
+            }],
         }
     }
 
@@ -699,6 +798,10 @@ mod tests {
 
         let status = tool.run(r#"{"action":"capabilities"}"#).await;
         assert!(status.contains("CAPACIDADES EFECTIVAS"));
+
+        let config = tool.run(r#"{"action":"config"}"#).await;
+        assert!(config.contains("CONFIGURACIÓN EFECTIVA"));
+        assert!(config.contains("llm.llm_model = qwen3 (file; restart; editable)"));
     }
 
     #[tokio::test]

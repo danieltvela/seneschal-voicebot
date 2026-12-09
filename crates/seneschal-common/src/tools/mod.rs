@@ -287,6 +287,14 @@ impl ToolRegistry {
                  ahora mismo.",
             );
         }
+        if self.tools.contains_key("seneschal_doctor") {
+            section.push_str(
+                "\n\nREGLA ESPECÍFICA PARA seneschal_doctor: \
+                 Cuando el usuario pregunte por qué algo no funciona o pida un diagnóstico, \
+                 llama a seneschal_doctor y explica sus resultados. No inventes causas. Es \
+                 una herramienta de solo lectura: no modifica ajustes.",
+            );
+        }
         section
     }
 

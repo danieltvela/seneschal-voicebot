@@ -1,6 +1,6 @@
 # ADR — Self-knowledge and self-management
 
-**Status:** Phase 1 implemented; later phases pending
+**Status:** Phases 1–2 implemented; later phases pending
 **Date:** 2026-12-09
 **Related:** [`doc/user/`](../user/index.md), [`doc/deep-worker.md`](../deep-worker.md), [`doc/context-files.md`](../context-files.md)
 
@@ -82,11 +82,30 @@ a documented feature may not be compiled, configured or operational.
 - MCP commands and plugin manifests are not rendered.
 - Personal context files are not copied into the help snapshot.
 
+## Phase 2 implementation
+
+- `inspect_settings` and `config_value` moved to `seneschal-common` so Control
+  and the agent read the same allow-list and effective values.
+- `RuntimeCapabilities` carries `config_file` and the redacted settings view.
+- `seneschal_help` gains `action=config`: origin (`default`/`file`/`environment`),
+  tier (`hot`/`restart`) and editability per field.
+- `seneschal_doctor` (`crates/seneschal-extras/src/doctor.rs`) performs
+  read-only checks:
+  - active config file and environment overrides;
+  - LLM/STT/TTS/concierge required fields and optional `/v1/models` probes;
+  - VAD, Whisper, Parakeet, Kokoro and OpenAI TTS paths;
+  - `SENESCHAL.md` presence;
+  - audio input/output selectors against the live CPAL inventory;
+  - specialist availability (for example Herdr) and MCP tool registration.
+- Probes run in parallel with a 1.5 s timeout each and can be disabled with
+  `probe_endpoints=false`.
+- Diagnostics are `ok`, `warning`, `error` or `skipped`; hints never contain
+  credentials.
+
 ## Future phases
 
 | Phase | Scope |
 |---|---|
-| 2 | Read-only configuration view and `seneschal_doctor` diagnostics. |
 | 3 | Transactional settings changes with preview, approval, audit and rollback. |
 | 4 | Native skills and bounded personal-context editing. |
 | 5 | `McpRuntimeManager` with health, scope and reversible activation. |
