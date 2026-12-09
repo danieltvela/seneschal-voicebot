@@ -89,6 +89,9 @@ sleeps, so they are **not** the contract proof. In particular:
 - `e2e_deep_worker_survives_barge_in` remains the deliberate carve-out: a
   dispatched deep-worker task is detached and keeps running; only a pending
   launch is cancelled.
+- `e2e_deep_task_control_is_foreground` covers the non-barge-in task flow:
+  `deep_task_control` is a foreground tool, `status` reports the live task, and
+  cancelling one id stops exactly that task.
 
 
 ## Test scenarios

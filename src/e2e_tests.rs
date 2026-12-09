@@ -2438,6 +2438,94 @@ async fn e2e_deep_worker_survives_barge_in() {
     }
 }
 
+/// Status and cancellation are a foreground tool, not magic text inside the
+/// background `run_deep_task`. The control response must be available
+/// immediately and cancellation must target exactly one task.
+#[tokio::test]
+#[ignore]
+async fn e2e_deep_task_control_is_foreground() {
+    use std::time::Duration;
+
+    let worker_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_string(make_sse("no debería llegar"))
+                .append_header("content-type", "text/event-stream"),
+        )
+        .mount(&worker_server)
+        .await;
+
+    let worker_provider: Arc<dyn LlmProvider> = Arc::new(OpenAiLlmProvider::new(
+        &worker_server.uri(),
+        "worker-model",
+        512,
+        0.0,
+    ));
+    let (proactive_tx, _proactive_rx) = mpsc::channel::<ProactiveEvent>(16);
+    let params = seneschal_worker::DeepWorkerParams {
+        system_prompt: "worker".to_string(),
+        thinking: false,
+        thinking_mode: seneschal_worker::ThinkingMode::External,
+        max_iterations: 3,
+        timeout: Duration::from_secs(30),
+    };
+    let worker_tools = Arc::new(Mutex::new(ToolRegistry::new()));
+    let (engine, _event_rx) = seneschal_worker::DeepWorkerEngine::new(
+        worker_provider,
+        Arc::clone(&worker_tools),
+        proactive_tx,
+        params,
+    );
+
+    let h = E2eHarness::new().await;
+    {
+        let mut tools = h.tools.lock().unwrap();
+        tools.register(seneschal_worker::RunDeepTaskTool::new(Arc::clone(&engine)));
+        tools.register(seneschal_worker::DeepTaskControlTool::new(Arc::clone(
+            &engine,
+        )));
+    }
+    let defs = h.tools.lock().unwrap().tool_definitions();
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"deep_task_control"), "{names:?}");
+
+    let run_tool = h
+        .tools
+        .lock()
+        .unwrap()
+        .get_tool_arc("run_deep_task")
+        .expect("run_deep_task registered");
+    let ack = run_tool.run(r#"{"task": "tarea controlable"}"#).await;
+    let task_id = ack.split('(').nth(1).unwrap().split(')').next().unwrap();
+
+    let control = h
+        .tools
+        .lock()
+        .unwrap()
+        .get_tool_arc("deep_task_control")
+        .expect("deep_task_control registered");
+    let status = control.run(r#"{"action":"status"}"#).await;
+    assert!(status.contains(task_id), "{status}");
+    assert!(status.contains("1 tarea"), "{status}");
+
+    let cancelled = control
+        .run(&format!(r#"{{"action":"cancel","task_id":"{task_id}"}}"#))
+        .await;
+    assert!(cancelled.contains("cancelada"), "{cancelled}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while engine.active_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(engine.active_count(), 0, "cancelled task must finish");
+}
+
 /// `enabled=false` regression (issue #236, criterion 1): without the tool
 /// registered the pipeline behaves exactly as before — a plain text response
 /// is streamed and captured.

@@ -36,7 +36,9 @@ mod js_safe_turn_id_tests {
     #[test]
     fn consecutive_controller_ids_are_distinct_javascript_numbers() {
         const JS_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-        assert!(CONTROLLED_TURN_BASE + 2 <= JS_MAX_SAFE_INTEGER);
+        const {
+            assert!(CONTROLLED_TURN_BASE + 2 <= JS_MAX_SAFE_INTEGER);
+        }
         let first = CONTROLLED_TURN_BASE | 1;
         let second = CONTROLLED_TURN_BASE | 2;
         assert_ne!(first, second);

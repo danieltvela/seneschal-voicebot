@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased
 
 ### Features
+- **Native deep worker → concierge**: personal-context snapshots (profile, rules, memories, summary and recent turns), a typed task registry with per-task `status`/`cancel`, foreground `deep_task_control`, explicit specialist routing through a single awaitable `run_agent` handoff, and a restricted native pool (`quick_search`, `read_file`, `list_dir`, calendar, historical archive). Code/repo/shell/screen/MCP/plugin tooling stays with the external workshop harnesses; timeouts propagate to in-flight handoffs and cancelled tasks no longer announce a duplicate result.
 - **[#14](https://github.com/danieltvela/seneschal-voicebot/issues/14)**: Multi-GPU support — `cuda` build feature (Linux/NVIDIA), automatic per-model GPU assignment (`GPU_AUTO`) for VAD/Parakeet/Kokoro with `VAD_GPU`/`PARAKEET_GPU`/`TTS_GPU` overrides, GPU section in `--list-devices`, and `SENECHAL_CUDA=1` opt-in in the Linux launcher
 
 ### Bug Fixes

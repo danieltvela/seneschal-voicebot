@@ -23,6 +23,24 @@
 
 ---
 
+## Concierge mode (`DEEP_WORKER_ENABLED=1`)
+
+The voice registry stays lean: `run_deep_task` (background door) and
+`deep_task_control` (foreground status/cancel), plus the ordinary speech and
+mode tools. Heavy capabilities are split:
+
+| Surface | Tools |
+|---|---|
+| Native concierge | `quick_search`, `read_file`, `list_dir`, `apple_events` (when enabled), `recover_historical_context` (when DB available), one awaitable `run_agent` |
+| External workshop | The configured agents (OpenCode, Hermes, OpenClaw, plugin agents) with their own skills/plugins/MCP |
+| Not in native pool | `write_file`, `run_shell`, `take_screenshot`, `deep_research`, individual `run_{agent}` tools, all-purpose MCP servers, plugin prompts/MCP |
+
+This split prevents the concierge from becoming a second workshop and removes
+the fire-and-forget `run_{agent}` hole: individual agent tools return an ack,
+while the specialist pool exposes only the awaitable `run_agent` handoff.
+
+---
+
 ## Tool Trait
 
 Every tool lives in `src/tools/` and implements the `Tool` trait:
@@ -319,6 +337,26 @@ If `is_silent()` returns `true` (only `NoopTool`), the pipeline halts entirely �
 | **Parameters** | `{ "task": "..." }` or `"cancel"` / `"status"` |
 | **Dependencies** | `AcpWriter`, `AcpSessionManager`, `DashMap`, `ProactiveEvent` |
 | **Registered** | One per `AgentConfig` (via agent bridge) |
+
+#### `run_agent` — concierge handoff (`crates/seneschal-worker/src/agent_delegate.rs`)
+
+| Property | Value |
+|---|---|
+| **Type** | Synchronous from the concierge loop's point of view (awaitable handoff) |
+| **Description** | Delegates one self-contained objective to a registered external specialist and returns its final result to the concierge for synthesis. |
+| **Parameters** | `{ "agent": "...", "task": "...", "context": "optional minimal context" }` |
+| **Registered** | Only in the concierge pool when at least one `AgentConfig` exists |
+| **Not exposed** | Individual `run_{agent}` fire-and-forget tools |
+
+#### `deep_task_control` — `crates/seneschal-worker/src/task_control.rs`
+
+| Property | Value |
+|---|---|
+| **Type** | Foreground (immediate result to the voice LLM) |
+| **Description** | `status` or `cancel` for concierge tasks. |
+| **Parameters** | `{ "action": "status" \| "cancel", "task_id": "..." }` |
+| **Cancel scope** | One id only; `"all"` is explicit. |
+| **Registered** | Voice registry when the concierge is enabled |
 
 #### `list_tasks` — `src/tools/subtask.rs`
 

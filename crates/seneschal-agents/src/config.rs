@@ -295,11 +295,10 @@ fn default_acp_command(name: &str) -> String {
 /// Default "when to use" text for known agent names.
 fn default_when_to_use(name: &str) -> String {
     match name {
-        "hermes" => "Único agente externo disponible. Punto de contacto para lo que Seneschal \
-                      no puede resolver con sus propias herramientas: programación y código, \
-                      investigación profunda, gestión de calendario, flujos de múltiples pasos, \
-                      y cualquier tarea que requiera razonamiento extendido o herramientas \
-                      del sistema."
+        "hermes" => "Investigación profunda, búsqueda multi-fuente, análisis, ejecución \
+                      de flujos generales y tareas que requieran razonamiento extendido. \
+                      No lo uses para modificar código o repositorios (OpenCode) ni para \
+                      calendario/recordatorios locales (herramientas nativas del conserje)."
             .to_string(),
         _ => format!("Tareas delegables al agente externo {name}."),
     }
@@ -308,10 +307,10 @@ fn default_when_to_use(name: &str) -> String {
 /// Default prompt for known agent names.
 fn default_prompt(name: &str) -> String {
     match name {
-        "hermes" => "Eres Hermes, el gateway de agentes externos. Puedes redirigir \
-                       internamente a especialistas (programadores, investigadores, etc.). \
-                       Recibe la consulta de Seneschal, coordina los recursos necesarios y devuelves \
-                       una respuesta clara y ejecutable."
+        "hermes" => "Eres Hermes, especialista en investigación y ejecución general. \
+                       Recibe objetivos autocontenidos del conserje de Seneschal, usa tus \
+                       herramientas y devuelve una respuesta clara y accionable. No eres el \
+                       router de otros especialistas ni el dueño de la memoria personal."
             .to_string(),
         _ => format!(
             "Eres un agente externo ({name}). Resuelve la tarea delegada de forma autónoma."

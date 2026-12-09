@@ -502,6 +502,7 @@ fn drop_frames_for_turn(
 
 /// Handle a barge-in: cancel playback, drain the cancelled turn's queue, and
 /// preserve frames belonging to newer turns for later playback.
+#[allow(clippy::too_many_arguments)]
 async fn handle_barge_in(
     play_cancel: &Arc<AtomicBool>,
     pipeline_state_tx: &Arc<watch::Sender<PipelineState>>,
@@ -839,7 +840,7 @@ mod state_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wildcard_cleanup_while_paused_keeps_the_fsm_paused() {
         let events = Arc::new(PipelineEvents::new());
-        let (state_tx, mut state_rx) = watch::channel(PipelineState::Speaking { utterance_id: 1 });
+        let (state_tx, state_rx) = watch::channel(PipelineState::Speaking { utterance_id: 1 });
         let state_tx = Arc::new(state_tx);
         let (tx, rx) = mpsc::channel::<PipelineFrame>(16);
         let (mock, captured, gate) = MockTts::gated();

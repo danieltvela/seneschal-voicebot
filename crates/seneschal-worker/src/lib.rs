@@ -13,15 +13,21 @@
 //! - A single result announcement per task.
 
 pub mod agent_delegate;
+pub mod context;
 pub mod engine;
 pub mod run_deep_task;
+pub mod task;
+pub mod task_control;
 
 #[cfg(test)]
 mod tests_support;
 
 pub use agent_delegate::{AgentDelegate, RunAgentNestedTool};
+pub use context::{TaskContextProvider, TaskContextSnapshot};
 pub use engine::{DeepWorkerEngine, DeepWorkerParams, ThinkingMode, WorkerEvent};
 pub use run_deep_task::RunDeepTaskTool;
+pub use task::{CancelResult, TaskOutcome, TaskState};
+pub use task_control::DeepTaskControlTool;
 
 /// Agent name under which the worker surfaces in session events / TUI rows.
 pub const WORKER_AGENT_NAME: &str = "deep_worker";

@@ -2,6 +2,14 @@
 
 The agent system (`src/agents/`) enables Seneschal to delegate tasks to external sub-agents via different protocols: CLI subprocess, ACP JSON-RPC over stdio, HTTP remote (Hermes/OpenCode), and visible PTY sessions.
 
+> **Concierge mode (`DEEP_WORKER_ENABLED=1`)**: external harnesses are the
+> workshop. Their tools are not copied into the native pool and individual
+> `run_{agent}` tools are not registered there. The native deep worker reaches
+> them only through the awaitable `run_agent(agent, task)` handoff. Base and
+> plugin agents are added to a dynamic catalogue (replace on re-add, remove on
+> plugin deactivation), and awaitable handoffs are serialized per specialist.
+> See [`deep-worker.md`](deep-worker.md).
+
 ## Architecture Overview
 
 ```

@@ -30,9 +30,35 @@ impl RunAgentToolDelegate {
     }
 
     /// Register a handle for delegation (the same instance the registry
-    /// serves, when also registered there).
+    /// serves, when also registered there). Re-adding the same agent replaces
+    /// the previous handle instead of creating duplicate catalogue entries.
     pub fn add(&self, tool: Arc<RunAgentTool>) {
-        self.tools.lock().unwrap().push(tool);
+        let mut tools = self.tools.lock().unwrap();
+        let name = tool.agent_name().to_string();
+        if let Some(position) = tools
+            .iter()
+            .position(|existing| existing.agent_name() == name)
+        {
+            tools[position] = tool;
+        } else {
+            tools.push(tool);
+        }
+    }
+
+    /// Remove a specialist (plugin deactivation or replacement). Returns
+    /// whether a catalogue entry was actually removed.
+    pub fn remove(&self, agent: &str) -> bool {
+        let mut tools = self.tools.lock().unwrap();
+        let agent = agent.strip_prefix("run_").unwrap_or(agent);
+        if let Some(position) = tools
+            .iter()
+            .position(|existing| existing.agent_name() == agent)
+        {
+            tools.remove(position);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -56,11 +82,13 @@ impl AgentDelegate for RunAgentToolDelegate {
             return String::new();
         }
         let mut section = String::from(
-            "\n\n## AGENTES EXTERNOS DISPONIBLES\n\n\
-             Puedes delegar subtareas a los siguientes agentes externos con la \
-             herramienta run_agent(agent, task). Cada agente tiene herramientas \
-             propias y especialización. La llamada es bloqueante: devuelve el \
-             resultado final del agente.\n",
+            "\n\n## TALLER: ESPECIALISTAS EXTERNOS\n\n\
+             Usa únicamente la herramienta awaitable run_agent(agent, task) para \
+             delegar. No existe una tool directa run_<agente>. Elige un solo \
+             especialista por handoff según su especialización. Usa el campo `context` \
+             para enviar solo los datos necesarios (no toda la memoria personal), y \
+             espera el resultado para resumirlo. Si ninguno encaja, resuelve con las \
+             herramientas nativas del conserje.\n",
         );
         for tool in tools.iter() {
             section.push_str(&format!(
@@ -161,5 +189,18 @@ mod tests {
         assert!(delegate.find("hermes").is_some());
         assert!(delegate.find("run_hermes").is_some());
         assert!(delegate.find("other").is_none());
+    }
+
+    #[test]
+    fn add_replaces_and_remove_prunes_catalogue() {
+        let delegate = RunAgentToolDelegate::new();
+        delegate.add(cli_agent_tool("opencode", "echo one"));
+        delegate.add(cli_agent_tool("opencode", "echo two"));
+        let section = delegate.agents_section();
+        assert_eq!(section.matches("opencode").count(), 1, "{section:?}");
+
+        assert!(delegate.remove("run_opencode"));
+        assert!(delegate.is_empty());
+        assert!(delegate.agents_section().is_empty());
     }
 }

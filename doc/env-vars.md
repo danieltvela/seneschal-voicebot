@@ -174,7 +174,7 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `DEEP_WORKER_REPETITION_PENALTY` | `1.05` | Worker repetition penalty. |
 | `DEEP_WORKER_MAX_ITERATIONS` | `10` | Max tool-calling iterations of the worker loop (the last one forces a final answer without tools). |
 | `DEEP_WORKER_TIMEOUT_MS` | `300000` | Hard timeout for a whole worker task. |
-| `DEEP_WORKER_VISION_ENABLED` | `false` | Route vision (EYES + take_screenshot) to the worker endpoint instead of the voice LLM. Requires a multimodal worker model. |
+| `DEEP_WORKER_VISION_ENABLED` | `false` | Route the EYES daemon to the worker endpoint instead of the voice LLM. Requires a multimodal worker model. `take_screenshot` is not part of the native concierge pool. |
 
 **Mixed stdio + HTTP example**: `MCPS=local,remote` with `MCP_LOCAL_COMMAND=bunx my-local-mcp` and `MCP_REMOTE_URL=http://remote:8080/mcp` spawns a local subprocess for `local` and connects via HTTP for `remote`.
 

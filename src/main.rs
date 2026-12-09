@@ -15,6 +15,7 @@ mod config;
 mod db;
 mod eot_capture;
 mod voice;
+mod worker_context;
 // dream → seneschal_memory::dream
 // llm → seneschal_core::llm
 // memory → seneschal_core::memory
@@ -84,6 +85,7 @@ use seneschal_plugins::{
     OriginalConfigSnapshot, PluginManager, SpawnedMcpServers, build_plugin_prompt_section,
 };
 use seneschal_tools_core::CurrentTimeTool;
+use worker_context::ConciergeContextProvider;
 
 #[cfg(test)]
 mod e2e_tests;
@@ -452,10 +454,15 @@ async fn async_main() -> Result<()> {
         }
     };
 
-    // ── Deep Worker (native secondary LLM, issue #236) ───────────────────────
+    // One search provider instance backs both surfaces: the voice fast path
+    // (simple lookups) and the concierge's native tool.
+    let search_provider: Option<Arc<dyn seneschal_search::SearchProvider>> =
+        seneschal_search::from_config(&config).map(Arc::from);
+
+    // ── Deep Worker = CONSERJE (native secondary LLM, issue #236) ────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
-    // delegates through `run_deep_task`; MCP, agents and plugin tooling load
-    // into the worker pool instead of the voice registry.
+    // delegates through `run_deep_task`; the concierge owns personal context,
+    // native tools and routing to the external workshop.
     let deep_worker_delegate = Arc::new(seneschal_extras::RunAgentToolDelegate::new());
     let mut deep_worker: Option<DeepWorkerCtx> = None;
     if config.deep_worker_enabled {
@@ -470,34 +477,29 @@ async fn async_main() -> Result<()> {
             config.deep_worker_thinking_mode
         );
 
+        // Native concierge pool: personal context is read-only; local tools are
+        // deliberately limited. Code execution, repo mutation and screen
+        // automation belong to external specialists.
         let mut worker_registry = ToolRegistry::new();
-        // Local management pool: fs + shell (shell stays opt-in via SHELL_ENABLED).
         worker_registry.register(seneschal_tools_core::ReadFileTool);
-        worker_registry.register(seneschal_tools_core::WriteFileTool);
         worker_registry.register(seneschal_tools_core::ListDirTool);
-        info!(target: "deep_worker", "fs tools (read_file/write_file/list_dir) enabled in the worker pool");
-        if config.shell_enabled {
-            worker_registry.register(seneschal_tools_core::RunShellTool::new(
-                config.shell_timeout_secs,
-            ));
-            info!(target: "deep_worker", "run_shell enabled in the worker pool (timeout={}s)", config.shell_timeout_secs);
+        info!(
+            target: "deep_worker",
+            "native fs tools (read_file/list_dir) enabled in the concierge pool"
+        );
+        if config.apple_events_enabled {
+            worker_registry.register(seneschal_tools_core::AppleEventsTool);
+            info!(
+                target: "deep_worker",
+                "calendar/reminders enabled in the concierge pool"
+            );
         }
-        // Search + deep research live in the worker pool (heavy path).
-        if let Some(search_provider) = seneschal_search::from_config(&config) {
-            let search_provider: Arc<dyn seneschal_search::SearchProvider> =
-                Arc::from(search_provider);
+        if let Some(search_provider) = &search_provider {
             worker_registry.register(seneschal_tools_core::QuickSearchTool::new(Arc::clone(
-                &search_provider,
+                search_provider,
             )));
-            info!(target: "deep_worker", "quick_search enabled in the worker pool (provider={})", search_provider.name());
+            info!(target: "deep_worker", "quick_search enabled in the concierge pool (provider={})", search_provider.name());
         }
-        if let Some(agent) = agent_registry.agents.first() {
-            worker_registry.register(seneschal_extras::DeepResearchTool::new(agent.clone()));
-            info!(target: "deep_worker", "deep_research enabled in the worker pool (agent={})", agent.name);
-        }
-        // Vision: describe screenshots against the worker endpoint (re-enables
-        // the take_screenshot tool inside the worker pool).
-        worker_registry.register(seneschal_extras::TakeScreenshotTool::new(provider.clone()));
 
         let worker_registry = Arc::new(Mutex::new(worker_registry));
         let (engine, worker_event_rx) = seneschal_worker::DeepWorkerEngine::new(
@@ -507,9 +509,15 @@ async fn async_main() -> Result<()> {
             params,
         );
 
-        // Voice-facing single door to the worker.
+        // Voice-facing single door to the worker plus foreground task control.
         tool_registry.register(seneschal_worker::RunDeepTaskTool::new(Arc::clone(&engine)));
-        info!(target: "deep_worker", "run_deep_task tool enabled for the voice model");
+        tool_registry.register(seneschal_worker::DeepTaskControlTool::new(Arc::clone(
+            &engine,
+        )));
+        info!(
+            target: "deep_worker",
+            "run_deep_task + deep_task_control tools enabled for the voice model"
+        );
 
         // Forward worker progress into the SessionEvent channel (same TUI rows
         // as external agents, under the "deep_worker" agent name).
@@ -557,6 +565,31 @@ async fn async_main() -> Result<()> {
                                 correlation_id: task_id,
                             }
                         }
+                        seneschal_worker::WorkerEvent::RouteSelected {
+                            task_id,
+                            specialist,
+                        } => SessionEvent::AgentMessage {
+                            agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
+                            session_id: task_id.clone(),
+                            text: format!("Derivado al taller: {specialist}"),
+                            correlation_id: task_id,
+                        },
+                        seneschal_worker::WorkerEvent::Cancelled { task_id } => {
+                            SessionEvent::Status {
+                                agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
+                                session_id: task_id.clone(),
+                                status: SessionStatus::Closed,
+                                correlation_id: task_id,
+                            }
+                        }
+                        seneschal_worker::WorkerEvent::TimedOut { task_id, message } => {
+                            SessionEvent::Error {
+                                agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
+                                session_id: task_id.clone(),
+                                message,
+                                correlation_id: task_id,
+                            }
+                        }
                         seneschal_worker::WorkerEvent::Done { task_id } => SessionEvent::Status {
                             agent_name: seneschal_worker::WORKER_AGENT_NAME.to_string(),
                             session_id: task_id.clone(),
@@ -592,14 +625,12 @@ async fn async_main() -> Result<()> {
         agent_registry_section.clone()
     };
 
-    // ── Search provider (fast path) ───────────────────────────────────────────
-    // Búsqueda web directa para el modelo de voz: `quick_search` usa el
-    // provider configurado (Tavily en este host) y responde en ~1-3 s. El
-    // trabajo pesado o multi-paso sigue yendo por `run_deep_task`.
-    if let Some(provider) = seneschal_search::from_config(&config) {
-        let provider: Arc<dyn seneschal_search::SearchProvider> = Arc::from(provider);
+    // ── Search provider (voice fast path) ────────────────────────────────────
+    // Búsqueda web directa para consultas factuales simples (~1-3 s). El
+    // trabajo pesado o multi-paso sigue yendo por `run_deep_task`/conserje.
+    if let Some(provider) = &search_provider {
         tool_registry.register(seneschal_tools_core::QuickSearchTool::new(Arc::clone(
-            &provider,
+            provider,
         )));
         info!(target: "seneschal", "quick_search tool enabled (provider={})", provider.name());
     }
@@ -650,34 +681,34 @@ async fn async_main() -> Result<()> {
                 );
             }
         }
-        // Issue #236: with the deep worker enabled, agent tools live in the
-        // worker pool (reachable through the nested run_agent tool) instead
-        // of the voice registry. The same handle backs both surfaces.
+        // With the concierge enabled, specialists are reachable ONLY through
+        // the single awaitable `run_agent` handoff. Registering the individual
+        // `run_{agent}` tools in the worker pool was unsafe: those tools are
+        // fire-and-forget, so the concierge saw an ack instead of the result.
         let run_agent_arc = Arc::new(run_agent_tool);
-        let run_agent_dyn: Arc<dyn seneschal_common::tools::Tool> = run_agent_arc.clone();
-        match &deep_worker {
-            Some(ctx) => {
-                ctx.tools.lock().unwrap().register_arc(run_agent_dyn);
-            }
-            None => {
-                tool_registry.register_arc(run_agent_dyn);
-            }
+        if deep_worker.is_none() {
+            let run_agent_dyn: Arc<dyn seneschal_common::tools::Tool> = run_agent_arc.clone();
+            tool_registry.register_arc(run_agent_dyn);
         }
         deep_worker_delegate.add(Arc::clone(&run_agent_arc));
     }
 
-    // Issue #236: with the deep worker enabled, expose the nested delegation
-    // tool in the worker pool and give the worker the agents section.
-    if let Some(ctx) = &deep_worker
-        && !deep_worker_delegate.is_empty()
-    {
+    // With the concierge enabled, expose the single awaitable specialist door
+    // even when the initial catalogue is empty: plugins activated at startup or
+    // between turns can add specialists later without rebuilding the pool. The
+    // engine decides from the catalogue section whether a handoff is possible.
+    if let Some(ctx) = &deep_worker {
         seneschal_extras::deep_worker_bridge::register_nested_agent_tool(
             &mut ctx.tools.lock().unwrap(),
             Arc::clone(&deep_worker_delegate),
         );
         ctx.engine
             .set_extra_sections(deep_worker_delegate.agents_section());
-        info!(target: "deep_worker", "nested run_agent tool enabled in the worker pool");
+        info!(
+            target: "deep_worker",
+            count = if deep_worker_delegate.is_empty() { 0 } else { 1 },
+            "awaitable run_agent specialist door enabled"
+        );
     }
 
     // ── ACP pre-warm (per-agent) — skipped for remote agents ────────────────
@@ -726,14 +757,18 @@ async fn async_main() -> Result<()> {
     // ── MCP tools (multi-server) ──────────────────────────────────────────────
     let mcp_registry =
         seneschal_mcp::mcp::McpRegistry::from_config_and_env(config.mcp_servers.clone());
-    // Issue #236: with the deep worker enabled, MCP tools load into the
-    // worker pool — the voice model never sees them (it delegates instead).
-    let mut mcp_worker_guard = deep_worker.as_ref().map(|ctx| ctx.tools.lock().unwrap());
-    let mcp_target: &mut ToolRegistry = match &mut mcp_worker_guard {
-        Some(guard) => guard,
-        None => &mut tool_registry,
-    };
+    // MCP servers are all-purpose integrations. In concierge mode they belong
+    // to the external harness/specialist and are not copied into the native
+    // pool; when the worker is disabled the legacy voice wiring is unchanged.
+    let mut mcp_target = deep_worker.is_none().then_some(&mut tool_registry);
     for server in &mcp_registry.servers {
+        let Some(mcp_target) = mcp_target.as_mut() else {
+            info!(
+                target: "mcp",
+                "MCP servers left to external specialists because the concierge owns routing"
+            );
+            break;
+        };
         info!(target: "mcp", "Spawning MCP server '{}': {}", server.name, server.command);
 
         // Tag incoming notifications with the server name so the main loop can
@@ -818,13 +853,6 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    // Issue #236 follow-up: release the worker-pool registry lock NOW. The
-    // engine's run_loop locks it on every delegated task; a guard living in
-    // function scope (main never returns) would deadlock every task silently
-    // — a blocking std::Mutex::lock inside run_loop also starves the
-    // tokio::time::timeout wrapped around it, so the task hangs forever.
-    drop(mcp_worker_guard);
-
     // ── Plugin activation, MCP spawn, agent registration ────────────────────
     if let Some(ref active_plugin_id) = config.active_plugin {
         let available = plugin_manager.list_available();
@@ -886,41 +914,45 @@ async fn async_main() -> Result<()> {
                           "Resolved plugin agents");
                 }
 
-                // Spawn plugin MCP servers and register tools.
-                // Issue #236: plugin MCP tools load into the worker pool when
-                // the deep worker owns the heavy tooling.
+                // Plugin MCP tools belong to the harness/specialist that owns
+                // them. With the concierge enabled they are not copied into the
+                // native pool; plugin agents still join the specialist catalogue.
                 if !activated_mcp_servers.is_empty() {
-                    let mut plugin_mcp_guard =
-                        deep_worker.as_ref().map(|ctx| ctx.tools.lock().unwrap());
-                    let plugin_mcp_target: &mut ToolRegistry = match &mut plugin_mcp_guard {
-                        Some(guard) => guard,
-                        None => &mut tool_registry,
-                    };
-                    let spawned = SpawnedMcpServers::spawn_and_register(
-                        &activated_mcp_servers,
-                        plugin_mcp_target,
-                    )
-                    .await;
-                    let tool_count = spawned.tool_names().len();
-                    if tool_count > 0 {
+                    if deep_worker.is_some() {
                         info!(
                             target: "plugin",
-                            count = tool_count,
                             plugin_id = %active_plugin_id,
-                            "Registered plugin MCP tools"
+                            count = activated_mcp_servers.len(),
+                            "Plugin MCP servers left to the external harness (concierge mode)"
                         );
+                    } else {
+                        let spawned = SpawnedMcpServers::spawn_and_register(
+                            &activated_mcp_servers,
+                            &mut tool_registry,
+                        )
+                        .await;
+                        let tool_count = spawned.tool_names().len();
+                        if tool_count > 0 {
+                            info!(
+                                target: "plugin",
+                                count = tool_count,
+                                plugin_id = %active_plugin_id,
+                                "Registered plugin MCP tools"
+                            );
+                        }
+                        let _spawned_mcp_handles = spawned;
                     }
-                    // Store spawned servers handle for potential cleanup later
-                    let _spawned_mcp_handles = spawned;
                 }
 
-                // Register plugin agent tools
+                // Register plugin agents. In concierge mode they are only
+                // exposed through the single awaitable run_agent handoff, never
+                // as individual run_<name> tools.
                 if !plugin_agents.is_empty() {
-                    let mut plugin_agent_guard =
-                        deep_worker.as_ref().map(|ctx| ctx.tools.lock().unwrap());
-                    let plugin_agent_target: &mut ToolRegistry = match &mut plugin_agent_guard {
-                        Some(guard) => guard,
-                        None => &mut tool_registry,
+                    let mut scratch_registry = ToolRegistry::new();
+                    let plugin_agent_target: &mut ToolRegistry = if deep_worker.is_some() {
+                        &mut scratch_registry
+                    } else {
+                        &mut tool_registry
                     };
                     let (registered_names, plugin_agent_handles) = register_plugin_agent_tools(
                         &plugin_agents,
@@ -928,9 +960,7 @@ async fn async_main() -> Result<()> {
                         proactive_tx.clone(),
                         Some(Arc::clone(&session_manager)),
                     );
-                    // Issue #236: plugin agents join the worker delegate so
-                    // the nested run_agent tool can reach them.
-                    if deep_worker.is_some() {
+                    if let Some(_ctx) = &deep_worker {
                         for handle in plugin_agent_handles {
                             deep_worker_delegate.add(handle);
                         }
@@ -947,13 +977,11 @@ async fn async_main() -> Result<()> {
                     );
                 }
 
-                // Issue #236: plugin prompt sections target the worker's
-                // system prompt when the deep worker is enabled — the voice
-                // model stays lean ("el habla NO recibe las instrucciones").
+                // Plugin prompt/skills stay with their own harness in
+                // concierge mode; only the specialist catalogue is refreshed.
                 if let Some(ctx) = &deep_worker {
-                    let mut sections = deep_worker_delegate.agents_section();
-                    sections.push_str(&build_plugin_prompt_section_text(&plugin_sections));
-                    ctx.engine.set_extra_sections(sections);
+                    ctx.engine
+                        .set_extra_sections(deep_worker_delegate.agents_section());
                 }
 
                 info!(
@@ -1028,14 +1056,20 @@ async fn async_main() -> Result<()> {
         info!(target: "memory", "Loaded {} persistent memories", memories.len());
     }
 
-    // DISABLED (temp)
-    // tool_registry.register(RecoverHistoricalContextTool::new(Some(db.clone())));
-    // info!(target: "seneschal", "recover_historical_context tool enabled");
-
-    // Register list_tasks tool for subtask tracking
-    // DISABLED (temp)
-    // tool_registry.register_list_tasks();
-    // info!(target: "seneschal", "list_tasks tool enabled");
+    // The concierge can query the long-term archive (read-only). Voice keeps
+    // its lean registry; legacy mode leaves the tool disabled as before.
+    if let Some(ctx) = &deep_worker {
+        ctx.tools
+            .lock()
+            .unwrap()
+            .register(seneschal_extras::RecoverHistoricalContextTool::new(Some(
+                db.clone(),
+            )));
+        info!(
+            target: "deep_worker",
+            "recover_historical_context enabled in the concierge pool"
+        );
+    }
 
     let tools = Arc::new(std::sync::Mutex::new(tool_registry));
 
@@ -1054,8 +1088,8 @@ async fn async_main() -> Result<()> {
         .collect();
 
     let tool_section = tools.lock().unwrap().system_prompt_section();
-    // Issue #236: with the deep worker enabled, plugin prompt sections go to
-    // the worker's system prompt — the voice model stays lean.
+    // In concierge mode plugin prompts and skills belong to the external
+    // harness. The voice model stays lean and does not receive them.
     let voice_plugin_sections = if deep_worker.is_some() {
         PluginPromptSections::default()
     } else {
@@ -1085,6 +1119,22 @@ async fn async_main() -> Result<()> {
         summary.as_deref(),
         &history,
     )));
+
+    // The concierge receives an immutable context snapshot at task start:
+    // canonical profile/rules/memories + summary/recent turns. The provider
+    // reads the same stores as voice and never becomes a second writer.
+    if let Some(ctx) = &deep_worker {
+        let provider = Arc::new(ConciergeContextProvider::new(
+            context.clone(),
+            Arc::clone(&llm_session),
+            config.language.clone(),
+        ));
+        ctx.engine.set_context_provider(provider);
+        info!(
+            target: "deep_worker",
+            "personal context + recent conversation provider installed"
+        );
+    }
 
     // ── Self-managed LLM process ──────────────────────────────────────────────
     if config.llm_self_managed {
@@ -2700,25 +2750,23 @@ async fn async_main() -> Result<()> {
                                     &plugin_id,
                                     OriginalConfigSnapshot::from_config(&config),
                                 ) {
-                                    // Issue #236: plugin tools live in the worker
-                                    // pool when the deep worker is enabled —
-                                    // unregister/register there.
-                                    let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
-                                        Some(ctx) => Arc::clone(&ctx.tools),
-                                        None => Arc::clone(&tools),
-                                    };
-                                    // Cleanup previous plugin's tools
+                                    // Plugin-contributed tools/agents never enter
+                                    // the native concierge pool. Clean voice and
+                                    // specialist catalogue entries separately.
+                                    let target_reg = Arc::clone(&tools);
                                     for name in &activated.previous_tool_names {
                                         target_reg.lock().unwrap().unregister(name);
                                     }
                                     for name in &activated.previous_agent_names {
                                         target_reg.lock().unwrap().unregister(name);
+                                        deep_worker_delegate.remove(name);
                                     }
                                     // Drop previous MCP servers (they die when handle is dropped)
                                     plugin_runtime_spawned_mcp = None;
 
-                                    // Spawn new MCP servers and register tools
-                                    if !activated.mcp_servers.is_empty() {
+                                    // Spawn new MCP servers and register tools.
+                                    // In concierge mode the plugin harness owns them.
+                                    if !activated.mcp_servers.is_empty() && deep_worker.is_none() {
                                         let (clients, proxies, names) =
                                             SpawnedMcpServers::spawn_clients(&activated.mcp_servers).await;
                                         let spawned = {
@@ -2733,14 +2781,50 @@ async fn async_main() -> Result<()> {
                                         plugin_runtime_spawned_mcp = Some(spawned);
                                     }
 
-                                    // Rebuild system prompt with new plugin sections
+                                    // Register plugin agents: direct tools on the
+                                    // legacy path, catalogue-only in concierge mode.
+                                    if !activated.agents.is_empty() {
+                                        let existing_names: HashSet<String> = agent_registry
+                                            .agents
+                                            .iter()
+                                            .map(|agent| agent.name.clone())
+                                            .collect();
+                                        let (runtime_agents, skipped) = resolve_plugin_agents(
+                                            &activated.agents,
+                                            &existing_names,
+                                        );
+                                        if !skipped.is_empty() {
+                                            warn!(
+                                                skipped = ?skipped,
+                                                "Plugin agent names conflict with existing agents, skipping"
+                                            );
+                                        }
+                                        let mut scratch_registry = ToolRegistry::new();
+                                        let plugin_agent_target = if deep_worker.is_some() {
+                                            &mut scratch_registry
+                                        } else {
+                                            &mut *target_reg.lock().unwrap()
+                                        };
+                                        let (_, handles) = register_plugin_agent_tools(
+                                            &runtime_agents,
+                                            plugin_agent_target,
+                                            proactive_tx.clone(),
+                                            Some(Arc::clone(&session_manager)),
+                                        );
+                                        if deep_worker.is_some() {
+                                            for handle in handles {
+                                                deep_worker_delegate.add(handle);
+                                            }
+                                        }
+                                    }
+
+                                    // Rebuild system prompt with new plugin sections.
+                                    // In concierge mode plugin prompts stay with the
+                                    // plugin harness; only the catalogue is refreshed.
                                     let p_sections = build_plugin_prompt_section(&[&activated.prompt]);
                                     if let Some(ctx) = &deep_worker {
-                                        // Voice stays lean; the worker gets the
-                                        // fresh plugin sections (issue #236).
-                                        let mut sections = deep_worker_delegate.agents_section();
-                                        sections.push_str(&build_plugin_prompt_section_text(&p_sections));
-                                        ctx.engine.set_extra_sections(sections);
+                                        ctx.engine
+                                            .set_extra_sections(deep_worker_delegate.agents_section());
                                     }
                                     let voice_sections = if deep_worker.is_some() {
                                         PluginPromptSections::default()
@@ -2779,16 +2863,16 @@ async fn async_main() -> Result<()> {
                                 if let Some(deactivated) = plugin_manager.deactivate(
                                     OriginalConfigSnapshot::from_config(&config),
                                 ) {
-                                    let target_reg: Arc<Mutex<ToolRegistry>> = match &deep_worker {
-                                        Some(ctx) => Arc::clone(&ctx.tools),
-                                        None => Arc::clone(&tools),
-                                    };
-                                    // Unregister plugin tools
+                                    let target_reg = Arc::clone(&tools);
+                                    // Unregister plugin tools and prune the
+                                    // specialist catalogue so a deactivated plugin
+                                    // can never remain routable.
                                     for name in &deactivated.tool_names {
                                         target_reg.lock().unwrap().unregister(name);
                                     }
                                     for name in &deactivated.agent_names {
                                         target_reg.lock().unwrap().unregister(name);
+                                        deep_worker_delegate.remove(name);
                                     }
                                     // Drop MCP servers
                                     plugin_runtime_spawned_mcp = None;
@@ -2999,32 +3083,15 @@ async fn async_main() -> Result<()> {
 #[cfg(not(feature = "control"))]
 fn ignore_audio_test<T>(_value: T) {}
 
-/// Deep worker wiring context (issue #236). Present only when
-/// `deep_worker_enabled` — every consumer branches on `Option<DeepWorkerCtx>`
-/// so the disabled path stays byte-for-byte identical to the old behavior.
+/// Concierge wiring context. Present only when `deep_worker_enabled`, so the
+/// disabled path stays byte-for-byte identical to the legacy behavior.
 struct DeepWorkerCtx {
     engine: Arc<seneschal_worker::DeepWorkerEngine>,
-    /// The worker's own tool pool (MCP, agents, plugins, local tools).
+    /// Native read-only tools plus the single specialist handoff.
     tools: Arc<Mutex<ToolRegistry>>,
-    /// The worker's LLM provider (also used for vision when
-    /// `deep_worker_vision_enabled`).
+    /// The worker's own LLM provider (also used for vision only when the
+    /// independent `deep_worker_vision_enabled` flag routes EYES to it).
     provider: Arc<dyn seneschal_core::llm::LlmProvider>,
-}
-
-/// Flatten plugin prompt sections into a text block for the deep worker's
-/// system prompt (issue #236). Replace-mode content is voice-persona
-/// specific and is not forwarded; prepend/append carry task instructions.
-fn build_plugin_prompt_section_text(sections: &PluginPromptSections) -> String {
-    let mut out = String::new();
-    if !sections.prepend.is_empty() {
-        out.push_str(sections.prepend.trim_end());
-        out.push('\n');
-    }
-    if !sections.append.is_empty() {
-        out.push_str(sections.append.trim_end());
-        out.push('\n');
-    }
-    out
 }
 
 /// Runs a single S-DREAM consolidation cycle and exits.

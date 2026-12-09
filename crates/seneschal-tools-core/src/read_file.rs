@@ -68,13 +68,15 @@ impl Tool for ReadFileTool {
         let text = String::from_utf8_lossy(&bytes);
 
         if bytes.len() > MAX_BYTES {
-            let truncated = &text[..MAX_BYTES];
-            // Trim to last full UTF-8 character boundary
-            let safe = truncated
-                .char_indices()
-                .last()
-                .map(|(i, c)| &truncated[..i + c.len_utf8()])
-                .unwrap_or(truncated);
+            // Slice on a UTF-8 character boundary at or below the byte cap.
+            let safe_len = text.get(..MAX_BYTES).map(|s| s.len()).unwrap_or_else(|| {
+                text.char_indices()
+                    .take_while(|(i, _)| *i < MAX_BYTES)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0)
+            });
+            let safe = text.get(..safe_len).unwrap_or("");
             format!(
                 "{safe}\n\n[... truncated at 16 KB — file is {} KB total]",
                 bytes.len() / 1024
@@ -166,6 +168,21 @@ mod tests {
             "should mention truncation: {result:?}"
         );
         assert!(result.len() <= MAX_BYTES + 200); // truncated + notice
+    }
+
+    #[tokio::test]
+    async fn truncates_large_multibyte_file_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multibyte.txt");
+        // Each "é" is two bytes, so the 16 KB cap lands inside a character.
+        let big = "é".repeat((MAX_BYTES / 2) + 100);
+        tokio::fs::write(&path, &big).await.unwrap();
+
+        let result = ReadFileTool
+            .run(&format!(r#"{{"path": "{}"}}"#, path.display()))
+            .await;
+        assert!(result.contains("truncated"), "{result:?}");
+        assert!(std::str::from_utf8(result.as_bytes()).is_ok());
     }
 
     #[tokio::test]

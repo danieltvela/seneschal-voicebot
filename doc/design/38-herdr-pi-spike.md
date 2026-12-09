@@ -57,8 +57,8 @@ to the pi pane).
 ## Topology
 
 ```
-voice / deep worker
-        │ run_agent(pi, task)
+voice / concierge deep worker
+        │ run_agent(pi, task)  ← only the awaitable handoff is exposed
         ▼
   RunAgentTool (mode=herdr)
         │

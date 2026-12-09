@@ -64,6 +64,12 @@ impl LlmSession {
         &self.original_system_prompt
     }
 
+    /// Current conversation summary, if any. Used by the concierge context
+    /// provider to give the worker the same compressed history as voice.
+    pub fn summary_text(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
     /// Returns the approximate token count of the current session content.
     pub fn approx_tokens(&self) -> usize {
         let total_chars: usize = self

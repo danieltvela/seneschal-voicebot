@@ -442,10 +442,10 @@ fn parse_user_profile(raw: &str) -> Result<Vec<ProfileEntry>> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("## ") {
-            if let Some((key, body)) = current.take() {
-                if let Some(entry) = build_profile_entry(key, &body)? {
-                    entries.push(entry);
-                }
+            if let Some((key, body)) = current.take()
+                && let Some(entry) = build_profile_entry(key, &body)?
+            {
+                entries.push(entry);
             }
             let key = rest.trim();
             if key.is_empty() {
@@ -457,10 +457,10 @@ fn parse_user_profile(raw: &str) -> Result<Vec<ProfileEntry>> {
         }
     }
 
-    if let Some((key, body)) = current {
-        if let Some(entry) = build_profile_entry(key, &body)? {
-            entries.push(entry);
-        }
+    if let Some((key, body)) = current
+        && let Some(entry) = build_profile_entry(key, &body)?
+    {
+        entries.push(entry);
     }
 
     entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -487,10 +487,10 @@ fn parse_immutable_rules(raw: &str) -> Result<Vec<RuleEntry>> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("## ") {
-            if let Some((topic, body)) = current.take() {
-                if let Some(entry) = build_rule_entry(topic, &body) {
-                    entries.push(entry);
-                }
+            if let Some((topic, body)) = current.take()
+                && let Some(entry) = build_rule_entry(topic, &body)
+            {
+                entries.push(entry);
             }
             let topic = rest.trim();
             if topic.is_empty() {
@@ -502,10 +502,10 @@ fn parse_immutable_rules(raw: &str) -> Result<Vec<RuleEntry>> {
         }
     }
 
-    if let Some((topic, body)) = current {
-        if let Some(entry) = build_rule_entry(topic, &body) {
-            entries.push(entry);
-        }
+    if let Some((topic, body)) = current
+        && let Some(entry) = build_rule_entry(topic, &body)
+    {
+        entries.push(entry);
     }
 
     entries.sort_by(|a, b| a.topic.cmp(&b.topic));
@@ -529,10 +529,10 @@ fn parse_memories(raw: &str) -> Result<Vec<MemoryEntry>> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some((id, category)) = parse_memory_heading(trimmed) {
-            if let Some((prev_id, prev_category, body)) = current.take() {
-                if let Some(entry) = build_memory_entry(prev_id, prev_category, &body)? {
-                    entries.push(entry);
-                }
+            if let Some((prev_id, prev_category, body)) = current.take()
+                && let Some(entry) = build_memory_entry(prev_id, prev_category, &body)?
+            {
+                entries.push(entry);
             }
             if !seen_ids.insert(id) {
                 anyhow::bail!("Duplicate memory id {id} in {MEMORIES_FILE}");
@@ -543,10 +543,10 @@ fn parse_memories(raw: &str) -> Result<Vec<MemoryEntry>> {
         }
     }
 
-    if let Some((id, category, body)) = current {
-        if let Some(entry) = build_memory_entry(id, category, &body)? {
-            entries.push(entry);
-        }
+    if let Some((id, category, body)) = current
+        && let Some(entry) = build_memory_entry(id, category, &body)?
+    {
+        entries.push(entry);
     }
 
     entries.sort_by_key(|entry| entry.id);

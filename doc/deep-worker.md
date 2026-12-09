@@ -1,116 +1,174 @@
-# Deep Worker (Native Secondary LLM)
+# Deep Worker → Conserje (native secondary LLM)
 
-> Issue #236. The deep worker is a heavy subagent that runs **inside** the
-> Seneschal process with its own LLM endpoint, its own tool-calling loop and
-> its own tool pool. The voice model stays lean and delegates everything
-> heavy through a single tool: `run_deep_task`.
+> Issue #236. The native deep worker is the **concierge** inside the Seneschal
+> process: it owns personal context, native read-only tools, task lifecycle and
+> routing. External harnesses form the **workshop** (taller) and receive one
+> awaitable handoff at a time.
 
 ```
-Voz → LLM de habla (sin thinking, pocas tools: voz + run_deep_task)
-        └─ run_deep_task → DEEP WORKER (async, endpoint propio, thinking,
-                            loop de tool-calling propio; pool: MCP, agentes,
-                            ficheros, shell, pantalla, búsqueda)
-                              └─ run_agent → Hermes/ACP o pi/Herdr (#235: flota Herdr)
+Voz
+ ├─ run_deep_task        → create a detached task (background)
+ └─ deep_task_control    → status / cancel (foreground, immediate answer)
+        │
+        ▼
+CONSERJE (native deep worker)
+ ├─ context snapshot: profile, rules, memories, summary + recent turns
+ ├─ quick_search, read_file, list_dir, calendar/reminders,
+ │  recover_historical_context (read-only)
+ ├─ routing through a structured specialist catalogue
+ ├─ TaskRegistry: queued → running/awaiting specialist → terminal
+ ├─ one awaitable run_agent(agent, task) handoff per specialist
+ └─ fallback: native tools when no specialist fits
+        │
+        ▼
+TALLER (external agents, each with its own skills/plugins)
+ ├─ OpenCode  → code, repository, tests
+ ├─ Hermes    → research, multi-step execution
+ ├─ OpenClaw  → capabilities declared by its own configuration
+ └─ plugin/harness agents
 ```
 
-**Principio rector**: el modelo de habla NO se satura de tools ni
-instrucciones; todo lo pesado va al worker. El worker usa modelos con
-thinking que el voicebot no puede usar en el loop de voz (demasiado lentos).
+**Principle**: the speech model stays lean. All heavy work, personal context
+assembly and specialist routing happen in the concierge. Specialists do not
+speak directly: their result returns to the concierge, which summarises it for
+voice.
 
-## Arquitectura
+## Components
 
-| Pieza | Dónde | Notas |
+| Piece | Location | Notes |
 |---|---|---|
-| Motor (loop de tool-calling, cancelación, eventos) | `crates/seneschal-worker/src/engine.rs` | `DeepWorkerEngine` |
-| Tool `run_deep_task` (voz → worker) | `crates/seneschal-worker/src/run_deep_task.rs` | `is_background`: ack inmediato + resultado diferido |
-| Tool anidada `run_agent` (worker → Hermes/ACP) | `crates/seneschal-worker/src/agent_delegate.rs` | Trait `AgentDelegate`; impl en `seneschal-extras` |
-| Factoría del cliente secundario | `seneschal-core/src/llm/provider.rs::create_deep_worker_provider` | Mismo estilo que `create_provider` |
-| Wiring | `src/main.rs` (bloque `Deep Worker`) | Registros MCP/agentes/plugins → pool del worker |
-| Delegación awaitable | `crates/seneschal-extras/src/run_agent.rs::run_await` | Núcleos `acp_task_core`, `opencode_prompt_core`, `hermes_prompt_core` compartidos con la ruta de voz |
+| Engine (loop, lifecycle, routing, cancel) | `crates/seneschal-worker/src/engine.rs` | `DeepWorkerEngine` |
+| Task registry | `crates/seneschal-worker/src/task.rs` | Typed states + bounded history |
+| Foreground control | `crates/seneschal-worker/src/task_control.rs` | `deep_task_control` |
+| Context contract | `crates/seneschal-worker/src/context.rs` | `TaskContextProvider` + snapshot |
+| Voice → concierge | `crates/seneschal-worker/src/run_deep_task.rs` | Background tool |
+| Concierge → specialist | `crates/seneschal-worker/src/agent_delegate.rs` | Awaitable `run_agent` |
+| Specialist catalogue | `crates/seneschal-extras/src/deep_worker_bridge.rs` | Add/replace/remove agents |
+| Context provider | `src/worker_context.rs` | Canonical files + live `LlmSession` |
+| Awaitable transports | `crates/seneschal-extras/src/run_agent.rs::run_await` | Serialized per specialist |
+| Secondary LLM client | `seneschal-core/src/llm/provider.rs::create_deep_worker_provider` | Own endpoint/model/sampling |
 
-### Flujo de una tarea
+## Task flow
 
-1. El modelo de voz decide (sin router intermedio) y llama
-   `run_deep_task(task)`. La rama background de `llm_task` emite el ack
-   ("estoy en ello"), arranca el sonido de proceso y persiste el intercambio
-   **abreviado** (anti-#221).
-2. El worker ejecuta en background: plan (thinking, sin tools) → loop de
-   tools → respuesta final sintetizada para voz.
-3. El resultado llega como `ProactiveEvent::AgentResult` (sin
-   `tool_call_id`) → `AnnouncementWindow` → **una sola locución** (anti-#218).
-   El historial del habla nunca ve el tool-calling del worker.
-4. La tarea es **detached**: ni el barge-in ni ninguna otra interacción de
-   voz la cancelan — igual que los subagentes externos, el worker sigue
-   trabajando mientras el usuario habla de otra cosa. Unidades concurrentes
-   coexisten. Las únicas cancelaciones son: el comando inline `cancel`
-   (`run_deep_task {"task":"cancel"}`), el timeout de la tarea, y el apagado
-   del proceso.
+1. The voice model calls `run_deep_task(task)`. The pipeline emits the
+   acknowledgement, starts the processing sound and persists the **abbreviated**
+   delegation exchange (anti-#221).
+2. `TaskRegistry` records the task synchronously before the future is spawned.
+3. At task start the engine captures a `TaskContextSnapshot`:
+   - canonical `USER_PROFILE.md`, `INMUTABLE_RULES.md`, `MEMORIES.md`;
+   - conversation summary and the last bounded user/assistant turns;
+   - preferred language and the original task.
+4. The concierge loops over its native pool and, when needed, performs one
+   awaitable `run_agent(agent, task)` handoff. The selected route is recorded in
+   the task registry and emitted as `RouteSelected` progress.
+5. The specialist result returns to the concierge, which produces the final
+   voice-facing summary.
+6. A successful result becomes one `ProactiveEvent::AgentResult` without
+   `tool_call_id` → `AnnouncementWindow` → one spoken announcement. Worker
+   tool-calling never enters the voice history.
 
-### Thinking modes
+## Task lifecycle
 
-- **`external`** (default): dos inferencias — paso 1 sin tools con thinking
-  (plan), paso 2 loop de tools sin thinking siguiendo el plan. Rodea la
-  restricción de `client.rs` (los kwargs de thinking NO se envían junto a
-  tools por el conflicto Jinja de las cuantizaciones mlx). Cero riesgo.
-- **`inline`**: una sola pasada enviando `chat_template_kwargs` junto a
-  tools (flag `RequestOptions::thinking_with_tools`). **Opt-in**: solo
-  backends verificados (vLLM con `--enable-reasoning --reasoning-parser`).
-  Verificar en tesla (`:8006`) antes de habilitar.
+`TaskState` is explicit:
 
-- Servidores con reasoning parser (SGLang `:8005`, vLLM con
-  `--reasoning-parser`): el thinking llega por `delta.reasoning_content` con
-  `content` vacío. `client.rs` lo expone como `StreamToken::Reasoning`; el
-  plan step lo usa como plan cuando `content` viene vacío. La voz y el loop
-  de tools IGNORAN estos tokens (nunca se locutan).
-- **Estilo de flag** (`DEEP_WORKER_THINKING_STYLE`, mismo valor aplica a la
-  voz con `LLM_THINKING_STYLE`): `kwargs` (default histórico,
-  `chat_template_kwargs.enable_thinking`; vLLM/SGLang/llama.cpp), `effort`
-  (`reasoning_effort: "high"`; o-series/gpt-5 — nunca envía flag de disable),
-  `ollama` (`think: true|false`), `none` (el servidor manda; thinking inline
-  en `content`, lo strippea el ThinkFilter). `auto` (default) resuelve por
-  nombre de modelo: `o1/o3/o4*` o `gpt-5*` → `effort`; `modelo:tag` →
-  `ollama`; `deepseek-r1*` → `none`; resto → `kwargs`. Un estilo explícito
-  siempre gana a la heurística.
+`Queued → RunningNative → AwaitingSpecialist → RunningNative → Completed`
 
-**Política recomendada** (voz rápida, worker profundo, mismo servidor):
-voz con `LLM_THINKING=false` + `LLM_THINKING_WITH_TOOLS=true` — el flag de
-disable se envía SIEMPRE (también junto a tools), anulando un servidor cuyo
-default es thinking ON. Worker con `DEEP_WORKER_THINKING=true` +
-`DEEP_WORKER_THINKING_MODE=inline` — thinking ON en todas las pasadas; en
-servidores con reasoning parser el thinking llega por canal aparte y el
-loop lo ignora, así que no contamina la salida.
+plus terminal `Failed`, `Cancelled` and `TimedOut`.
 
-### Pool de tools del worker
+- `status(task_id?)` reports active and recently finished tasks, route and age.
+- `cancel(task_id)` cancels **only** that task.
+- `cancel` requires an id; `task_id = "all"` is the explicit way to cancel every
+  active task. An omitted id is rejected so a vague voice command cannot wipe
+  unrelated work.
+- Cancellation is confirmed by the foreground control tool; the worker does not
+  queue a second spoken result for a cancelled task.
+- Timeout fires the task token before returning, so a spawned specialist
+  delegation observes cancellation instead of becoming an orphan.
+- A dispatched task remains detached from barge-in. Only explicit control,
+  timeout and process exit cancel it.
+- Task history is bounded (32 finished tasks); active work is never evicted.
 
-Con `DEEP_WORKER_ENABLED=1` estas tools cargan en el pool del worker (el
-modelo de voz NO las ve):
+## Routing and handoff
 
-- **MCP**: todos los servidores `[[mcp_servers]]`/`MCPS`.
-- **Agentes externos**: `run_{agent}` se convierte en la tool anidada
-  `run_agent(agent, task)` (mismos handles/sesiones ACP).
-- **Ficheros**: `read_file`, `write_file`, `list_dir`.
-- **Shell**: `run_shell` (solo con `SHELL_ENABLED=1`).
-- **Pantalla**: `take_screenshot` (visión contra el endpoint del worker).
-- **Búsqueda**: `quick_search` y `deep_research`.
-- **Plugins**: sus secciones de prompt van al system prompt del worker; sus
-  servidores MCP y agentes también cargan en el pool.
+The router is a policy inside the concierge, not a second LLM. The specialist
+catalogue comes from base `[[agents]]`/`AGENTS` plus agents contributed by
+plugins; activation replaces duplicates and deactivation removes them.
 
-### Observabilidad
+Rules:
 
-- Progreso (plan, tool X, done) como filas de agente `deep_worker` en TUI y
-  Control (canal `SessionEvent` reutilizado, sin variantes nuevas).
-- Comandos inline desde voz: `run_deep_task {"task": "status"}` /
-  `{"task": "cancel"}`.
+- The specialist pool exposes **only** `run_agent(agent, task, context?)`.
+  Individual `run_{agent}` tools are never registered in the concierge pool:
+  those are fire-and-forget and would return an ack instead of the specialist
+  result. `context` carries only the minimum data needed by the specialist;
+  native personal context is not dumped wholesale.
+- The handoff is awaitable and serialized per specialist because ACP sessions,
+  remote sessions and Hermes run ids cannot safely share parallel turns.
+- The task's cancellation token is used for the handoff. The engine never calls
+  the transport-wide cancel token, which would poison later tasks.
+- In an awaitable handoff, remote milestone narration is suppressed: status and
+  synthesis belong to the concierge, not to the external harness.
+- If no specialist fits or none is configured, the concierge uses its native
+  tools and explains any real limitation.
+- If a specialist accepted the work and later failed/timed out, the concierge
+  reports failure or uncertainty. It does not blindly re-run the task elsewhere,
+  because that could duplicate side effects.
 
-## Configuración
+## Native pool
 
-Claves planas `deep_worker_*` (estilo `classifier_fallback_*`) en
-`seneschal.pro.toml` / `seneschal.dev.toml` + overrides `DEEP_WORKER_*`.
-Tabla completa de variables: [`env-vars.md`](env-vars.md).
+With `DEEP_WORKER_ENABLED=1`, the concierge pool contains:
+
+- `quick_search` when a search provider is configured.
+- `read_file` and `list_dir`.
+- `apple_events` for calendar/reminders when `APPLE_EVENTS_ENABLED=1`.
+- `recover_historical_context` once the database exists (read-only FTS).
+- `run_agent` when at least one specialist is registered.
+- Internal task-control entry points (voice gets `deep_task_control`).
+
+Deliberately **not** in the native pool:
+
+- `write_file`, `run_shell`, `take_screenshot`, `deep_research`.
+- Individual `run_{agent}` tools.
+- All-purpose MCP servers.
+- Plugin skills/prompts and their MCP servers.
+
+Specialist-specific capabilities belong to the harness that owns them. Plugin
+agents still appear in the catalogue through `run_agent`.
+
+## Thinking modes
+
+- **`external`** (default): a plan step with no tools and thinking enabled, then
+  the tool loop without thinking. Avoids the Jinja thinking/tools conflict.
+- **`inline`**: one loop sending `chat_template_kwargs` alongside tools. It is
+  opt-in and requires a verified backend (vLLM with
+  `--enable-reasoning --reasoning-parser`).
+
+Reasoning-parser servers deliver thinking on `delta.reasoning_content`; the
+engine exposes it as `StreamToken::Reasoning` and uses it for the plan when
+`content` is empty. Reasoning is progress, never spoken.
+
+Thinking flag styles (`DEEP_WORKER_THINKING_STYLE`, same values as
+`LLM_THINKING_STYLE`): `kwargs`, `effort`, `ollama`, `none`, `auto`.
+
+Recommended policy: speech with thinking off; concierge with
+`DEEP_WORKER_THINKING=true` and a mode verified on the host.
+
+## Observability
+
+- `deep_worker` TUI/Control rows via the existing `SessionEvent` channel.
+- Events: task started, thinking/plan, tool calls/results, `RouteSelected`,
+  done/failed/cancelled/timed-out.
+- `deep_task_control` returns an immediate foreground answer for voice.
+- Task status is authoritative in `TaskRegistry`, not inferred from error
+  message prefixes.
+
+## Configuration
+
+Flat `deep_worker_*` keys plus `DEEP_WORKER_*` overrides. See
+[`env-vars.md`](env-vars.md) for the complete table.
 
 ```toml
 deep_worker_enabled = true
-deep_worker_url = "http://127.0.0.1:8006"   # vLLM con reasoning-parser
+deep_worker_url = "http://127.0.0.1:8006"
 deep_worker_model = "qwen3-dense"
 deep_worker_thinking = true
 deep_worker_thinking_mode = "external"
@@ -118,29 +176,35 @@ deep_worker_max_tokens = 2048
 deep_worker_temperature = 0.6
 deep_worker_max_iterations = 10
 deep_worker_timeout_ms = 300000
-deep_worker_vision_enabled = true           # requiere modelo multimodal
+deep_worker_vision_enabled = false   # routes EYES to the worker endpoint; does not add take_screenshot
 ```
 
-Validación: `DEEP_WORKER_URL` y `DEEP_WORKER_MODEL` son obligatorios cuando
-`DEEP_WORKER_ENABLED=1`; `DEEP_WORKER_THINKING_MODE` debe ser
-`external`|`inline` (siempre).
+`DEEP_WORKER_URL` and `DEEP_WORKER_MODEL` are required when enabled;
+`DEEP_WORKER_THINKING_MODE` must be `external` or `inline`.
 
-## Contratos de regresión cero
+## Zero-regression contracts
 
-- `DEEP_WORKER_ENABLED=0` (default): wiring idéntico al previo — MCP,
-  agentes y plugins en el registro de voz, visión contra el LLM de voz,
-  sin `run_deep_task`. Criterio 1 de la issue.
-- Modos `acp`/`cli`/`remote`/`visible` intactos: los núcleos de delegación
-  se compartieron, no se duplicaron (`run_agent.rs`).
-- Los resultados del worker nunca persisten como tool exchanges del habla
-  (rutan por `tool_call_id: None` → announcement).
+- `DEEP_WORKER_ENABLED=0` (default): legacy wiring is unchanged — MCP, agents
+  and plugin tools in the voice registry, vision against the speech LLM, no
+  `run_deep_task` or `deep_task_control`.
+- ACP/CLI/remote/visible/Herdr modes keep their existing voice paths; only the
+  awaitable handoff adds the delegation lock and per-task cancellation.
+- Worker results never persist as voice tool exchanges.
+- Barge-in never cancels a dispatched task; a pending launch is still skipped
+  by the background branch.
+- The concierge history contains only the abbreviated delegation exchange,
+  never worker internals or specialist tool calls.
 
 ## Tests
 
-- Unit: `crates/seneschal-worker` (motor con `MockProvider`: external
-  2-pasos, inline kwargs, última iteración sin tools, timeout, cancel,
-  barge-in, delegate), `config.rs` (defaults/env/validación), `client.rs`
-  (payload thinking+tools), `tools-core` (write_file/list_dir),
-  `deep_worker_bridge` (delegate).
+- Unit in `seneschal-worker`: task states/cancel/timeout, context rendering,
+  routing, foreground control, engine loop, thinking modes, delegate.
+- Unit in `seneschal-extras`: catalogue add/replace/remove, awaitable
+  delegation, relay diagnostics.
+- Context provider unit in `src/worker_context.rs`.
 - E2E wiremock: `e2e_deep_worker_delegation_flow`,
-  `e2e_deep_worker_disabled_is_transparent` (`cargo test e2e -- --ignored`).
+  `e2e_deep_worker_survives_barge_in`,
+  `e2e_deep_worker_disabled_is_transparent`,
+  `e2e_deep_task_control_is_foreground`.
+- `make qa` covers formatting, clippy, workspace tests, feature tests, e2e,
+  build and (full mode) audits/coverage.

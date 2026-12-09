@@ -138,6 +138,10 @@ pub struct RunAgentTool {
     agent_timeout: std::time::Duration,
     /// Directory for visible session log files.
     session_dir: String,
+    /// Serializes awaitable handoffs for this specialist. Shared ACP/HTTP
+    /// sessions and Hermes' per-transport run id cannot safely serve parallel
+    /// handoffs; queued handoffs remain cancellable while waiting.
+    delegation_lock: tokio::sync::Mutex<()>,
     tool_name: OnceLock<&'static str>,
     /// Resolved tool description (config.description or built-in fallback).
     tool_description: String,
@@ -175,6 +179,7 @@ impl RunAgentTool {
             herdr_manager: None,
             agent_timeout: std::time::Duration::from_secs(300),
             session_dir: "/tmp/seneschal_sessions".to_string(),
+            delegation_lock: tokio::sync::Mutex::new(()),
             tool_name: OnceLock::new(),
             tool_description,
             task_description,
@@ -307,12 +312,16 @@ impl RunAgentTool {
             None => return "Error: Remote transport not configured.".to_string(),
         };
         let query = build_agent_query(&task, &self.config.prompt);
-        let proactive_tx = self.proactive_tx.clone();
+        // Remote milestone narration is a voice-path feature. In an awaitable
+        // handoff the concierge owns status and synthesis; sending milestones
+        // straight to ProactiveEvent would let the specialist bypass it.
+        let (milestone_tx, milestone_rx) = mpsc::channel::<ProactiveEvent>(1);
+        drop(milestone_rx);
         let agent_name = self.config.name.clone();
         if transport.is_hermes() {
-            hermes_prompt_core(transport, query, cancel, proactive_tx, agent_name).await
+            hermes_prompt_core(transport, query, cancel, milestone_tx, agent_name).await
         } else {
-            opencode_prompt_core(transport, query, cancel, proactive_tx, agent_name).await
+            opencode_prompt_core(transport, query, cancel, milestone_tx, agent_name).await
         }
     }
 
@@ -470,6 +479,15 @@ impl RunAgentTool {
     /// runs the delegation to completion and returns the final result, so
     /// the worker loop can keep reasoning over it.
     pub async fn run_await(&self, task: String, cancel: CancellationToken) -> String {
+        // Wait for the specialist's turn without making cancellation wait for
+        // the lock: a queued handoff aborts immediately when the parent task is
+        // cancelled.
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return "[Tarea cancelada.]".to_string(),
+            guard = self.delegation_lock.lock() => guard,
+        };
+
         match self.config.mode.as_str() {
             "remote" => self.run_remote_await(task, cancel).await,
             "acp" => self.run_acp_await(task, cancel).await,
@@ -830,19 +848,10 @@ async fn opencode_prompt_core(
     // ── Subscribe to SSE events for milestone narration ────────────────
     let (mut milestone_rx, sse_cancel) = transport.subscribe_events(&session.session_id);
 
-    // ── Deep worker cancellation watcher: map the task token to the
-    // transport's own cancellation token (issue #236).
-    {
-        let transport = Arc::clone(&transport);
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            cancel.cancelled().await;
-            transport.cancel();
-        });
-    }
-
     // ── Submit prompt (runs in parallel with SSE subscriber) ──────────
-    let submit_cancel = transport.cancellation_token();
+    // Use the task's own token. Calling transport.cancel() here cancelled the
+    // shared root token and poisoned every later handoff on this transport.
+    let submit_cancel = cancel.clone();
     let submit_handle = tokio::spawn({
         let transport = Arc::clone(&transport);
         let session_id = session.session_id.clone();
@@ -898,19 +907,10 @@ async fn hermes_prompt_core(
     agent_name: String,
 ) -> String {
     // ── Submit prompt creates a new run ─────────────────────────────
-    let submit_cancel = transport.cancellation_token();
+    // As above: cancellation is per handoff, never a shared transport-wide
+    // cancel that would also stop unrelated specialists/runs.
+    let submit_cancel = cancel.clone();
     let submit_transport: Arc<HttpAgentTransport> = Arc::clone(&transport);
-
-    // ── Deep worker cancellation watcher: map the task token to the
-    // transport's own cancellation token (issue #236).
-    {
-        let transport = Arc::clone(&transport);
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            cancel.cancelled().await;
-            transport.cancel();
-        });
-    }
 
     let submit_handle = tokio::spawn(async move {
         // For Hermes we pass an empty session_id — the run is created

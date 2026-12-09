@@ -2,9 +2,8 @@
 //! thinking-capable LLM endpoint.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -14,6 +13,12 @@ use seneschal_common::config::Config;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::tools::ToolRegistry;
 use seneschal_core::llm::{LlmProvider, RequestOptions, StreamToken};
+
+use crate::context::{
+    ContextProviderSlot, TaskContextProvider, TaskContextSnapshot, render_system_context,
+    render_task_message,
+};
+use crate::task::{CancelResult, TaskOutcome, TaskRegistry, TaskState, format_cancel_result};
 
 /// How the worker's thinking coexists with tool definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,20 +91,25 @@ pub enum WorkerEvent {
         task_id: String,
         text: String,
     },
+    /// The concierge selected an external specialist.
+    RouteSelected {
+        task_id: String,
+        specialist: String,
+    },
     Done {
+        task_id: String,
+    },
+    Cancelled {
         task_id: String,
     },
     Failed {
         task_id: String,
         message: String,
     },
-}
-
-/// Bookkeeping for an in-flight worker task.
-struct WorkerTask {
-    cancel: CancellationToken,
-    task_text: String,
-    created_at: Instant,
+    TimedOut {
+        task_id: String,
+        message: String,
+    },
 }
 
 /// The native deep worker (issue #236).
@@ -115,10 +125,14 @@ pub struct DeepWorkerEngine {
     proactive_tx: mpsc::Sender<ProactiveEvent>,
     event_tx: mpsc::Sender<WorkerEvent>,
     params: DeepWorkerParams,
-    /// Extra prompt sections (external agents section, plugin sections) —
-    /// set/updated by the binary after wiring, read at task start.
+    /// Specialist catalogue section. Set/updated by the binary after wiring and
+    /// read at task start.
     extra_sections: Mutex<String>,
-    tasks: Arc<DashMap<String, WorkerTask>>,
+    /// Optional provider for personal context and recent conversation. The
+    /// binary installs it after the context stores and voice session exist.
+    context_provider: ContextProviderSlot,
+    /// In-flight plus recently finished task records.
+    tasks: TaskRegistry,
 }
 
 impl DeepWorkerEngine {
@@ -139,127 +153,161 @@ impl DeepWorkerEngine {
             event_tx,
             params,
             extra_sections: Mutex::new(String::new()),
-            tasks: Arc::new(DashMap::new()),
+            context_provider: Mutex::new(None),
+            tasks: TaskRegistry::new(),
         });
         (engine, event_rx)
     }
 
-    /// Append extra prompt sections (agents section, plugin sections).
+    /// Append extra prompt sections (specialist catalogue).
     pub fn set_extra_sections(&self, sections: String) {
         *self.extra_sections.lock().unwrap() = sections;
     }
 
-    /// Number of currently running tasks.
+    /// Install the per-task context provider after personal context and the
+    /// voice session have been initialized by the binary.
+    pub fn set_context_provider(&self, provider: Arc<dyn TaskContextProvider>) {
+        *self.context_provider.lock().unwrap() = Some(provider);
+    }
+
+    /// Clear the context provider (tests/shutdown).
+    #[allow(dead_code)]
+    pub fn clear_context_provider(&self) {
+        *self.context_provider.lock().unwrap() = None;
+    }
+
+    /// Number of tasks that can still produce work.
     pub fn active_count(&self) -> usize {
-        self.tasks.len()
+        self.tasks.active_count()
     }
 
     /// Cancel every running task. Returns how many were cancelled.
     pub fn cancel_all(&self) -> usize {
-        let mut n = 0;
-        for entry in self.tasks.iter() {
-            entry.value().cancel.cancel();
-            n += 1;
-        }
-        n
+        self.tasks.cancel_all()
     }
 
-    /// Human-readable status for the inline `status` command.
-    pub fn status(&self) -> String {
-        let entries: Vec<(String, String, u64)> = self
-            .tasks
-            .iter()
-            .map(|e| {
-                (
-                    e.key().clone(),
-                    e.value().task_text.clone(),
-                    e.value().created_at.elapsed().as_secs(),
-                )
-            })
-            .collect();
-        if entries.is_empty() {
-            "[El deep worker no tiene ninguna tarea activa.]".to_string()
+    /// Cancel every active task and format the confirmation for voice.
+    pub fn cancel_active(&self) -> String {
+        let cancelled = self.cancel_all();
+        if cancelled == 0 {
+            "[El conserje no tiene ninguna tarea activa que cancelar.]".to_string()
         } else {
-            let lines: Vec<String> = entries
-                .iter()
-                .map(|(id, text, secs)| {
-                    let short: String = text.chars().take(60).collect();
-                    format!("- {id} ({secs}s): {short}")
-                })
-                .collect();
-            format!(
-                "[El deep worker tiene {} tarea(s) activa(s):\n{}]",
-                entries.len(),
-                lines.join("\n")
-            )
+            format!("[Canceladas {cancelled} tarea(s) del conserje.]")
         }
+    }
+
+    /// Cancel one task by id.
+    pub fn cancel_task(&self, task_id: &str) -> String {
+        let result: CancelResult = self.tasks.cancel(task_id);
+        format_cancel_result(task_id, result)
+    }
+
+    /// Human-readable task status, optionally scoped to one id.
+    pub fn status(&self, task_id: Option<&str>) -> String {
+        self.tasks.status(task_id)
     }
 
     /// Launch a task in the background. Returns the task id immediately.
+    ///
+    /// The task is inserted into the registry synchronously, before the future
+    /// is spawned, so an immediate `status`/`cancel` can always find it.
     pub fn spawn_task(self: &Arc<Self>, task: String) -> String {
         let task_id = Uuid::new_v4().to_string();
+        let cancel = self.tasks.insert(task_id.clone(), task.clone());
         let engine = Arc::clone(self);
         let spawned_task_id = task_id.clone();
         tokio::spawn(async move {
-            engine.run_task(spawned_task_id, task).await;
+            engine.run_task(spawned_task_id, task, cancel).await;
         });
         task_id
     }
 
-    async fn run_task(&self, task_id: String, task: String) {
-        let cancel = CancellationToken::new();
-        self.tasks.insert(
-            task_id.clone(),
-            WorkerTask {
-                cancel: cancel.clone(),
-                task_text: task.clone(),
-                created_at: Instant::now(),
-            },
-        );
+    async fn run_task(&self, task_id: String, task: String, cancel: CancellationToken) {
+        if cancel.is_cancelled() {
+            self.emit(WorkerEvent::Cancelled {
+                task_id: task_id.clone(),
+            });
+            return;
+        }
+
+        self.tasks.set_state(&task_id, TaskState::RunningNative);
         self.emit(WorkerEvent::TaskStarted {
             task_id: task_id.clone(),
             task_text: task.clone(),
         });
         info!(target: "deep_worker", "task started (id={task_id}): {task}");
 
-        // Cancellation semantics (this worker replaces the external
-        // sub-agents, so it must match them 1:1): a delegated task is
-        // DETACHED from the conversation. Barge-in / new user speech does
-        // NOT cancel it — RunAgentTool tasks keep running across chat
-        // turns. The only cancellations are the explicit `cancel` inline
-        // command (cancel_all), the task timeout below, and process exit.
-
+        // Cancellation semantics: a dispatched task is detached from the
+        // conversation (barge-in does not cancel it). The explicit control
+        // tool, the task timeout and process exit are the only cancel sources.
         let loop_cancel = cancel.child_token();
-        let result = match tokio::time::timeout(
+        let outcome = match tokio::time::timeout(
             self.params.timeout,
-            self.run_loop(&task_id, &task, loop_cancel),
+            self.run_loop(&task_id, &task, loop_cancel.clone()),
         )
         .await
         {
-            Ok(text) => text,
+            Ok(outcome) => outcome,
             Err(_) => {
-                warn!(target: "deep_worker", "task timed out (id={task_id})");
-                format!(
-                    "Deep worker timeout: la tarea excedió el límite de {}s.",
-                    self.params.timeout.as_secs()
-                )
+                // The timeout future was dropped above. Fire BOTH tokens so a
+                // nested specialist spawned by RunAgentNestedTool observes the
+                // timeout instead of outliving the native task.
+                cancel.cancel();
+                loop_cancel.cancel();
+                if !self.tasks.mark_timed_out(&task_id) {
+                    // An explicit cancel won the race: do not report a timeout
+                    // for a task the user already cancelled.
+                    TaskOutcome::cancelled()
+                } else {
+                    warn!(target: "deep_worker", "task timed out (id={task_id})");
+                    let message = format!(
+                        "Deep worker timeout: la tarea excedió el límite de {}s.",
+                        self.params.timeout.as_secs()
+                    );
+                    self.emit(WorkerEvent::TimedOut {
+                        task_id: task_id.clone(),
+                        message: message.clone(),
+                    });
+                    TaskOutcome::timed_out(message)
+                }
             }
         };
 
-        self.tasks.remove(&task_id);
-        let failed = result.starts_with("Deep worker");
-        if failed {
-            self.emit(WorkerEvent::Failed {
-                task_id: task_id.clone(),
-                message: result.clone(),
-            });
-        } else {
-            self.emit(WorkerEvent::Done {
-                task_id: task_id.clone(),
-            });
+        self.tasks.finish(&task_id, outcome.clone());
+        // Re-read the registry state: an explicit cancel can win while the loop
+        // is finishing, and it must suppress the late result announcement.
+        let terminal_state = self.tasks.state(&task_id).unwrap_or(outcome.state);
+        match terminal_state {
+            TaskState::Cancelled => {
+                self.emit(WorkerEvent::Cancelled {
+                    task_id: task_id.clone(),
+                });
+                // A cancellation confirmation was already returned by the
+                // foreground control tool; do not announce a second result.
+                info!(target: "deep_worker", "task cancelled (id={task_id})");
+                return;
+            }
+            TaskState::TimedOut => {
+                // TimedOut event was already emitted in the timeout branch.
+            }
+            TaskState::Failed => {
+                self.emit(WorkerEvent::Failed {
+                    task_id: task_id.clone(),
+                    message: outcome.text.clone(),
+                });
+            }
+            _ => {
+                self.emit(WorkerEvent::Done {
+                    task_id: task_id.clone(),
+                });
+            }
         }
 
-        info!(target: "deep_worker", "task complete (id={task_id}, {} chars)", result.len());
+        info!(
+            target: "deep_worker",
+            "task complete (id={task_id}, state={terminal_state:?}, {} chars)",
+            outcome.text.len()
+        );
         // tool_call_id=None → the main loop queues a single announcement
         // (anti-#218) and never persists this into the voice history
         // (anti-#221: the bg_ route already stored the abbreviated exchange).
@@ -267,7 +315,7 @@ impl DeepWorkerEngine {
             .proactive_tx
             .send(ProactiveEvent::AgentResult {
                 task: task.clone(),
-                result,
+                result: outcome.text,
                 tool_call_id: None,
                 correlation_id: task_id.clone(),
             })
@@ -287,13 +335,27 @@ impl DeepWorkerEngine {
         }
     }
 
-    /// The tool-calling loop. Returns the final answer text, a
-    /// "[Tarea cancelada.]" marker, or a "Deep worker …" error string.
-    async fn run_loop(&self, task_id: &str, task: &str, cancel: CancellationToken) -> String {
-        let system = serde_json::json!({"role": "system", "content": self.effective_prompt()});
+    async fn context_snapshot(&self, task: &str) -> TaskContextSnapshot {
+        // Clone the Arc and drop the mutex guard before awaiting the provider.
+        let provider = self.context_provider.lock().unwrap().clone();
+        match provider {
+            Some(provider) => provider.snapshot(task).await,
+            None => TaskContextSnapshot::default(),
+        }
+    }
+
+    /// The tool-calling loop. Returns a typed terminal outcome; status and
+    /// error classification no longer depend on textual prefixes.
+    async fn run_loop(&self, task_id: &str, task: &str, cancel: CancellationToken) -> TaskOutcome {
+        let context = self.context_snapshot(task).await;
+        let has_specialists = !self.extra_sections.lock().unwrap().trim().is_empty();
+        let system_content =
+            render_system_context(&self.effective_prompt(), &context, has_specialists);
+        let task_message = render_task_message(task, &context);
+        let system = serde_json::json!({"role": "system", "content": system_content});
         let mut messages = vec![
             system.clone(),
-            serde_json::json!({"role": "user", "content": task}),
+            serde_json::json!({"role": "user", "content": task_message.clone()}),
         ];
 
         // External thinking: plan first (one-shot, no tools, thinking on),
@@ -301,7 +363,7 @@ impl DeepWorkerEngine {
         // rides around the thinking/tools Jinja conflict entirely.
         if self.params.thinking
             && self.params.thinking_mode == ThinkingMode::External
-            && let Some(plan) = self.plan_step(&system, task, &cancel).await
+            && let Some(plan) = self.plan_step(&system, &task_message, &cancel).await
             && !plan.is_empty()
         {
             self.emit(WorkerEvent::Thinking {
@@ -319,7 +381,7 @@ impl DeepWorkerEngine {
 
         for iter in 0..max {
             if cancel.is_cancelled() {
-                return "[Tarea cancelada.]".to_string();
+                return TaskOutcome::cancelled();
             }
 
             // Last iteration: no tools so the model must produce a final answer.
@@ -341,9 +403,9 @@ impl DeepWorkerEngine {
                 match self.provider.stream(&messages, &tools_this, options).await {
                     Ok(r) => r,
                     Err(e) => {
-                        return format!(
+                        return TaskOutcome::failed(format!(
                             "Deep worker error: no se pudo conectar con el LLM del worker: {e}"
-                        );
+                        ));
                     }
                 };
 
@@ -372,13 +434,13 @@ impl DeepWorkerEngine {
 
             if cancelled {
                 stream_handle.abort();
-                return "[Tarea cancelada.]".to_string();
+                return TaskOutcome::cancelled();
             }
 
             if tool_calls.is_empty() {
                 let text = llm_text.trim().to_string();
                 if !text.is_empty() {
-                    return text;
+                    return TaskOutcome::completed(text);
                 }
                 // Empty answer without a tool call: keep looping (the model
                 // returned nothing); the forced final iteration exits below.
@@ -395,16 +457,35 @@ impl DeepWorkerEngine {
                     task_id: task_id.to_string(),
                     tool_name: name.clone(),
                 });
+
+                // Record the routing decision as soon as the concierge calls
+                // the single awaitable specialist door.
+                if name == "run_agent"
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(args)
+                    && let Some(specialist) = value["agent"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.tasks.set_route(task_id, specialist);
+                    self.tasks.set_state(task_id, TaskState::AwaitingSpecialist);
+                    self.emit(WorkerEvent::RouteSelected {
+                        task_id: task_id.to_string(),
+                        specialist: specialist.to_string(),
+                    });
+                }
+
                 let tool = self.tools.lock().unwrap().get_tool_arc(name);
                 let result = match tool {
                     Some(t) => {
                         tokio::select! {
-                            _ = cancel.cancelled() => return "[Tarea cancelada.]".to_string(),
+                            _ = cancel.cancelled() => return TaskOutcome::cancelled(),
                             r = t.run_with_cancel(args, cancel.clone()) => r,
                         }
                     }
                     None => format!("Unknown tool: {name}"),
                 };
+                self.tasks.set_state(task_id, TaskState::RunningNative);
                 self.emit(WorkerEvent::ToolResult {
                     task_id: task_id.to_string(),
                     tool_name: name.clone(),
@@ -444,7 +525,9 @@ impl DeepWorkerEngine {
             }
         }
 
-        format!("Deep worker error: el bucle terminó sin respuesta final tras {max} iteraciones.")
+        TaskOutcome::failed(format!(
+            "Deep worker error: el bucle terminó sin respuesta final tras {max} iteraciones."
+        ))
     }
 
     /// External-thinking plan step: one-shot, no tools, thinking on.
@@ -508,6 +591,7 @@ mod tests {
     use seneschal_core::llm::LlmProvider;
 
     use super::*;
+    use crate::RunAgentNestedTool;
     use crate::tests_support::{HangingTool, MockProvider, MockResponse, NoopTool, SlowTool};
 
     fn params(thinking: bool, mode: ThinkingMode, max_iterations: usize) -> DeepWorkerParams {
@@ -753,10 +837,48 @@ mod tests {
         let n = engine.cancel_all();
         assert_eq!(n, 1);
 
-        let (_, result, corr) = next_result(&mut rx).await;
-        assert_eq!(result, "[Tarea cancelada.]");
-        assert_eq!(corr, id);
+        // Cancellation is confirmed by the foreground control tool; the worker
+        // must not enqueue a second result announcement.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "cancelled tasks must not announce a result"
+        );
         assert_eq!(engine.active_count(), 0, "task must be cleaned up");
+        assert_eq!(engine.tasks.state(&id), Some(TaskState::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn timeout_cancels_spawned_specialist_work() {
+        let mock = MockProvider::new(vec![MockResponse::ToolCall {
+            name: "run_agent".to_string(),
+            args: r#"{"agent":"opencode","task":"tarea larga"}"#.to_string(),
+        }]);
+        let delegate = Arc::new(crate::tests_support::RecordingDelegate::hanging());
+        let delegate_dyn: Arc<dyn crate::AgentDelegate> = delegate.clone();
+        let mut registry = ToolRegistry::new();
+        registry.register(RunAgentNestedTool::new(delegate_dyn));
+        let mut p = params(false, ThinkingMode::External, 5);
+        p.timeout = Duration::from_millis(150);
+        let (engine, mut rx, _) = build(mock, registry, p);
+
+        engine.spawn_task("delegación con timeout".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert!(result.starts_with("Deep worker timeout"), "{result:?}");
+
+        // RunAgentNestedTool spawns the delegate; the engine's timeout must
+        // cancel that child work rather than leaving it orphaned.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !delegate.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            delegate.cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "spawned specialist never observed the task timeout"
+        );
     }
 
     #[tokio::test]
@@ -818,7 +940,75 @@ mod tests {
         let (_, result, corr) = next_result(&mut rx).await;
         assert_eq!(result, "resultado tras la tool");
         assert_eq!(corr, id);
-        assert!(engine.status().contains("ninguna tarea activa"));
+        assert!(engine.status(None).contains("ninguna tarea activa"));
+    }
+
+    struct FixedContextProvider;
+
+    #[async_trait::async_trait]
+    impl TaskContextProvider for FixedContextProvider {
+        async fn snapshot(&self, _task: &str) -> TaskContextSnapshot {
+            TaskContextSnapshot {
+                personal_context: "[USER PROFILE]\nname: Daniel".to_string(),
+                conversation_context: "user: hola\nassistant: hola".to_string(),
+                language: Some("es".to_string()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_snapshot_reaches_system_and_task_message() {
+        let mock = MockProvider::new(vec![MockResponse::text("final")]);
+        let (engine, mut rx, provider) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 3),
+        );
+        engine.set_context_provider(Arc::new(FixedContextProvider));
+
+        engine.spawn_task("revisa la agenda".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "final");
+
+        let msgs = provider.last_messages.lock().unwrap();
+        assert!(
+            msgs[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[USER PROFILE]")
+        );
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[CONTEXTO DE CONVERSACIÓN RECIENTE]")
+        );
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[TAREA ACTUAL]")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_agent_records_route() {
+        let mock = MockProvider::new(vec![
+            MockResponse::ToolCall {
+                name: "run_agent".to_string(),
+                args: r#"{"agent":"opencode","task":"arregla los tests"}"#.to_string(),
+            },
+            MockResponse::text("Hecho"),
+        ]);
+        let delegate = Arc::new(crate::tests_support::RecordingDelegate::new());
+        let mut registry = ToolRegistry::new();
+        registry.register(RunAgentNestedTool::new(delegate));
+        let (engine, mut rx, _p) = build(mock, registry, params(false, ThinkingMode::External, 4));
+
+        let id = engine.spawn_task("arregla el repo".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "Hecho");
+        assert_eq!(engine.tasks.route(&id).as_deref(), Some("opencode"));
     }
 
     #[test]

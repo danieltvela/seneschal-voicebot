@@ -97,6 +97,7 @@ Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
 - **Desktop shell**: `desktop/` is an isolated Tauri v2 app that launches the real `seneschal` binary as a sidecar, consumes Control REST/SSE, and manages tiered Settings; see `doc/design/32-desktop-spike.md` and `doc/design/33-desktop-settings.md`
 - **Desktop onboarding**: the first-run wizard owns a durable completion marker, bootstraps a runnable config, and suppresses the startup greeting until the final restart; see `doc/design/36-desktop-onboarding.md`
 - **Desktop packaging**: per-arch signed macOS bundles, Linux AppImage (primary/updatable) + `.deb`, signed updater feeds, and CI/release matrix; packaged desktop pins Control to loopback; see `doc/design/37-desktop-packaging.md`
+- **Native deep worker = concierge**: when `DEEP_WORKER_ENABLED=1`, `seneschal-worker` owns personal context (canonical files + recent conversation), the native read-only pool (`quick_search`, `read_file`, `list_dir`, calendar, historical archive), typed task lifecycle, `status`/`cancel` via the foreground `deep_task_control`, and routing. External harnesses are the workshop: specialists are reachable only through one awaitable `run_agent` handoff and keep their own skills/plugins/MCP. `run_deep_task` remains the sole background door from voice. See `doc/deep-worker.md`
 - **Personal context files**: `SENESCHAL.md`, `USER_PROFILE.md`, `INMUTABLE_RULES.md` and `MEMORIES.md` are the runtime source of truth for the base prompt, `[USER PROFILE]`, `[IMMUTABLE RULES]` and `[MEMORIES]`. Each file is resolved from the working directory first and from the directory containing the config file second (local wins); writes go to the working directory. Legacy SQLite tables are migration/inspection only. See `doc/context-files.md`
 - **Cold Path Memory (S-DREAM)**: L1/L2 consolidation, see `src/dream/`
 
@@ -109,6 +110,7 @@ Detailed reference docs live in `doc/`. Read the relevant file when needed:
 | Topic | File |
 |-------|------|
 | STT/VAD pipeline contract (P1–P6) | [`doc/stt-contract.md`](doc/stt-contract.md) |
+| Native deep worker / concierge and specialist handoff | [`doc/deep-worker.md`](doc/deep-worker.md) |
 | Personal context files (profile, rules, memories) | [`doc/context-files.md`](doc/context-files.md) |
 | Voice pipeline (Pipecat-style refactor) | [`doc/design/39-voice-pipeline-refactor.md`](doc/design/39-voice-pipeline-refactor.md) |
 | Conversational turn policy (logical turns across pauses) | [`doc/design/40-conversational-turn-policy.md`](doc/design/40-conversational-turn-policy.md) |

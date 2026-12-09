@@ -32,13 +32,13 @@ impl Tool for RunDeepTaskTool {
     }
 
     fn description(&self) -> &str {
-        "Delega trabajo pesado al deep worker, un subagente interno con su propio \
-         modelo más potente y herramientas avanzadas (ficheros, pantalla, \
-         búsqueda, agentes externos). ÚSALA para TODO lo que no sea \
-         conversación ni una tool de voz directa: búsqueda o análisis \
-         profundo, visión y pantalla, operaciones con ficheros, tareas \
-         multi-paso, síntesis de información. El resultado llega después \
-         por voz; mientras tanto di brevemente que lo estás procesando."
+        "Delega al conserje una tarea que requiera contexto personal, varios pasos, \
+         lectura de ficheros, calendario, búsqueda o delegación a un especialista \
+         externo (código/repositorio con OpenCode, investigación con Hermes, etc.). \
+         NO la uses para conversación, hora/fecha ni consultas factuales simples que \
+         puedas resolver con quick_search u otra tool de voz directa. El resultado \
+         llega después por voz; mientras tanto di brevemente que lo estás procesando. \
+         Para consultar o cancelar tareas usa deep_task_control, no esta herramienta."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -76,22 +76,8 @@ impl Tool for RunDeepTaskTool {
             return "Error: run_deep_task requiere una descripción de la tarea.".to_string();
         }
 
-        // Inline commands — mirror run_agent's cancel/status precedent.
-        let lower = task.trim().to_lowercase();
-        if lower == "cancel" || lower.starts_with("cancel ") {
-            let n = self.engine.cancel_all();
-            return if n == 0 {
-                "[El deep worker no tiene ninguna tarea en curso para cancelar.]".to_string()
-            } else {
-                format!("[Canceladas {n} tarea(s) del deep worker.]")
-            };
-        }
-        if lower == "status" || lower.starts_with("status ") {
-            return self.engine.status();
-        }
-
         let task_id = self.engine.spawn_task(task);
-        format!("[Tarea delegada al deep worker ({task_id}). El resultado llegará en breve.]")
+        format!("[Tarea delegada al conserje ({task_id}). El resultado llegará en breve.]")
     }
 }
 
@@ -138,30 +124,24 @@ mod tests {
         let engine = engine_with(MockProvider::new(vec![MockResponse::text("ok")]));
         let tool = RunDeepTaskTool::new(engine);
         let result = tool.run(r#"{"task": "analiza el proyecto"}"#).await;
-        assert!(result.contains("deep worker"), "{result:?}");
+        assert!(result.contains("conserje"), "{result:?}");
         // Extract the uuid between parentheses.
         let id = result.split('(').nth(1).unwrap().split(')').next().unwrap();
         assert!(uuid::Uuid::parse_str(id).is_ok(), "bad id: {id}");
     }
 
     #[tokio::test]
-    async fn status_reports_active_tasks() {
-        // A provider that never responds keeps the task alive.
+    async fn status_and_cancel_are_not_hidden_task_text() {
+        // Regression: these strings used to be interpreted as inline commands
+        // inside a background tool, so their answers never reached voice.
         let engine = engine_with(MockProvider::new(vec![MockResponse::Hang]));
-        let tool = RunDeepTaskTool::new(engine);
-        tool.run(r#"{"task": "tarea larga"}"#).await;
-        // Give the spawned task a moment to register.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let status = tool.run(r#"{"task": "status"}"#).await;
-        assert!(status.contains("1 tarea"), "{status:?}");
-    }
+        let tool = RunDeepTaskTool::new(Arc::clone(&engine));
+        let result = tool.run(r#"{"task": "status"}"#).await;
+        assert!(result.contains("Tarea delegada al conserje"), "{result:?}");
 
-    #[tokio::test]
-    async fn cancel_with_no_tasks() {
-        let engine = engine_with(MockProvider::new(vec![]));
-        let tool = RunDeepTaskTool::new(engine);
-        let result = tool.run(r#"{"task": "cancel"}"#).await;
-        assert!(result.contains("ninguna tarea"), "{result:?}");
+        let control = crate::DeepTaskControlTool::new(engine);
+        let status = control.run(r#"{"action":"status"}"#).await;
+        assert!(status.contains("1 tarea"), "{status:?}");
     }
 
     #[tokio::test]

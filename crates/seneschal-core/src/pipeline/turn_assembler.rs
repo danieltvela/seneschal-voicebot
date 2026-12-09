@@ -307,17 +307,17 @@ impl TurnAssembler {
                 self.start_turn(segment_seq)
             }
             TurnAssemblyMode::AgentOwned => {
-                if let Some(pending) = self.pending.as_mut() {
-                    if pending.state == TurnState::Open {
-                        if !pending.segments.iter().any(|s| s.seq == segment_seq) {
-                            pending.segments.push(Segment::new(segment_seq));
-                        }
-                        return pending.id;
+                if let Some(pending) = self.pending.as_mut()
+                    && pending.state == TurnState::Open
+                {
+                    if !pending.segments.iter().any(|s| s.seq == segment_seq) {
+                        pending.segments.push(Segment::new(segment_seq));
                     }
-                    // A closing but still undispatched turn cannot absorb a new
-                    // onset: invalidate its buffered text before opening a fresh
-                    // turn so a later old final cannot answer over new speech.
+                    return pending.id;
                 }
+                // A closing but still undispatched turn cannot absorb a new
+                // onset: invalidate its buffered text before opening a fresh
+                // turn so a later old final cannot answer over new speech.
                 self.start_turn(segment_seq)
             }
         }
@@ -387,9 +387,7 @@ impl TurnAssembler {
                     .iter()
                     .any(|segment| segment.seq == segment_seq)
             });
-            let Some(index) = index else {
-                return None;
-            };
+            let index = index?;
             let mut pending = self
                 .superseded
                 .remove(index)
@@ -431,9 +429,7 @@ impl TurnAssembler {
             return self.abort_legacy(segment_seq, reason);
         }
         let mode = self.mode;
-        let Some(mut pending) = self.pending.take() else {
-            return None;
-        };
+        let mut pending = self.pending.take()?;
         let Some(index) = pending.segments.iter().position(|s| s.seq == segment_seq) else {
             self.pending = Some(pending);
             return None;
@@ -528,9 +524,7 @@ impl TurnAssembler {
                 .iter()
                 .any(|segment| segment.seq == segment_seq)
         });
-        let Some(index) = index else {
-            return None;
-        };
+        let index = index?;
         let mut pending = self
             .superseded
             .remove(index)
@@ -721,9 +715,7 @@ impl TurnAssembler {
     }
 
     fn try_dispatch(&mut self) -> Option<AssembledTurn> {
-        let Some(pending) = self.pending.take() else {
-            return None;
-        };
+        let pending = self.pending.take()?;
         if !pending.segments.iter().all(Segment::has_disposition) {
             self.pending = Some(pending);
             return None;

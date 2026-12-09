@@ -13,6 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use seneschal_common::tools::Tool;
 
+/// Maximum specialist result characters returned to the concierge. Full
+/// harness transcripts can be huge; the concierge only needs enough to verify
+/// and summarise the outcome.
+const MAX_SPECIALIST_RESULT_CHARS: usize = 16_000;
+
 /// Awaitable delegation into a registered external agent.
 #[async_trait]
 pub trait AgentDelegate: Send + Sync {
@@ -46,11 +51,12 @@ impl Tool for RunAgentNestedTool {
     }
 
     fn description(&self) -> &str {
-        "Delega una subtarea a un agente externo registrado (p. ej. Hermes \
-         orquestando una flota de subagentes). Úsala cuando la tarea requiera \
-         capacidades que no tienes directamente: ejecución de proyectos \
-         largos, herramientas externas especializadas, orquestación de flota. \
-         Devuelve el resultado final del agente (bloqueante: espera a que termine)."
+        "Handoff awaitable a un especialista externo del taller (OpenCode para \
+         código y repositorios, Hermes para investigación/ejecución, etc.). \
+         Úsala solo cuando la tarea requiera capacidades que no tienes \
+         directamente. El objetivo debe ser autocontenido e incluir contexto útil, \
+         restricciones y el resultado esperado. La llamada espera al especialista \
+         y devuelve su resultado final para que puedas resumirlo al usuario."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -63,7 +69,11 @@ impl Tool for RunAgentNestedTool {
                 },
                 "task": {
                     "type": "string",
-                    "description": "Descripción completa y autocontenida de la subtarea"
+                    "description": "Objetivo completo y autocontenido de la subtarea"
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Opcional: solo el contexto relevante que necesita el especialista (datos, restricciones, workspace, resultado esperado). No incluyas toda la memoria personal."
                 }
             },
             "required": ["agent", "task"],
@@ -79,7 +89,8 @@ impl Tool for RunAgentNestedTool {
         let v = match serde_json::from_str::<serde_json::Value>(args) {
             Ok(v) => v,
             Err(_) => {
-                return "Error: run_agent espera JSON args {\"agent\", \"task\"}.".to_string();
+                return "Error: run_agent espera JSON args {\"agent\", \"task\", \"context\"}."
+                    .to_string();
             }
         };
         let agent = match v["agent"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -90,17 +101,34 @@ impl Tool for RunAgentNestedTool {
             Some(t) => t.to_string(),
             None => return "Error: falta la tarea a delegar.".to_string(),
         };
+        let context = v["context"].as_str().map(str::trim).unwrap_or_default();
+        let packaged = if context.is_empty() {
+            task
+        } else {
+            format!("[CONTEXTO MÍNIMO PARA EL ESPECIALISTA]\n{context}\n\n[TAREA]\n{task}")
+        };
 
         // Spawn + join: if the engine drops this future (its own cancel won
         // the race), the spawned delegation still runs to completion so the
         // agent-side cleanup (session state, dangling permissions) happens.
         let delegate = Arc::clone(&self.delegate);
-        let handle = tokio::spawn(async move { delegate.delegate(&agent, &task, cancel).await });
+        let handle =
+            tokio::spawn(async move { delegate.delegate(&agent, &packaged, cancel).await });
         match handle.await {
-            Ok(result) => result,
+            Ok(result) => truncate_specialist_result(result),
             Err(e) => format!("Agent error: la delegación anidada falló: {e}"),
         }
     }
+}
+
+/// Bound the handoff result before it enters the concierge conversation.
+fn truncate_specialist_result(result: String) -> String {
+    let total = result.chars().count();
+    if total <= MAX_SPECIALIST_RESULT_CHARS {
+        return result;
+    }
+    let truncated: String = result.chars().take(MAX_SPECIALIST_RESULT_CHARS).collect();
+    format!("{truncated}\n\n[... resultado del especialista truncado: {total} caracteres en total]")
 }
 
 #[cfg(test)]
@@ -125,6 +153,36 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "hermes");
         assert_eq!(calls[0].1, "busca esto");
+    }
+
+    #[tokio::test]
+    async fn optional_context_is_packaged_for_the_specialist() {
+        let delegate = Arc::new(RecordingDelegate::new());
+        let result = tool(delegate.clone())
+            .run(
+                r#"{"agent":"opencode","task":"arregla el test","context":"workspace=/repo; no toques main"}"#,
+            )
+            .await;
+        assert!(result.contains("opencode"), "{result:?}");
+        let calls = delegate.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .1
+                .contains("[CONTEXTO MÍNIMO PARA EL ESPECIALISTA]")
+        );
+        assert!(calls[0].1.contains("workspace=/repo"));
+        assert!(calls[0].1.contains("[TAREA]"));
+    }
+
+    #[test]
+    fn oversized_specialist_result_is_bounded() {
+        let result = truncate_specialist_result("x".repeat(MAX_SPECIALIST_RESULT_CHARS + 10));
+        assert!(result.contains("truncado"), "{result:?}");
+        assert_eq!(
+            result.chars().filter(|c| *c == 'x').count(),
+            MAX_SPECIALIST_RESULT_CHARS
+        );
     }
 
     #[tokio::test]

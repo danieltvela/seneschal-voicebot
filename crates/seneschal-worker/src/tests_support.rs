@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -216,6 +217,7 @@ impl Tool for SlowTool {
 /// Recording `AgentDelegate` for nested-agent tests.
 pub struct RecordingDelegate {
     pub calls: Mutex<Vec<(String, String)>>,
+    pub cancelled: AtomicBool,
     hang_until_cancel: bool,
 }
 
@@ -223,6 +225,7 @@ impl RecordingDelegate {
     pub fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
             hang_until_cancel: false,
         }
     }
@@ -230,6 +233,7 @@ impl RecordingDelegate {
     pub fn hanging() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
             hang_until_cancel: true,
         }
     }
@@ -249,7 +253,10 @@ impl crate::agent_delegate::AgentDelegate for RecordingDelegate {
         if self.hang_until_cancel {
             // Hang until cancelled so cancel-path tests are deterministic.
             tokio::select! {
-                _ = cancel.cancelled() => "[Tarea cancelada.]".to_string(),
+                _ = cancel.cancelled() => {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    "[Tarea cancelada.]".to_string()
+                }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => unreachable!(),
             }
         } else {
