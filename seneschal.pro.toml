@@ -357,7 +357,7 @@ name = "pi"
 mode = "herdr"
 command = "pi"
 remote_dir = "/home/danielvela/projects/ai/voicebot"
-when_to_use = "Trabajo interactivo en el repositorio con pi, segunda opinión independiente o tareas que el usuario pida ejecutar expresamente con pi."
+when_to_use = "SOLO cuando el usuario pida pi por su nombre («abre pi», «pregúntale a pi»). Nunca para OpenCode ni para «abrir una sesión interactiva»: eso es opencode-tui."
 description = "Delega una tarea a pi en una sesión persistente visible mediante Herdr."
 task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
 
@@ -370,6 +370,21 @@ when_to_use = "Implementación autónoma de código: modificar archivos, refacto
 description = "Delega una tarea de ingeniería de software a OpenCode mediante ACP."
 task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
 prompt = "Eres OpenCode, especialista en ingeniería de software. Trabaja en el repositorio indicado, ejecuta los tests relevantes y devuelve un resumen conciso del cambio y sus resultados."
+
+# OpenCode TUI visible (Herdr): sesión interactiva en un pane.
+# `command` DEBE ser el nombre del kind que reconoce Herdr ("opencode"), nunca
+# una ruta: Seneschal lo pasa tal cual a `herdr agent start --kind <kind>`, y
+# una ruta absoluta hace fallar el arranque. El binario lo resuelve Herdr por
+# su PATH (aquí ~/.opencode/bin/opencode, v2.4.5). El cwd del pane sale de
+# `remote_dir`; para abrir en otro proyecto, cambia esa línea.
+[[agents]]
+name = "opencode-tui"
+mode = "herdr"
+command = "opencode"
+remote_dir = "/home/danielvela/projects/ai/languages-benchmark"
+when_to_use = "Abrir o mostrar una sesión interactiva VISIBLE de OpenCode en un panel para que el usuario trabaje a mano («abre OpenCode», «una sesión de OpenCode»). Es este especialista, no pi."
+description = "Abre una sesión TUI de OpenCode en un pane de Herdr."
+task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
 
 # ── MCP servers ───────────────────────────────────────────────────────────────
 # WARNING: [[mcp_servers]] MUST be the last section in this file. The toml 0.8
