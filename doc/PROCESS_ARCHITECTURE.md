@@ -144,6 +144,10 @@ may already be in the queue.
 - Sends `PipelineFrame::PlaybackDone` for the last sentence, which causes
   the pipeline to transition to `Idle`.
 - Cancels active playback on barge-in.
+- Kokoro/AVSpeech synthesis and CPAL playback are blocking. They run through
+  `seneschal_core::tts::blocking` (`block_in_place`), never inline on a runtime
+  worker: otherwise the TUI/Control event loops stay frozen for the whole
+  utterance and `SPEAKING` plus streamed tokens arrive only at the end.
 
 ### consolidation_task
 

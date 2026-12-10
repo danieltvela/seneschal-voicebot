@@ -366,7 +366,9 @@ async fn exec_sentence(
         return SentenceOutcome::Completed;
     }
 
-    let session = match audio_output.start_stream(stream.sample_rate, Arc::clone(args.cancel)) {
+    let session = match crate::tts::blocking(|| {
+        audio_output.start_stream(stream.sample_rate, Arc::clone(args.cancel))
+    }) {
         Ok(s) => s,
         Err(e) => return SentenceOutcome::Error(e),
     };
@@ -392,7 +394,10 @@ async fn exec_sentence(
                             // sentence's own turn and preserve newer ones.
                             return SentenceOutcome::Cancelled(args.utterance_id);
                         }
-                        session.push(&samples);
+                        // The ring can be full while the device drains: this
+                        // must not park a runtime worker (same reason as the
+                        // synthesis above).
+                        crate::tts::blocking(|| session.push(&samples));
                     }
                     None => break,
                 }
@@ -401,7 +406,7 @@ async fn exec_sentence(
     }
 
     session.finish();
-    session.wait();
+    crate::tts::blocking(|| session.wait());
     SentenceOutcome::Completed
 }
 

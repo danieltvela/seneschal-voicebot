@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **[#14](https://github.com/danieltvela/seneschal-voicebot/issues/14)**: Multi-GPU support — `cuda` build feature (Linux/NVIDIA), automatic per-model GPU assignment (`GPU_AUTO`) for VAD/Parakeet/Kokoro with `VAD_GPU`/`PARAKEET_GPU`/`TTS_GPU` overrides, GPU section in `--list-devices`, and `SENECHAL_CUDA=1` opt-in in the Linux launcher
 
 ### Bug Fixes
+- **Second instance left a frozen TUI**: startup takes a per-user advisory `flock` (`src/instance_guard.rs`) and checks that the Control/WebSocket ports are free before spawning tasks, failing fast with `another Seneschal instance is already running` instead of leaving a second assistant with no microphone, no Control and a stuck status bar.
+- **`SPEAKING` and streamed tokens arrived only after playback**: Kokoro/AVSpeech synthesis and CPAL stream start/push/wait now run through `seneschal_core::tts::blocking` (`block_in_place`), so the TUI/Control event loops keep delivering state changes and tokens while the sentence is synthesized and played.
+- **TUI split a live reply on a mid-stream error**: an error event no longer finalizes the streaming assistant row, so a TTS/tool error cannot break one answer into two bubbles.
+- **Restored long history opened on the oldest message**: the first frame now auto-scrolls to the newest line.
 - **Barge-in fired only at the end of the response**: `SpeechStart`/barge-in now fire on the **first speech probe** (acoustic onset) instead of at VAD confirmation, and the cancellation is actually delivered — the TTS task polls `cancel_rx` on every loop iteration (queued sentences are dropped), synthesis subscribes before it starts (a barge-in mid-synthesis aborts playback), and the LLM task races the in-flight HTTP request (including one just sent) and running tool calls against `cancel_rx`. STT/VAD are never cancelled, and a dispatched deep-worker task keeps running (only a pending `run_deep_task` launch is skipped). Docs (`doc/stt-contract.md` P1–P3, `doc/ARCHITECTURE.md`, `doc/MAIN_PROCESS.md`, `doc/PROCESS_ARCHITECTURE.md`, `CONSTITUTION.md`) and tests realigned.
 
 

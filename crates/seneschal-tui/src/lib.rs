@@ -28,6 +28,25 @@ use seneschal_core::pipeline::PipelineFrame;
 
 const TICK_MS: u64 = 33; // ~30fps
 
+/// Restore the terminal on normal return, error or panic unwind.
+///
+/// Without this, a panic in the TUI task leaves the user's terminal in raw
+/// mode/alternate screen: the status bar remains frozen and shell input looks
+/// dead until they run `reset`.
+struct TerminalSessionGuard;
+
+impl Drop for TerminalSessionGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            crossterm::cursor::Show,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+    }
+}
+
 /// Run the TUI event loop. Blocks until the user quits.
 ///
 /// `initial_history` is the session message list already loaded from the DB
@@ -46,6 +65,9 @@ pub async fn run(
     execute!(io::stdout(), EnterAlternateScreen)?;
     execute!(io::stdout(), EnableMouseCapture)?;
     execute!(io::stdout(), crossterm::cursor::Hide)?;
+    // Declared before `terminal`: dropped after it, restoring the screen even
+    // when `?` or a panic unwinds this task.
+    let _session_guard = TerminalSessionGuard;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::with_options(
         backend,

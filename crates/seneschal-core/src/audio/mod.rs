@@ -87,3 +87,6 @@ pub mod alsa_setup;
 
 #[cfg(target_os = "linux")]
 pub mod alsa_silencer;
+
+#[cfg(target_os = "linux")]
+pub mod jack_silencer;

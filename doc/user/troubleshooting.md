@@ -10,6 +10,16 @@ Con `probe_endpoints=false` se omite la comprobación HTTP. La acción `config`
 de `seneschal_help` muestra los ajustes permitidos, su origen y si están
 bloqueados por entorno.
 
+## «Another Seneschal instance is already running»
+
+Seneschal es de instancia única: necesita el micrófono, los puertos de Control
+(9001 por defecto) y WebSocket, y su propio log. Si al arrancar aparece ese
+error, ya hay un proceso `seneschal` vivo (a veces en otra pestaña o terminal).
+Ciérralo con `Ctrl+C` y vuelve a lanzar. Si no encuentras la ventana, localízalo
+con `pgrep -a seneschal` y termínalo. Dos instancias a la vez dejan la segunda
+sin audio y sin Control, y su TUI parece congelada: estado fijo en `IDLE` y sin
+mensajes nuevos.
+
 ## Seneschal no responde
 
 1. Comprueba que el pipeline está en modo activo o que has dicho la palabra de

@@ -273,6 +273,7 @@ impl App {
                 if matches!(s, PipelineState::Idle) {
                     self.finish_streaming_message();
                 }
+                tracing::debug!(target: "tui", state = ?s, "TUI pipeline state");
                 self.state = s;
             }
             TuiEvent::UserMessage { text, source } => {
@@ -290,7 +291,9 @@ impl App {
                 self.finish_streaming_message();
             }
             TuiEvent::Error(msg) => {
-                self.finish_streaming_message();
+                // A TTS/tool error can arrive while the LLM is still streaming
+                // the same response. Do not split the live assistant row: the
+                // error is a separate row and the tokens keep appending above it.
                 self.messages.push(ChatMessage::new(Role::Error, msg));
             }
             TuiEvent::SystemNotification { text } => {
@@ -884,6 +887,32 @@ mod tests {
     }
 
     #[test]
+    fn error_mid_stream_keeps_the_assistant_row_together() {
+        let mut app = test_app();
+        app.handle_tui_event(TuiEvent::AssistantToken("Sistema arriba, ".into()));
+        // A TTS/tool error can arrive between LLM tokens.
+        app.handle_tui_event(TuiEvent::Error("TTS synthesis error".into()));
+        app.handle_tui_event(TuiEvent::AssistantToken("señor.".into()));
+
+        let assistants: Vec<_> = app
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            1,
+            "the error row must not split the reply"
+        );
+        assert_eq!(assistants[0].content, "Sistema arriba, señor.");
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.role == Role::Error)
+        );
+    }
+
+    #[test]
     fn new_user_turn_finalizes_a_stream_without_assistant_done() {
         let mut app = test_app();
         app.handle_tui_event(TuiEvent::AssistantToken("parcial".into()));
@@ -911,6 +940,23 @@ mod tests {
         app.handle_tui_event(TuiEvent::StateChange(PipelineState::Idle));
 
         assert!(!app.messages.last().unwrap().streaming);
+    }
+
+    #[test]
+    fn state_change_events_update_the_status_bar_state() {
+        let mut app = test_app();
+        assert_eq!(app.state, PipelineState::Idle);
+
+        for state in [
+            PipelineState::Listening,
+            PipelineState::Transcribing,
+            PipelineState::Thinking,
+            PipelineState::Speaking,
+            PipelineState::Idle,
+        ] {
+            app.handle_tui_event(TuiEvent::StateChange(state.clone()));
+            assert_eq!(app.state, state);
+        }
     }
 
     #[test]

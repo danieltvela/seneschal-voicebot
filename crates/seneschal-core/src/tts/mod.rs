@@ -16,6 +16,25 @@ pub use sentence::SentenceSplitter;
 
 use tokio::sync::mpsc;
 
+/// Run a CPU/IO-blocking TTS operation without parking a runtime worker.
+///
+/// Kokoro (ONNX + espeak-ng) and AVSpeech (main-run-loop callback + Condvar)
+/// are synchronous and can take seconds. Calling them directly from an async
+/// task starves the runtime: in particular the TUI event forwarder cannot
+/// deliver `Speaking`/tokens until playback ends. `block_in_place` hands the
+/// worker back to Tokio for the duration; the single-thread test runtimes fall
+/// back to an inline call because `block_in_place` requires multi-thread.
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    let multithread = tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multithread {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// Streaming synthesis handle shared by every TTS backend.
 ///
 /// A provider that truly streams (the `openai` backend) fills `rx` progressively; the
@@ -88,7 +107,9 @@ impl TtsEngine {
                 })
             }
             other => {
-                let samples = other.synthesize(text)?;
+                // Non-streaming backends synthesize the whole sentence in one
+                // blocking call; never run that on a runtime worker.
+                let samples = blocking(|| other.synthesize(text))?;
                 let rate = other.sample_rate();
                 let (tx, rx) = mpsc::channel(1);
                 let _ = tx.try_send(samples);
@@ -262,5 +283,38 @@ pub mod mock_tts {
                 .unwrap();
             assert_eq!(engine.provider_name(), "mock");
         }
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::blocking;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// Regression: Kokoro/AVSpeech synthesis must not park the runtime worker.
+    /// With a single worker, the timer only fires while `block_in_place` has
+    /// handed the worker back to Tokio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn blocking_synthesis_yields_the_only_worker() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let blocker = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            blocking(|| std::thread::sleep(Duration::from_millis(300)));
+        });
+
+        started_rx.await.unwrap();
+        let progressed = timeout(Duration::from_millis(150), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        })
+        .await
+        .is_ok();
+        assert!(progressed, "blocking TTS starved the runtime");
+        blocker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocking_falls_back_on_a_current_thread_runtime() {
+        assert_eq!(blocking(|| 2 + 2), 4);
     }
 }

@@ -14,6 +14,7 @@ mod audio_events;
 mod config;
 mod db;
 mod eot_capture;
+mod instance_guard;
 mod voice;
 mod worker_context;
 // dream → seneschal_memory::dream
@@ -153,6 +154,42 @@ async fn main() -> Result<()> {
     async_main().await
 }
 
+/// Fail early when a TCP port is already owned by another process.
+///
+/// The single-instance lock covers the normal case; this also catches a
+/// pre-lock instance (or another app) holding Control/WebSocket. Without it,
+/// the server task only logs `Address already in use` and the second assistant
+/// keeps running without Control, which looks like a frozen TUI.
+fn ensure_port_available(port: u16, label: &str) -> Result<()> {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    match std::net::TcpListener::bind(addr) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => anyhow::bail!(
+            "{} port {} is already in use; another Seneschal instance is probably running. Stop it first.",
+            label,
+            port
+        ),
+        Err(error) => Err(error).with_context(|| format!("could not check {label} port {port}")),
+    }
+}
+
+#[cfg(test)]
+mod port_guard_tests {
+    use super::ensure_port_available;
+
+    #[test]
+    fn detects_an_already_bound_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let error = ensure_port_available(port, "test").expect_err("port must be detected");
+        assert!(error.to_string().contains("already in use"));
+    }
+}
+
 /// Wait for either terminal signal. Desktop restarts use SIGTERM first
 /// (issue #33), so a graceful sidecar stop must behave like Ctrl-C.
 async fn shutdown_signal() {
@@ -238,6 +275,15 @@ async fn async_main() -> Result<()> {
         )
         .init();
 
+    // A panic in a Tokio task otherwise only reaches stderr, which is invisible
+    // in the TUI's alternate screen (and may leave it locked). Persist it in the
+    // log as well; the TUI session guard restores the terminal on unwind.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(target: "panic", "panic: {info}");
+        default_panic_hook(info);
+    }));
+
     info!(target: "seneschal", "Active environment: {}", active_env.as_str());
     info!(target: "seneschal", "Starting seneschal...");
     let mut config = Config::from_env()?;
@@ -316,6 +362,8 @@ async fn async_main() -> Result<()> {
     // `tracing` so they don't clutter the terminal/TUI screen either.
     #[cfg(target_os = "linux")]
     seneschal_core::audio::alsa_silencer::install();
+    #[cfg(target_os = "linux")]
+    seneschal_core::audio::jack_silencer::install();
 
     // Point ALSA's virtual `default` PCM at the configured device before any
     // PCM is opened, so libasound doesn't fail with "unable to open slave"
@@ -417,6 +465,24 @@ async fn async_main() -> Result<()> {
     // ── Standalone S-DREAM launch mode ────────────────────────────────────────
     if std::env::args().any(|a| a == "--dream") {
         return run_dream_mode(&config).await;
+    }
+
+    // ── Single-instance guard ─────────────────────────────────────────────────
+    // Two assistants cannot share the microphone, the Control/WebSocket ports
+    // and the log. The second one used to start degraded (no audio, bind
+    // errors) with a TUI that looked frozen. Fail fast with a clear message.
+    let _instance_guard = crate::instance_guard::InstanceGuard::acquire_default()?;
+
+    // Catch an already-running instance that predates the lock file (or a
+    // different runtime dir): the bind failure must stop startup, not leave a
+    // second TUI alive without Control.
+    #[cfg(feature = "control")]
+    if let Some(port) = config.control_port {
+        ensure_port_available(port, "Control")?;
+    }
+    #[cfg(feature = "remote")]
+    if let Some(port) = config.ws_port {
+        ensure_port_available(port, "WebSocket")?;
     }
 
     // ── Proactive event channel ───────────────────────────────────────────────

@@ -1095,6 +1095,49 @@ mod tests {
             }
         }
     }
+
+    /// Regression: a long restored history must start pinned to the last
+    /// message (auto-scroll bottom), so the user never lands on the oldest row
+    /// with no way to reach the newest one.
+    #[test]
+    fn long_restored_history_renders_the_latest_message() {
+        use crate::app::{App, ChatMessage, Role};
+        use crate::events::InputSource;
+        use ratatui::{Terminal, backend::TestBackend};
+        use seneschal_common::tools::{ConversationModeHandle, PromptBuildState};
+
+        let mut app = App::new(
+            std::sync::Arc::new(ConversationModeHandle::new(ConversationMode::Active)),
+            std::sync::Arc::new(std::sync::Mutex::new(PromptBuildState::Inactive)),
+        );
+        for index in 0..60 {
+            app.messages.push(ChatMessage::new(
+                Role::User(InputSource::Text),
+                format!("mensaje {index}"),
+            ));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        assert!(app.total_chat_lines > app.history_area.height as usize);
+        assert_eq!(
+            app.scroll_offset + app.history_area.height as usize,
+            app.total_chat_lines,
+            "auto-scroll must pin the viewport to the newest line"
+        );
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("mensaje 59"),
+            "the newest message must be visible on the first frame"
+        );
+    }
 }
 
 #[cfg(test)]
