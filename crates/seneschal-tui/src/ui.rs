@@ -103,15 +103,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         0
     };
 
-    let (history_height, streaming_height, prompt_h) = compute_conversation_heights(
-        main_area.height,
-        prompt_height,
-        !app.streaming_buffer.is_empty(),
-    );
-
+    // The live assistant response is part of the normal history (see
+    // `App::push_assistant_token`), so there is no separate streaming pane to
+    // clip. `false` keeps the shared height helper in its no-streaming shape.
+    let (history_height, _streaming_height, prompt_h) =
+        compute_conversation_heights(main_area.height, prompt_height, false);
     let main_parts = Layout::vertical([
         Constraint::Length(history_height),
-        Constraint::Length(streaming_height),
         Constraint::Length(prompt_h),
     ])
     .split(main_area);
@@ -120,11 +118,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         app.history_area = main_parts[0];
         render_chat_list(frame, app, main_parts[0]);
     }
-    if streaming_height > 0 {
-        render_streaming(frame, app, main_parts[1]);
-    }
     if prompt_height > 0 {
-        render_prompt_display(frame, app, main_parts[2]);
+        render_prompt_display(frame, app, main_parts[1]);
     }
 
     render_input(frame, app, input_area);
@@ -327,35 +322,6 @@ fn render_splash(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Build display lines for streaming buffer.
-#[allow(dead_code)]
-fn render_streaming_lines(buffer: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
-        Span::raw("┌ "),
-        Span::styled(
-            "seneschal [streaming]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])];
-
-    for content_line in buffer.lines() {
-        let wrapped = word_wrap_plain(&format!("│ {content_line}"), width);
-        for row in wrapped {
-            lines.push(Line::raw(row));
-        }
-    }
-
-    lines.push(Line::from(vec![
-        Span::raw("└"),
-        Span::raw("─".repeat(width - 2)),
-        Span::raw("┘"),
-    ]));
-
-    lines
-}
-
 /// Build display lines for a finalized message.
 fn message_lines(msg: &ChatMessage, width: u16) -> Vec<Line<'static>> {
     let w = width as usize;
@@ -429,6 +395,12 @@ fn message_lines(msg: &ChatMessage, width: u16) -> Vec<Line<'static>> {
                 for line in wrapped {
                     lines.push(Line::from(vec![Span::raw("│ "), Span::raw(line)]));
                 }
+            }
+            if msg.streaming {
+                lines.push(Line::from(vec![
+                    Span::raw("│ "),
+                    Span::styled("▌", Style::default().fg(Color::Green)),
+                ]));
             }
 
             let content_lines = msg.content.lines().count();
@@ -601,44 +573,6 @@ fn message_lines(msg: &ChatMessage, width: u16) -> Vec<Line<'static>> {
     }
 
     lines
-}
-
-/// Show the live streaming assistant text, auto-scrolled to the bottom of the area.
-fn render_streaming(frame: &mut Frame, app: &App, area: Rect) {
-    if app.streaming_buffer.is_empty() && area.height == 0 {
-        return;
-    }
-    let width = area.width as usize;
-    let mut all_lines: Vec<Line<'static>> = vec![];
-
-    // Streaming header with border
-    all_lines.push(Line::from(vec![
-        Span::raw("┌ "),
-        Span::styled(
-            "seneschal [streaming]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-
-    for content_line in app.streaming_buffer.lines() {
-        for row in word_wrap_plain(&format!("│ {content_line}"), width) {
-            all_lines.push(Line::raw(row));
-        }
-    }
-
-    // Add closing border line (always show to maintain visual consistency)
-    all_lines.push(Line::from(vec![
-        Span::raw("└"),
-        Span::raw("─".repeat(width - 2)),
-        Span::raw("┘"),
-    ]));
-
-    // Clip to the last `area.height` rows (auto-scroll to bottom).
-    let skip = all_lines.len().saturating_sub(area.height as usize);
-    let display = Text::from(all_lines[skip..].to_vec());
-    frame.render_widget(Paragraph::new(display), area);
 }
 
 /// Render the prompt-build display (read-only).

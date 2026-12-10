@@ -84,6 +84,35 @@ fn cancels_turn(cancel_id: u64, turn_id: u64) -> bool {
     cancel_id == 0 || cancel_id == turn_id
 }
 
+/// Close the UI row for one assistant turn (TUI + Control).
+///
+/// Every path that produced tokens must finalize exactly once: a normal end, a
+/// background-tool handoff, a silent tool, an HTTP error or a barge-in. Without
+/// this, the TUI keeps the partial text in its streaming buffer and the desktop
+/// keeps the `streaming` cursor until a later turn happens to close it — mixing
+/// narration from one turn with the answer of the next.
+fn close_turn_ui(
+    closed: &mut bool,
+    tui_tx: Option<&TuiEventTx>,
+    control_broadcast: Option<&ControlBroadcast>,
+    utterance_id: u64,
+    full_text: &str,
+) {
+    if *closed {
+        return;
+    }
+    *closed = true;
+    if let Some(tx) = tui_tx {
+        tx.send(TuiEvent::AssistantDone).ok();
+    }
+    if let Some(ctrl) = control_broadcast {
+        ctrl.send(ControlEvent::LlmDone {
+            utterance_id,
+            full_text: full_text.to_string(),
+        });
+    }
+}
+
 /// Retain targeted cancellations observed while the actor is idle. A manual
 /// wildcard `0` and the no-active-turn sentinel are no-ops here: the user
 /// cannot cancel a turn that has not started. The controller re-broadcasts a
@@ -393,6 +422,11 @@ pub async fn llm_task(
         let mut messages = llm_session.lock().unwrap().all_messages_api();
         let base_msg_len = messages.len();
         let mut final_response = String::new();
+        // Every content token streamed during this turn, across tool iterations.
+        // The UI shows one assistant row per turn, so its `done` frame must
+        // carry the whole text, not just the last iteration.
+        let mut turn_text = String::new();
+        let mut ui_closed = false;
         let mut committed = false;
         let mut cancelled = false;
         let mut first_token_logged = false;
@@ -453,11 +487,12 @@ pub async fn llm_task(
                         if let Some(ref tx) = tui_tx {
                             tx.send(TuiEvent::Error(format!("LLM error: {error}"))).ok();
                         }
+                        let error_text =
+                            "Lo siento, no pude conectar con el modelo de lenguaje.".to_string();
                         let _ = sentences_tx
                             .send(super::frames::PipelineFrame::SentenceReady {
                                 utterance_id: pipeline_id,
-                                sentence: "Lo siento, no pude conectar con el modelo de lenguaje."
-                                    .to_string(),
+                                sentence: error_text.clone(),
                             })
                             .await;
                         let _ = sentences_tx
@@ -468,9 +503,25 @@ pub async fn llm_task(
                             })
                             .await;
                         events.llm_post_finished.notify_one();
+                        // The spoken fallback is part of the turn: show it in
+                        // both chat clients and close their assistant row.
+                        let full_text = format!("{turn_text}{error_text}");
                         if let Some(ref tx) = tui_tx {
-                            tx.send(TuiEvent::AssistantDone).ok();
+                            tx.send(TuiEvent::AssistantToken(error_text.clone())).ok();
                         }
+                        if let Some(ref ctrl) = control_broadcast {
+                            ctrl.send(ControlEvent::LlmToken {
+                                utterance_id: pipeline_id,
+                                token: error_text,
+                            });
+                        }
+                        close_turn_ui(
+                            &mut ui_closed,
+                            tui_tx.as_ref(),
+                            control_broadcast.as_ref(),
+                            pipeline_id,
+                            &full_text,
+                        );
                         break 'pipeline;
                     }
                 };
@@ -497,6 +548,7 @@ pub async fn llm_task(
                                         }
                                     }
                                     llm_text.push_str(&t);
+                                    turn_text.push_str(&t);
                                     let _ = llm_tx.send(super::frames::PipelineFrame::LLMToken {
                                         utterance_id: pipeline_id,
                                         token: t.clone(),
@@ -526,15 +578,13 @@ pub async fn llm_task(
                                         end_of_turn: true,
                                     }).await;
                                     events.llm_post_finished.notify_one();
-                                    if let Some(ref tx) = tui_tx {
-                                        tx.send(TuiEvent::AssistantDone).ok();
-                                    }
-                                    if let Some(ref ctrl) = control_broadcast {
-                                        ctrl.send(ControlEvent::LlmDone {
-                                            utterance_id: pipeline_id,
-                                            full_text: llm_text.clone(),
-                                        });
-                                    }
+                                    close_turn_ui(
+                                        &mut ui_closed,
+                                        tui_tx.as_ref(),
+                                        control_broadcast.as_ref(),
+                                        pipeline_id,
+                                        &turn_text,
+                                    );
                                     break;
                                 }
                             }
@@ -574,6 +624,16 @@ pub async fn llm_task(
                             pipeline_id, llm_text.len()
                         );
                     }
+                    // The user interrupted: whatever was streamed so far is a
+                    // complete assistant row for the UI, not a pending turn
+                    // that would merge into the next answer.
+                    close_turn_ui(
+                        &mut ui_closed,
+                        tui_tx.as_ref(),
+                        control_broadcast.as_ref(),
+                        pipeline_id,
+                        &turn_text,
+                    );
                     break 'pipeline;
                 }
 
@@ -618,6 +678,17 @@ pub async fn llm_task(
                                         token: ack_text.clone(),
                                     })
                                     .await;
+                                // The fallback ack was never streamed as content:
+                                // publish it to both chat clients too.
+                                if let Some(ref tx) = tui_tx {
+                                    tx.send(TuiEvent::AssistantToken(ack_text.clone())).ok();
+                                }
+                                if let Some(ref ctrl) = control_broadcast {
+                                    ctrl.send(ControlEvent::LlmToken {
+                                        utterance_id: pipeline_id,
+                                        token: ack_text.clone(),
+                                    });
+                                }
                             }
                             let _ = llm_tx
                                 .send(super::frames::PipelineFrame::LLMResponseDone {
@@ -670,7 +741,7 @@ pub async fn llm_task(
                             let persisted_args = abbreviate_tool_args(&args, 120);
                             let tool_call_msg = serde_json::json!({
                                 "role": "assistant",
-                                "content": ack_text,
+                                "content": ack_text.clone(),
                                 "tool_calls": [{
                                     "id": tc_id,
                                     "type": "function",
@@ -729,6 +800,22 @@ pub async fn llm_task(
                                 .await
                                 .ok();
 
+                            // The background result is a brand-new turn: close
+                            // this narration row now so it cannot be merged
+                            // with the future answer. Include tokens from
+                            // earlier foreground iterations when present.
+                            let ui_text = if had_narration {
+                                turn_text.clone()
+                            } else {
+                                format!("{turn_text}{ack_text}")
+                            };
+                            close_turn_ui(
+                                &mut ui_closed,
+                                tui_tx.as_ref(),
+                                control_broadcast.as_ref(),
+                                pipeline_id,
+                                &ui_text,
+                            );
                             committed = true;
                             break 'pipeline;
                         }
@@ -801,9 +888,13 @@ pub async fn llm_task(
                                 })
                                 .await;
                             events.llm_post_finished.notify_one();
-                            if let Some(ref tx) = tui_tx {
-                                tx.send(TuiEvent::AssistantDone).ok();
-                            }
+                            close_turn_ui(
+                                &mut ui_closed,
+                                tui_tx.as_ref(),
+                                control_broadcast.as_ref(),
+                                pipeline_id,
+                                &turn_text,
+                            );
                             committed = false;
                             break 'pipeline;
                         }
@@ -929,6 +1020,18 @@ pub async fn llm_task(
             pending_user_original = None;
         }
 
+        // Every turn closes its assistant row exactly once. Paths that already
+        // emitted `AssistantDone`/`LlmDone` are no-ops; the remaining early
+        // exits (request-phase barge-in, empty final after a tool loop, …) still
+        // finalize whatever was streamed.
+        close_turn_ui(
+            &mut ui_closed,
+            tui_tx.as_ref(),
+            control_broadcast.as_ref(),
+            pipeline_id,
+            &turn_text,
+        );
+
         // Cancelled path (above, ~lines 264–282) intentionally does not
         // reconcile the SQLite user row: the next user transcript will
         // either append (in-memory only) or start a new turn, and the
@@ -963,6 +1066,43 @@ mod tests {
         assert!(appends_to_pending_user(DispatchOrigin::Legacy));
         assert!(!appends_to_pending_user(DispatchOrigin::VoiceController));
         assert!(!appends_to_pending_user(DispatchOrigin::AgentOwned));
+    }
+
+    /// The UI close helper is the single exit point for normal, background,
+    /// silent, error and cancelled turns: both clients get exactly one final
+    /// frame, even when a path calls it twice.
+    #[test]
+    fn close_turn_ui_finalizes_both_clients_exactly_once() {
+        let (tui_tx, mut tui_rx) = mpsc::unbounded_channel();
+        let control = ControlBroadcast::new(8);
+        let mut control_rx = control.subscribe();
+        let mut closed = false;
+
+        close_turn_ui(
+            &mut closed,
+            Some(&tui_tx),
+            Some(&control),
+            42,
+            "texto completo",
+        );
+        close_turn_ui(
+            &mut closed,
+            Some(&tui_tx),
+            Some(&control),
+            42,
+            "texto completo",
+        );
+
+        assert!(matches!(tui_rx.try_recv(), Ok(TuiEvent::AssistantDone)));
+        assert!(tui_rx.try_recv().is_err(), "no duplicate AssistantDone");
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(ControlEvent::LlmDone {
+                utterance_id: 42,
+                ref full_text,
+            }) if full_text == "texto completo"
+        ));
+        assert!(control_rx.try_recv().is_err(), "no duplicate LlmDone");
     }
 
     #[test]

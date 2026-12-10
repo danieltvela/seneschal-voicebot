@@ -693,6 +693,12 @@ impl VoiceController {
                 reason,
             } => {
                 let is_active = segment_seq == self.active_segment_seq;
+                // An adaptive probe that never becomes a real interruption must
+                // not leave the TUI bar on Listening while the assistant keeps
+                // Thinking/Speaking. If the probe already cancelled the
+                // assistant, the TTS actor owns the return to Idle.
+                let was_interruption_probe = self.pending_interruption == Some(segment_seq);
+                let probe_cancelled = self.interruption_cancelled;
                 self.utterance_audio.remove(&segment_seq);
                 self.segment_eot.remove(&segment_seq);
                 if is_active {
@@ -710,7 +716,7 @@ impl VoiceController {
                     ?reason,
                     "Utterance aborted without a final"
                 );
-                if self.pending_interruption == Some(segment_seq) {
+                if was_interruption_probe {
                     self.pending_interruption = None;
                     self.interruption_deadline = None;
                     self.interruption_cancelled = false;
@@ -729,6 +735,13 @@ impl VoiceController {
                 }
                 if is_active {
                     self.idle_if_no_turn();
+                    // The adaptive onset showed Listening while the assistant
+                    // kept its FSM phase. Restore the bar once the probe is
+                    // proven to be noise/silence (unless it already cancelled
+                    // the response, which the TTS actor turns into Idle).
+                    if was_interruption_probe && !probe_cancelled {
+                        self.restore_tui_from_fsm();
+                    }
                 }
                 if !self.announcement_window.lock().unwrap().is_user_speaking() {
                     self.drain_pending().await;
@@ -1284,6 +1297,24 @@ impl VoiceController {
         }
     }
 
+    /// Re-publish the assistant-owned FSM phase to the TUI.
+    ///
+    /// Adaptive interruptions deliberately keep the FSM in `Thinking`/
+    /// `Speaking` while the TUI shows `Listening` to acknowledge the onset. If
+    /// that onset turns out to be noise, a backchannel or an aborted probe, the
+    /// bar must return to the phase the assistant is actually in; otherwise it
+    /// stays on `Listening` for the rest of the response.
+    fn restore_tui_from_fsm(&self) {
+        let phase = match &*self.state_rx.borrow() {
+            PipelineState::Thinking { .. } => TuiPipelineState::Thinking,
+            PipelineState::Speaking { .. } => TuiPipelineState::Speaking,
+            // Idle/Listening are already correct (or will be set by
+            // `idle_if_no_turn`); Paused has no TUI token.
+            _ => return,
+        };
+        self.send_tui(TuiEvent::StateChange(phase));
+    }
+
     fn send_tui(&self, event: TuiEvent) {
         if let Some(tx) = &self.tui_tx {
             tx.send(event).ok();
@@ -1341,6 +1372,7 @@ mod tests {
         controller: VoiceController,
         transcript_rx: mpsc::Receiver<PipelineFrame>,
         barge_rx: broadcast::Receiver<u64>,
+        tui_rx: mpsc::UnboundedReceiver<TuiEvent>,
         state_tx: Arc<watch::Sender<PipelineState>>,
         state_rx: watch::Receiver<PipelineState>,
         play_cancel: Arc<AtomicBool>,
@@ -1369,6 +1401,7 @@ mod tests {
         let events = Arc::new(PipelineEvents::new());
         let barge_rx = events.barge_in_tx.subscribe();
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let (tui_tx, tui_rx) = mpsc::unbounded_channel::<TuiEvent>();
         let play_cancel = Arc::new(AtomicBool::new(false));
         let announcement = Arc::new(Mutex::new(AnnouncementWindow::new()));
         let conv_mode: SharedConversationMode =
@@ -1384,7 +1417,7 @@ mod tests {
             events,
             state_tx: Arc::clone(&state_tx),
             state_rx: state_rx.clone(),
-            tui_tx: None,
+            tui_tx: Some(tui_tx),
             play_cancel: Arc::clone(&play_cancel),
             announcement_window: Arc::clone(&announcement),
             conv_mode: Arc::clone(&conv_mode),
@@ -1404,6 +1437,7 @@ mod tests {
             controller,
             transcript_rx,
             barge_rx,
+            tui_rx,
             state_tx,
             state_rx,
             play_cancel,
@@ -1411,6 +1445,17 @@ mod tests {
             conv_mode,
             ambient,
         }
+    }
+
+    /// Drain pending TUI events and return the last state token sent.
+    fn last_tui_state(rx: &mut mpsc::UnboundedReceiver<TuiEvent>) -> Option<TuiPipelineState> {
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            if let TuiEvent::StateChange(state) = event {
+                last = Some(state);
+            }
+        }
+        last
     }
 
     fn quality(text: &str) -> TranscriptionQuality {
@@ -2193,6 +2238,115 @@ mod tests {
 
         assert!(f.play_cancel.load(Ordering::SeqCst));
         assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+    }
+
+    /// Regression: an adaptive onset during `Speaking` shows `Listening` in the
+    /// TUI while the FSM intentionally keeps `Speaking`. If the probe aborts as
+    /// noise, the bar must return to `Speaking` instead of staying on
+    /// `Listening` for the rest of the response.
+    #[tokio::test]
+    async fn adaptive_aborted_onset_restores_speaking_in_tui() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Listening)
+        );
+        assert!(matches!(
+            *f.state_rx.borrow(),
+            PipelineState::Speaking { utterance_id: 7 }
+        ));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechAborted {
+                segment_seq: 1,
+                reason: seneschal_core::stt::SpeechAbortReason::UnconfirmedOnset,
+            })
+            .await;
+
+        assert!(
+            matches!(
+                *f.state_rx.borrow(),
+                PipelineState::Speaking { utterance_id: 7 }
+            ),
+            "an aborted probe must not end the assistant turn"
+        );
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Speaking),
+            "the TUI must show SPEAKING again after the false onset"
+        );
+    }
+
+    /// Same invariant while the LLM is still generating (`Thinking`).
+    #[tokio::test]
+    async fn adaptive_aborted_onset_restores_thinking_in_tui() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Thinking { utterance_id: 8 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Listening)
+        );
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechAborted {
+                segment_seq: 1,
+                reason: seneschal_core::stt::SpeechAbortReason::UnconfirmedOnset,
+            })
+            .await;
+
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Thinking),
+            "the TUI must show THINKING again after the false onset"
+        );
+    }
+
+    /// When the adaptive timer already cancelled the assistant, the controller
+    /// must not resurrect `Speaking`; the TTS actor owns the return to `Idle`.
+    #[tokio::test]
+    async fn cancelled_adaptive_probe_does_not_restore_speaking_in_tui() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Listening)
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        f.controller.handle_timer().await;
+        assert!(f.controller.interruption_cancelled);
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechAborted {
+                segment_seq: 1,
+                reason: seneschal_core::stt::SpeechAbortReason::UnconfirmedOnset,
+            })
+            .await;
+
+        assert_ne!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Speaking),
+            "a real cancellation must wait for the TTS actor to publish Idle"
+        );
     }
 
     #[tokio::test]

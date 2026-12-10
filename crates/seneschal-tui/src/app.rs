@@ -83,6 +83,9 @@ pub struct ChatMessage {
     pub collapsed: bool,
     /// Whether the user can collapse/expand this message via click or key.
     pub expandable: bool,
+    /// True while tokens are still being appended (renders a cursor and is
+    /// cleared by `AssistantDone`, the next user message, or Idle).
+    pub streaming: bool,
 }
 
 impl ChatMessage {
@@ -99,6 +102,7 @@ impl ChatMessage {
             agent_task: None,
             collapsed,
             expandable,
+            streaming: false,
         }
     }
 
@@ -111,16 +115,18 @@ impl ChatMessage {
             agent_task: Some(info),
             collapsed: true,
             expandable: true,
+            streaming: false,
         }
     }
 }
 
 /// TUI application state.
 pub struct App {
-    /// Finalized conversation messages.
+    /// Conversation messages, including the assistant row that is currently
+    /// receiving tokens (`ChatMessage::streaming`). Rendering it in the normal
+    /// scrollable history (instead of a separate clipped pane) lets the user
+    /// read the whole response while it is being spoken.
     pub messages: Vec<ChatMessage>,
-    /// Current streaming assistant text (accumulates tokens).
-    pub streaming_buffer: String,
     /// Current pipeline state.
     pub state: PipelineState,
     /// Text input buffer.
@@ -164,7 +170,6 @@ impl App {
             input: String::new(),
             cursor: 0,
             messages: Vec::new(),
-            streaming_buffer: String::new(),
             state: PipelineState::Idle,
             tts_enabled: true,
             conv_mode,
@@ -229,31 +234,67 @@ impl App {
             .find(|msg| msg.agent_task.as_ref().map(|i| i.task_id.as_str()) == Some(task_id))
     }
 
+    /// Mark the live assistant row as complete.
+    fn finish_streaming_message(&mut self) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant && message.streaming)
+        {
+            message.streaming = false;
+        }
+    }
+
+    /// Append a streamed token to the live assistant row, creating it on the
+    /// first token of a turn.
+    fn push_assistant_token(&mut self, token: String) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::Assistant && message.streaming)
+        {
+            message.content.push_str(&token);
+            return;
+        }
+        let mut message = ChatMessage::new(Role::Assistant, token);
+        message.streaming = true;
+        self.messages.push(message);
+    }
+
     /// Process a pipeline event and update app state.
     pub fn handle_tui_event(&mut self, event: TuiEvent) {
         match event {
             TuiEvent::StateChange(s) => {
+                // Safety net: if the actor never sent `AssistantDone` (older
+                // turn, crash), Idle closes the live row instead of letting it
+                // absorb the next answer.
+                if matches!(s, PipelineState::Idle) {
+                    self.finish_streaming_message();
+                }
                 self.state = s;
             }
             TuiEvent::UserMessage { text, source } => {
+                // A new user turn means any previous stream is over (barge-in
+                // does not guarantee an AssistantDone).
+                self.finish_streaming_message();
                 self.messages
                     .push(ChatMessage::new(Role::User(source), text));
                 self.auto_scroll_to_bottom = true;
             }
             TuiEvent::AssistantToken(token) => {
-                self.streaming_buffer.push_str(&token);
+                self.push_assistant_token(token);
             }
             TuiEvent::AssistantDone => {
-                if !self.streaming_buffer.is_empty() {
-                    let content = std::mem::take(&mut self.streaming_buffer);
-                    self.messages
-                        .push(ChatMessage::new(Role::Assistant, content));
-                }
+                self.finish_streaming_message();
             }
             TuiEvent::Error(msg) => {
+                self.finish_streaming_message();
                 self.messages.push(ChatMessage::new(Role::Error, msg));
             }
             TuiEvent::SystemNotification { text } => {
+                self.finish_streaming_message();
                 self.messages.push(ChatMessage::new(Role::System, text));
             }
             TuiEvent::ToolCall { name, result } => {
@@ -794,6 +835,82 @@ mod tests {
         let mut app = test_app();
         assert_eq!(app.seed_history(&[]), 0);
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn streamed_assistant_tokens_live_in_history_until_done() {
+        let mut app = test_app();
+        app.handle_tui_event(TuiEvent::UserMessage {
+            text: "hola".into(),
+            source: InputSource::Voice,
+        });
+        app.handle_tui_event(TuiEvent::AssistantToken("Hola, ".into()));
+        app.handle_tui_event(TuiEvent::AssistantToken("señor.".into()));
+
+        assert_eq!(
+            app.messages.len(),
+            2,
+            "one user row + one live assistant row"
+        );
+        let assistant = app.messages.last().unwrap();
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(assistant.content, "Hola, señor.");
+        assert!(
+            assistant.streaming,
+            "the row must stay live while streaming"
+        );
+
+        app.handle_tui_event(TuiEvent::AssistantDone);
+        assert!(!app.messages.last().unwrap().streaming);
+        assert_eq!(app.messages.last().unwrap().content, "Hola, señor.");
+    }
+
+    #[test]
+    fn assistant_done_splits_consecutive_turns() {
+        let mut app = test_app();
+        app.handle_tui_event(TuiEvent::AssistantToken("primera".into()));
+        app.handle_tui_event(TuiEvent::AssistantDone);
+        app.handle_tui_event(TuiEvent::AssistantToken("segunda".into()));
+
+        let assistants: Vec<_> = app
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0].content, "primera");
+        assert_eq!(assistants[1].content, "segunda");
+        assert!(assistants[1].streaming);
+    }
+
+    #[test]
+    fn new_user_turn_finalizes_a_stream_without_assistant_done() {
+        let mut app = test_app();
+        app.handle_tui_event(TuiEvent::AssistantToken("parcial".into()));
+        app.handle_tui_event(TuiEvent::UserMessage {
+            text: "interrupción".into(),
+            source: InputSource::Voice,
+        });
+        app.handle_tui_event(TuiEvent::AssistantToken("respuesta nueva".into()));
+
+        let assistants: Vec<_> = app
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert!(!assistants[0].streaming);
+        assert_eq!(assistants[0].content, "parcial");
+        assert!(assistants[1].streaming);
+    }
+
+    #[test]
+    fn idle_state_finalizes_a_stream_without_assistant_done() {
+        let mut app = test_app();
+        app.handle_tui_event(TuiEvent::AssistantToken("sin done".into()));
+        app.handle_tui_event(TuiEvent::StateChange(PipelineState::Idle));
+
+        assert!(!app.messages.last().unwrap().streaming);
     }
 
     #[test]

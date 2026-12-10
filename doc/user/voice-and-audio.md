@@ -41,6 +41,21 @@ La voz y la velocidad se pueden cambiar en caliente. El volumen maestro
 `OPENAI_TTS_SAMPLE_RATE` configuran el proveedor OpenAI. MagpieTTS requiere
 un código de idioma real, no `auto`, y una velocidad de `1.0`.
 
+## Estado y texto en la TUI
+
+La barra inferior muestra el estado real del pipeline: `IDLE`, `LISTENING`,
+`TRANSCRIBING`, `THINKING` o `SPEAKING`. Durante una interrupción adaptativa la
+barra puede mostrar `LISTENING` mientras el asistente sigue hablando; si el
+onset resulta ser ruido, un carraspeo o un backchannel, vuelve a `THINKING` o
+`SPEAKING` automáticamente.
+
+La respuesta del asistente aparece en el historial de la conversación según se
+genera, con un cursor `▌` mientras sigue recibiendo tokens. El historial es
+desplazable, así que puedes leer la respuesta completa durante la locución. Al
+terminar el turno el cursor desaparece; una tarea en segundo plano cierra su
+narración como un mensaje propio y el resultado llega después como un turno
+nuevo.
+
 ## Diagnóstico de audio
 
 El escritorio incluye permisos de micrófono, prueba de altavoz, prueba de

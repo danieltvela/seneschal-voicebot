@@ -104,6 +104,15 @@ The timeout is the trade-off: a transcript that arrives after cancellation is
 discarded, because resuming cancelled TTS would require replaying the response.
 Backchannels are expected to be short and finish before this window.
 
+While the probe is open the FSM keeps `Thinking`/`Speaking`, but the TUI bar
+shows `Listening` so the user gets immediate feedback. When the probe is
+resolved as backchannel/noise — including a segment aborted with
+`UnconfirmedOnset` — the controller re-publishes the FSM phase to the TUI
+(`THINKING`/`SPEAKING`). Without that restore, speaker echo or a cough at the
+start of playback left the bar on `LISTENING` for the rest of the response. If
+the adaptive timer already cancelled the assistant, the controller does not
+restore the phase: `tts_task` owns the final `Idle`.
+
 ### Adaptive grace
 
 With `TURN_ADAPTIVE_ENABLED`, every continuation onset contributes the observed
