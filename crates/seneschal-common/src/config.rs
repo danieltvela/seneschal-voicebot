@@ -1925,7 +1925,8 @@ mod tests {
     #[test]
     fn speaker_enabled_defaults_true() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
+        // Clear ambient overrides so the assertion tracks the embedded config.
+        with_vars([("SPEAKER_ENABLED", None::<&str>)], || {
             let config = Config::from_env().unwrap();
             assert!(config.speaker_enabled);
         });
@@ -2020,16 +2021,28 @@ mod tests {
     #[test]
     fn deep_worker_defaults_disabled() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
-            let config = Config::from_env().unwrap();
-            assert!(!config.deep_worker_enabled);
-            assert_eq!(config.deep_worker_thinking_mode, "external");
-            assert!(config.deep_worker_thinking);
-            assert_eq!(config.deep_worker_max_iterations, 10);
-            assert_eq!(config.deep_worker_timeout_ms, 300_000);
-            assert!(!config.deep_worker_vision_enabled);
-            assert_eq!(config.deep_worker_max_tokens, 2048);
-        });
+        // Clear ambient overrides so the assertion tracks the embedded config.
+        with_vars(
+            [
+                ("DEEP_WORKER_ENABLED", None::<&str>),
+                ("DEEP_WORKER_THINKING_MODE", None),
+                ("DEEP_WORKER_THINKING", None),
+                ("DEEP_WORKER_MAX_ITERATIONS", None),
+                ("DEEP_WORKER_TIMEOUT_MS", None),
+                ("DEEP_WORKER_VISION_ENABLED", None),
+                ("DEEP_WORKER_MAX_TOKENS", None),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(!config.deep_worker_enabled);
+                assert_eq!(config.deep_worker_thinking_mode, "external");
+                assert!(config.deep_worker_thinking);
+                assert_eq!(config.deep_worker_max_iterations, 10);
+                assert_eq!(config.deep_worker_timeout_ms, 300_000);
+                assert!(!config.deep_worker_vision_enabled);
+                assert_eq!(config.deep_worker_max_tokens, 2048);
+            },
+        );
     }
 
     #[test]
@@ -2104,11 +2117,17 @@ mod tests {
     #[test]
     fn thinking_style_defaults_and_env() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
-            let config = Config::from_env().unwrap();
-            assert_eq!(config.llm_thinking_style, "auto");
-            assert_eq!(config.deep_worker_thinking_style, "auto");
-        });
+        with_vars(
+            [
+                ("LLM_THINKING_STYLE", None::<&str>),
+                ("DEEP_WORKER_THINKING_STYLE", None),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert_eq!(config.llm_thinking_style, "auto");
+                assert_eq!(config.deep_worker_thinking_style, "auto");
+            },
+        );
         with_vars(
             [
                 ("LLM_THINKING_STYLE", Some("EFFORT")),
@@ -2138,7 +2157,8 @@ mod tests {
     #[test]
     fn thinking_with_tools_env() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
+        // Clear the ambient override so the first block tracks the default.
+        with_vars([("LLM_THINKING_WITH_TOOLS", None::<&str>)], || {
             let config = Config::from_env().unwrap();
             assert!(!config.llm_thinking_with_tools);
         });
@@ -2155,12 +2175,18 @@ mod tests {
     #[test]
     fn deep_worker_disabled_with_empty_endpoint_is_valid() {
         use temp_env::with_vars;
-        with_vars(&[] as &[(&str, Option<&str>); 0], || {
-            // Default state: disabled with empty endpoint — must not error.
-            let config = Config::from_env().unwrap();
-            assert!(!config.deep_worker_enabled);
-            assert!(config.deep_worker_url.is_empty());
-        });
+        with_vars(
+            [
+                ("DEEP_WORKER_ENABLED", None::<&str>),
+                ("DEEP_WORKER_URL", None),
+            ],
+            || {
+                // Default state: disabled with empty endpoint — must not error.
+                let config = Config::from_env().unwrap();
+                assert!(!config.deep_worker_enabled);
+                assert!(config.deep_worker_url.is_empty());
+            },
+        );
     }
 
     #[test]

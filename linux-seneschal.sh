@@ -141,7 +141,7 @@ else
 fi
 
 ## Remove speaker verification
-export SPEAKER_ENABLED=0 
+export SPEAKER_ENABLED=1
 
 # ── STT: Parakeet TDT 0.6B v3 (local, ONNX) ──────────────────────────────────
 # Proveedor legacy de seneschal-core seleccionado por STT_PROVIDER=parakeet:
