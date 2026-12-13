@@ -21,6 +21,9 @@ data/dev/*.db
 data/pro/*.db
 data/*.emb
 
+# Management runtime records (pending changes, audit log, rollback copies)
+/management/
+
 # IDE and editor
 .vscode/
 .idea/
