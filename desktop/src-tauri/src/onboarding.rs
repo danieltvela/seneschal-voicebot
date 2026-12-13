@@ -130,9 +130,9 @@ pub fn should_open_wizard(state: &OnboardingState, config_exists: bool) -> bool 
 
 /// Write the smallest config that lets Control start before models exist.
 ///
-/// On Linux the local defaults (`whisper` + `kokoro`) are the eventual target,
-/// but they require downloads; `nemotron` + `openai` start without local
-/// artifacts. On macOS the native pair is genuinely zero-download.
+/// On Linux the local defaults (`whisper` + `phonon`, or `kokoro` fallback) are
+/// the eventual target, but they require downloads; `nemotron` + `openai` start
+/// without local artifacts. On macOS the native pair is genuinely zero-download.
 pub fn write_bootstrap_config(path: &Path) -> Result<(), String> {
     if path.exists() {
         return Ok(());

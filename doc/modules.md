@@ -15,7 +15,7 @@
 | `crates/seneschal-extras/src/self_help.rs` | `seneschal_help`: curated user guide embedded at compile time plus a secret-free runtime capability snapshot shared by voice and concierge. | 🟢 SALVAR | [design/41-self-knowledge-and-management.md](design/41-self-knowledge-and-management.md), [user/index.md](user/index.md) |
 | `src/eot_capture.rs` | Passive main-loop tap after downmix/resample; recording is default-off and requires explicit consent + complete config (issue #42). | 🟢 SALVAR | [eot-evaluation.md](eot-evaluation.md) |
 | `src/llm/` | HTTP client to `/v1/chat/completions`, session management | 🟢 SALVAR | [llm-provider.md](llm-provider.md) |
-| `src/tts/` | `avspeech.rs` (macOS AVSpeech), `sentence.rs` (boundary splitting), `kokoro.rs` (ONNX), `openai/` (OpenAI-compatible TTS; Qwen3-TTS via vLLM-Omni, issue #16) | 🟢 SALVAR | [ARCHITECTURE.md](ARCHITECTURE.md), [tts-openai.md](tts-openai.md) |
+| `crates/seneschal-core/src/tts/` | `avspeech.rs` (macOS AVSpeech), `sentence.rs` (boundary splitting), `kokoro.rs` (ONNX), `phonon.rs` (Phonon 40m CPU via ptts), `openai/` (OpenAI-compatible TTS; Qwen3-TTS via vLLM-Omni, issue #16) | 🟢 SALVAR | [ARCHITECTURE.md](ARCHITECTURE.md), [tts-openai.md](tts-openai.md), [tts-phonon.md](tts-phonon.md) |
 | `src/pipeline/` | Pipeline orchestration with FSM | 🟢 SALVAR | [MAIN_PROCESS.md](MAIN_PROCESS.md), [PROCESS_ARCHITECTURE.md](PROCESS_ARCHITECTURE.md) |
 | `src/config.rs` | Environment-based config | 🟢 SALVAR (dividir) | [env-vars.md](env-vars.md), [config.md](config.md) |
 | `src/db/` | SQLite persistence: sessions, messages, summary, FTS5 (legacy profile/memories) | 🟡 AISLAR (`seneschal-memory`) | [s-dream-format.md](s-dream-format.md), [context-files.md](context-files.md) |

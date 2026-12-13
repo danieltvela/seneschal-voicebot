@@ -31,7 +31,8 @@ Incluye:
 - Settings por categorías, con origen y tier.
 - Onboarding de primera ejecución.
 - Diagnóstico de audio (permisos, loopback, pruebas).
-- Gestor de modelos y servicios NeMo.
+- Gestor de modelos y servicios NeMo, incluidos los dos checkpoints Phonon y su
+  paquete compartido de voces. Un checkpoint o catálogo nuevo requiere reinicio.
 - Reinicio coordinado del sidecar.
 
 Los cambios con tier `restart` hacen que el shell reinicie el sidecar y espere

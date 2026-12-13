@@ -35,7 +35,14 @@ elif [[ "$(uname -s)" = "Darwin" ]]; then
         FEATURES="${FEATURES},eot-smart-turn"
     fi
 else
-    FEATURES="control,kokoro,openai-tts,eot-smart-turn"
+    FEATURES="control,kokoro,phonon,openai-tts,eot-smart-turn"
+    # Phonon CPU kernels benefit from AVX2/FMA; match the ptts x86-64-v3
+    # baseline unless the caller supplied their own flags.
+    if [[ -z "${RUSTFLAGS:-}" ]]; then
+        # Setting RUSTFLAGS replaces .cargo/config.toml's flags; ggml needs
+        # libgomp at link time through OpenMP.
+        export RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-fopenmp"
+    fi
 fi
 
 mkdir -p "${BINARIES_DIR}"

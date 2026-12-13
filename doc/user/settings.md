@@ -28,7 +28,8 @@ de trabajo y después en el directorio del archivo de configuración.
 En caliente, sin reiniciar:
 
 - Volumen de salida.
-- Voz y velocidad del TTS activo.
+- Voz del TTS activo. La velocidad, cuando el backend la soporta (Kokoro,
+  OpenAI, AVSpeech).
 - Idioma.
 - Palabra de activación.
 
@@ -36,10 +37,15 @@ Requieren reinicio:
 
 - Endpoint o modelo del LLM.
 - Proveedor o endpoint de STT.
-- Proveedor de TTS y rutas de modelos.
+- Proveedor de TTS, checkpoint Phonon, catálogo de voces Phonon y rutas de
+  modelos.
+- `PHONON_LANGUAGE` (la normalización se fija al construir el modelo).
 - Dispositivos de audio.
 - Puertos de Control y WebSocket.
 - Concierge, MCP y plugins.
+
+Phonon no tiene multiplicador de velocidad; no se debe esperar que
+`KOKORO_SPEED` u `OPENAI_TTS_SPEED` afecten a este backend.
 
 En el escritorio, un cambio con reinicio hace que el shell detenga el sidecar,
 lo arranque de nuevo y espere a la próxima conexión Control. El daemon no se

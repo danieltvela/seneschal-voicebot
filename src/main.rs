@@ -70,6 +70,8 @@ use seneschal_core::stt::{NoSpeechGate, SpeechEvent, SttProvider};
 use seneschal_core::tts::AvSpeechTts;
 #[cfg(feature = "kokoro")]
 use seneschal_core::tts::KokoroTts;
+#[cfg(feature = "phonon")]
+use seneschal_core::tts::PhononTts;
 use seneschal_core::tts::TtsEngine;
 #[cfg(feature = "openai-tts")]
 use seneschal_core::tts::{OpenAiTts, OpenAiTtsConfig};
@@ -423,6 +425,33 @@ async fn async_main() -> Result<()> {
                 );
                 std::process::exit(1);
             }
+            #[cfg(feature = "phonon")]
+            "phonon" => {
+                let catalog = if config.phonon_voice_catalog.trim().is_empty() {
+                    None
+                } else {
+                    Some(config.phonon_voice_catalog.as_str())
+                };
+                match PhononTts::new(
+                    &config.phonon_model_dir,
+                    catalog,
+                    &config.phonon_language,
+                    Some(&config.phonon_voice),
+                ) {
+                    Ok(t) => t.list_voices(),
+                    Err(e) => {
+                        eprintln!("TTS_PROVIDER=phonon: {e:#}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "phonon"))]
+            "phonon" => {
+                eprintln!(
+                    "TTS_PROVIDER=phonon requires the 'phonon' feature: cargo run --features phonon"
+                );
+                std::process::exit(1);
+            }
             #[cfg(feature = "openai-tts")]
             "openai" => {
                 let tts = match OpenAiTts::new(openai_tts_config(&config)) {
@@ -446,7 +475,7 @@ async fn async_main() -> Result<()> {
             }
             _ => {
                 eprintln!(
-                    "Unknown TTS_PROVIDER '{}'. Supported values: avspeech (macOS AVSpeechSynthesizer, needs --features avspeech), kokoro (local ONNX, needs --features kokoro), openai (via an OpenAI-compatible API, needs --features openai-tts)",
+                    "Unknown TTS_PROVIDER '{}'. Supported values: avspeech (macOS AVSpeechSynthesizer, needs --features avspeech), kokoro (local ONNX, needs --features kokoro), phonon (local Phonon 40m CPU runtime, needs --features phonon), openai (via an OpenAI-compatible API, needs --features openai-tts)",
                     config.tts_provider
                 );
                 std::process::exit(1);
@@ -1572,6 +1601,37 @@ async fn async_main() -> Result<()> {
                 "TTS_PROVIDER=kokoro requires the 'kokoro' feature: cargo run --features kokoro"
             );
         }
+        #[cfg(feature = "phonon")]
+        "phonon" => {
+            info!(
+                target: "tts",
+                "TTS provider: phonon (native CPU, model={}, language={}, voice={}, catalog={})",
+                config.phonon_model_dir,
+                config.phonon_language,
+                config.phonon_voice,
+                if config.phonon_voice_catalog.trim().is_empty() {
+                    "<checkpoint>".to_string()
+                } else {
+                    config.phonon_voice_catalog.clone()
+                }
+            );
+            let model_dir = config.phonon_model_dir.clone();
+            let catalog = config.phonon_voice_catalog.clone();
+            let language = config.phonon_language.clone();
+            let voice = config.phonon_voice.clone();
+            let t = tokio::task::spawn_blocking(move || {
+                let catalog = (!catalog.trim().is_empty()).then_some(catalog.as_str());
+                PhononTts::new(&model_dir, catalog, &language, Some(&voice))
+            })
+            .await??;
+            TtsEngine::Phonon(t)
+        }
+        #[cfg(not(feature = "phonon"))]
+        "phonon" => {
+            anyhow::bail!(
+                "TTS_PROVIDER=phonon requires the 'phonon' feature: cargo run --features phonon"
+            );
+        }
         #[cfg(feature = "openai-tts")]
         "openai" => {
             info!(
@@ -1598,7 +1658,7 @@ async fn async_main() -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "Unknown TTS_PROVIDER '{}'. Supported values: avspeech (macOS AVSpeechSynthesizer, needs --features avspeech), kokoro (local ONNX, needs --features kokoro), openai (via an OpenAI-compatible API, needs --features openai-tts)",
+                "Unknown TTS_PROVIDER '{}'. Supported values: avspeech (macOS AVSpeechSynthesizer, needs --features avspeech), kokoro (local ONNX, needs --features kokoro), phonon (local Phonon 40m CPU runtime, needs --features phonon), openai (via an OpenAI-compatible API, needs --features openai-tts)",
                 config.tts_provider
             );
         }
@@ -3551,6 +3611,7 @@ fn build_runtime_capabilities(
     let tts_voice = match config.tts_provider.as_str() {
         "avspeech" => config.avspeech_voice.clone(),
         "kokoro" => config.kokoro_voice.clone(),
+        "phonon" => config.phonon_voice.clone(),
         "openai" => config.openai_tts_voice.clone(),
         _ => String::new(),
     };

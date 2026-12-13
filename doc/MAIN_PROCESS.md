@@ -34,7 +34,7 @@ async_main()
   ├─ Init STT provider (default: crates/asr local VAD + Nemotron REST)
   ├─ ContextLens + IdentityAnalyzer (speaker verification via sherpa_onnx)
   ├─ AmbientBuffer (ambient context storage)
-  ├─ Init TTS (TtsEngine: avspeech/AVSpeechSynthesizer or kokoro/ONNX)
+  ├─ Init TTS (TtsEngine: phonon/ptts, avspeech/AVSpeechSynthesizer, kokoro/ONNX or openai)
   ├─ Init AudioOutput (CPAL)
   ├─ Init AudioCapture (CPAL, bounded channel 200 slots)
   ├─ Pipeline FSM state (watch channel: PipelineState)
@@ -183,7 +183,7 @@ sequenceDiagram
     end
 
     TTS->>TTS: wake on sentences_rx
-    TTS->>TTS: synthesize sentence (avspeech / kokoro)
+    TTS->>TTS: synthesize sentence (phonon / avspeech / kokoro / openai)
     TTS->>SPK_OUT: play PCM audio
     TTS->>DB: persist assistant text (before playback)
 
@@ -357,14 +357,17 @@ Binds `0.0.0.0` on `CONTROL_PORT` (default often **9001**). Mobile clients also 
 
 ## TTS Backends
 
-Two backends available via `TtsEngine` enum:
+Backends available via the `TtsEngine` enum:
 
 | Backend | Feature | Config | Description |
 |---------|---------|--------|-------------|
+| `phonon` | `phonon` | `PHONON_MODEL_DIR`, `PHONON_VOICE_CATALOG`, `PHONON_LANGUAGE`, `PHONON_VOICE` | Phonon 40m CPU TTS via `ptts`, streaming 24 kHz; installer Linux default |
 | `avspeech` | `avspeech` | `AVSPEECH_VOICE`, `AVSPEECH_RATE` | macOS native AVSpeechSynthesizer (requires main thread CFRunLoop) |
-| `kokoro` | `kokoro` | `KOKORO_MODEL`, `KOKORO_VOICE`, `KOKORO_LANGUAGE` | Kokoro ONNX TTS (cross-platform) |
+| `kokoro` | `kokoro` | `KOKORO_MODEL`, `KOKORO_VOICE`, `KOKORO_LANGUAGE` | Kokoro ONNX TTS (cross-platform fallback) |
+| `openai` | `openai-tts` | `OPENAI_TTS_*` | Any OpenAI-compatible `/v1/audio/speech` service |
 
-Selected via `TTS_PROVIDER` env var (default: `kokoro`; `avspeech` also available on macOS).
+Selected via `TTS_PROVIDER`. Without an override, the platform default is
+`avspeech` on macOS and `kokoro` elsewhere; `install.sh` sets `phonon` on Linux.
 
 ## Tools
 

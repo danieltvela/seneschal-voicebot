@@ -114,7 +114,11 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `LLM_CONTEXT_TOKENS` | `8192` | Context window size |
 | `LLM_CONSOLIDATION_THRESHOLD_PCT` | `80` | % threshold for consolidation |
 | `LLM_SUMMARY_KEEP_TURNS` | `6` | Recent turns to keep after consolidation |
-| `TTS_PROVIDER` | `kokoro` | TTS backend: `kokoro` (default, ONNX, cross-platform), `avspeech` (macOS AVSpeechSynthesizer) or `openai` (any OpenAI-compatible `POST /v1/audio/speech` service — vLLM-Omni/Qwen3-TTS or NeMo-Speech.cpp/MagpieTTS; requires `--features openai-tts`) |
+| `TTS_PROVIDER` | `kokoro` | TTS backend: `phonon` (local Phonon 40m CPU runtime; installer Linux default; `--features phonon`), `kokoro` (ONNX fallback), `avspeech` (macOS AVSpeechSynthesizer) or `openai` (any OpenAI-compatible `POST /v1/audio/speech` service — vLLM-Omni/Qwen3-TTS or NeMo-Speech.cpp/MagpieTTS; requires `--features openai-tts`) |
+| `PHONON_MODEL_DIR` | `models/phonon-40m-es` | Local Phonon checkpoint (`config.json`, `tokenizer.json`, `model.q8.gguf`, `default-voice.safetensors`). The runtime never downloads. |
+| `PHONON_VOICE_CATALOG` | _(empty)_ | Optional `voices.jsonl`. Rows whose files are missing are ignored; empty uses only checkpoint voices. |
+| `PHONON_LANGUAGE` | `es` | Text-normalization language. Must be supported by the checkpoint: `es` for 40m-es; `en/fr/de/es/pt` for multilingual. |
+| `PHONON_VOICE` | `default` | Phonon voice name; hot-swappable. Installer sets `Iker`. List with `--list-voices`. |
 | `AVSPEECH_VOICE` | `""` | macOS AVSpeech voice name. Empty string = auto-select first available system voice. At runtime, `avspeech.rs` picks the first voice on the system when this is empty or whitespace-only. |
 | `AVSPEECH_RATE` | `0.55` | Speech rate (0.0–1.0) |
 | `OPENAI_TTS_URL` | `http://localhost:8025` | Base URL of the OpenAI-compatible speech service (`TTS_PROVIDER=openai`) |

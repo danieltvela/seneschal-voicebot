@@ -14,7 +14,7 @@ Microphone → AudioCapture (CPAL)
              └─ SpeechEnd(final) ──► VoiceController: turn gating
            → llm_task (OpenAI-compatible SSE streaming + tools + session/DB)
            → sen_task (SentenceSplitter; fires per sentence as tokens arrive)
-           → tts_task (AvSpeech/Kokoro/OpenAI; sentence N overlaps playback of N-1)
+           → tts_task (AvSpeech/Kokoro/Phonon/OpenAI; sentence N overlaps playback of N-1)
            → AudioOutput (CPAL)
 ```
 
@@ -64,7 +64,7 @@ src/
 │   └── session.rs             # LlmSession — message history
 │
 ├── tts/
-│   ├── mod.rs                 # TtsEngine enum (AvSpeech | Kokoro | Mock)
+│   ├── mod.rs                 # TtsEngine enum (AvSpeech | Kokoro | Phonon | OpenAI | Mock)
 │   ├── avspeech.rs            # AvSpeechTts — macOS AVSpeechSynthesizer (native)
 │   ├── kokoro.rs              # KokoroTts — ONNX model (--features kokoro)
 │   ├── piper.rs               # PiperTts — reference only, not integrated
@@ -150,7 +150,8 @@ All its public methods are marked `#[allow(dead_code)]`. It is kept for referenc
 | Backend | Provider key | Feature flag | Notes |
 |---------|-------------|--------------|-------|
 | AvSpeech | `avspeech` | `avspeech` | macOS native AVSpeechSynthesizer |
-| Kokoro ONNX | `kokoro` | `kokoro` | default; offline, high quality, cross-platform |
+| Phonon 40m | `phonon` | `phonon` | offline CPU (`ptts`), installer Linux default; CC BY-NC weights |
+| Kokoro ONNX | `kokoro` | `kokoro` | offline, lightweight fallback, cross-platform |
 | Piper | — | — | `piper.rs` exists but is not integrated |
 
 ---
@@ -408,7 +409,7 @@ All config is loaded from environment variables (`.env` file supported via `dote
 | `SENESCHAL.md` | — | Base LLM system prompt: working directory first, then the config file's directory (wins over env/TOML). Legacy fallback: `LLM_SYSTEM_PROMPT` |
 | `LLM_CONTEXT_TOKENS` | `4096` | Triggers consolidation above 75% |
 | `LLM_SUMMARY_KEEP_TURNS` | `6` | Verbatim turns kept after consolidation |
-| `TTS_PROVIDER` | `avspeech` | `avspeech` or `kokoro` |
+| `TTS_PROVIDER` | platform | `avspeech`, `kokoro`, `phonon` or `openai` |
 | `AVSPEECH_VOICE` | `Marisol (Enhanced)` | macOS voice name |
 | `AVSPEECH_RATE` | `1.0` | Speech rate multiplier |
 | `KOKORO_MODEL` | — | Path to `kokoro-v1.0.onnx` |

@@ -202,6 +202,7 @@ impl SettingsService {
                 Some(config.avspeech_rate),
             ),
             "kokoro" => (Some(config.kokoro_voice.clone()), Some(config.kokoro_speed)),
+            "phonon" => (Some(config.phonon_voice.clone()), None),
             "openai" => (
                 Some(config.openai_tts_voice.clone()),
                 Some(config.openai_tts_speed),
@@ -224,6 +225,7 @@ impl SettingsService {
                 patch.kokoro_voice.as_deref().map(str::trim),
                 patch.kokoro_speed,
             ),
+            "phonon" => (patch.phonon_voice.as_deref().map(str::trim), None),
             "openai" => (
                 patch.openai_tts_voice.as_deref().map(str::trim),
                 patch.openai_tts_speed,
@@ -502,6 +504,50 @@ impl SettingsService {
                 non_empty(value, "Kokoro voices path cannot be empty"),
             );
         }
+        if let Some(value) = &patch.phonon_model_dir {
+            consider("phonon_model_dir", SettingTier::Restart);
+            check(
+                "phonon_model_dir",
+                non_empty(value, "Phonon model directory cannot be empty"),
+            );
+        }
+        if patch.phonon_voice_catalog.is_some() {
+            consider("phonon_voice_catalog", SettingTier::Restart);
+        }
+        if let Some(value) = &patch.phonon_language {
+            consider("phonon_language", SettingTier::Restart);
+            check(
+                "phonon_language",
+                if matches!(
+                    value.trim(),
+                    "es" | "en"
+                        | "fr"
+                        | "de"
+                        | "it"
+                        | "pt"
+                        | "nl"
+                        | "ar"
+                        | "hi"
+                        | "ko"
+                        | "pl"
+                        | "sv"
+                        | "fi"
+                        | "no"
+                        | "ja"
+                ) {
+                    Ok(())
+                } else {
+                    Err("Unsupported Phonon language code".to_string())
+                },
+            );
+        }
+        if let Some(value) = &patch.phonon_voice {
+            consider("phonon_voice", SettingTier::Hot);
+            check(
+                "phonon_voice",
+                non_empty(value, "Phonon voice cannot be empty"),
+            );
+        }
         if let Some(value) = &patch.openai_tts_url {
             consider("openai_tts_url", SettingTier::Restart);
             check("openai_tts_url", validate_url(value));
@@ -662,6 +708,18 @@ pub(crate) fn apply_patch_to_config(
     }
     if let Some(value) = patch.kokoro_speed {
         config.kokoro_speed = value;
+    }
+    if let Some(value) = &patch.phonon_model_dir {
+        config.phonon_model_dir = value.trim().to_string();
+    }
+    if let Some(value) = &patch.phonon_voice_catalog {
+        config.phonon_voice_catalog = value.trim().to_string();
+    }
+    if let Some(value) = &patch.phonon_language {
+        config.phonon_language = value.trim().to_string();
+    }
+    if let Some(value) = &patch.phonon_voice {
+        config.phonon_voice = value.trim().to_string();
     }
     if let Some(value) = &patch.openai_tts_url {
         config.openai_tts_url = value.trim().to_string();
@@ -842,6 +900,21 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
             "kokoro_speed" => {
                 document["kokoro_speed"] = toml_f32_value(patch.kokoro_speed.unwrap())
             }
+            "phonon_model_dir" => {
+                document["phonon_model_dir"] =
+                    toml_edit::value(patch.phonon_model_dir.clone().unwrap())
+            }
+            "phonon_voice_catalog" => {
+                document["phonon_voice_catalog"] =
+                    toml_edit::value(patch.phonon_voice_catalog.clone().unwrap())
+            }
+            "phonon_language" => {
+                document["phonon_language"] =
+                    toml_edit::value(patch.phonon_language.clone().unwrap())
+            }
+            "phonon_voice" => {
+                document["phonon_voice"] = toml_edit::value(patch.phonon_voice.clone().unwrap())
+            }
             "openai_tts_url" => {
                 document["openai_tts_url"] = toml_edit::value(patch.openai_tts_url.clone().unwrap())
             }
@@ -1012,6 +1085,55 @@ pub(crate) mod tests {
                 assert!(config.has_wake_word("seneschal, ¿qué hora es?"));
                 assert!(config.has_wake_word("jardis, despierta"));
                 assert_eq!(config.primary_wake_word(), "seneschal");
+            });
+        });
+    }
+
+    #[test]
+    fn phonon_settings_validate_and_persist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+
+        let mut config = seneschal_common::config::Config::embedded_defaults();
+        config.tts_provider = "phonon".to_string();
+        config.phonon_model_dir = "models/phonon-40m-es".to_string();
+        config.phonon_voice_catalog = String::new();
+        config.phonon_language = "es".to_string();
+        config.phonon_voice = "Iker".to_string();
+
+        temp_env::with_vars([("SENECHAL_CONFIG_FILE", Some(path_str.as_str()))], || {
+            runtime().block_on(async {
+                let (service, _tts, _output, _hot, _rx) = service_with_config(&path, config);
+
+                let invalid: SettingsPatch = serde_json::from_value(json!({
+                    "phonon_language": "xx"
+                }))
+                .unwrap();
+                assert!(service.apply(&invalid).await.is_err());
+
+                let patch: SettingsPatch = serde_json::from_value(json!({
+                    "phonon_model_dir": "models/phonon-40m-multilingual",
+                    "phonon_voice_catalog": "models/phonon-voices-es/voices.jsonl",
+                    "phonon_language": "es",
+                    "phonon_voice": "Noa"
+                }))
+                .unwrap();
+                let response = service.apply(&patch).await.unwrap();
+                assert_eq!(response.tier, SettingTier::Restart);
+                let persisted = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    persisted.contains("phonon_model_dir = \"models/phonon-40m-multilingual\"")
+                );
+                assert!(
+                    persisted.contains(
+                        "phonon_voice_catalog = \"models/phonon-voices-es/voices.jsonl\""
+                    )
+                );
+                assert!(persisted.contains("phonon_voice = \"Noa\""));
+                assert_eq!(service.config().await.phonon_voice, "Noa");
             });
         });
     }

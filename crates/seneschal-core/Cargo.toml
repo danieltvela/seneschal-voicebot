@@ -39,6 +39,15 @@ version = "0.1.4"
 version = "0.1"
 optional = true
 
+# Phonon TTS (Gradium) — CPU inference from local checkpoints. Version is
+# pinned because the crate API is evolving quickly; the `hub` feature is
+# deliberately disabled so runtime synthesis never downloads models.
+[dependencies.ptts]
+version = "=0.8.5"
+optional = true
+default-features = false
+features = ["hf"]
+
 [dependencies.sherpa-rs]
 version = "0.6.8"
 optional = true
@@ -75,6 +84,9 @@ objc2-av-foundation = { version = "0.3.1", optional = true, features = [
 
 [features]
 kokoro = ["dep:kokorox"]
+# Phonon TTS: native CPU inference through the `ptts` runtime. Models and
+# voices are local files managed by the installer / model manager.
+phonon = ["dep:ptts"]
 # OpenAI-compatible TTS provider (issue #16). No extra crates: reqwest is
 # already a dependency; the feature only gates the module.
 openai-tts = []

@@ -168,6 +168,55 @@ describe("model manager helpers", () => {
     );
   });
 
+  it("maps Phonon checkpoints to a directory plus the shared voice catalog", () => {
+    const checkpoint = entry({
+      id: "phonon-40m-es",
+      label: "Phonon 40m Spanish",
+      backend: "phonon",
+      purpose: "tts",
+      requires: ["phonon-voices-es"],
+      files: [
+        {
+          path: "phonon-40m-es/config.json",
+          url: "https://example.invalid/config.json",
+          size_bytes: 4_634,
+          sha256: null,
+          present: true,
+          verified: false,
+          legacy: false,
+        },
+      ],
+    });
+    const voices = entry({
+      id: "phonon-voices-es",
+      label: "Phonon Spanish voices",
+      backend: "phonon_voices",
+      purpose: "tts",
+      files: [
+        {
+          path: "phonon-voices-es/voices.jsonl",
+          url: "https://example.invalid/voices.jsonl",
+          size_bytes: 51_922,
+          sha256: "6890f7c6b9edad0169cce4d46125920d0948bd7f48b3768dec0f06d7d3ad3a9b",
+          present: true,
+          verified: true,
+          legacy: false,
+        },
+      ],
+    });
+    const cat = catalog([checkpoint, voices]);
+    const options = modelOptionsForField(cat, "phonon_model_dir");
+    expect(options).toHaveLength(1);
+    expect(options[0].value).toBe(
+      "/home/tester/.local/share/seneschal/models/phonon-40m-es",
+    );
+    expect(options[0].catalog).toContain("phonon-voices-es/voices.jsonl");
+
+    const catalogOptions = modelOptionsForField(cat, "phonon_voice_catalog");
+    expect(catalogOptions).toHaveLength(1);
+    expect(catalogOptions[0].value).toContain("phonon-voices-es/voices.jsonl");
+  });
+
   it("exposes the Smart Turn bundle as an EOT Settings option", () => {
     const eot = entry({
       id: "smart-turn-v3.2",
@@ -196,6 +245,8 @@ describe("model manager helpers", () => {
 
   it("classifies the Settings fields backed by the catalog", () => {
     expect(isModelField("kokoro_model")).toBe(true);
+    expect(isModelField("phonon_model_dir")).toBe(true);
+    expect(isModelField("phonon_voice_catalog")).toBe(true);
     expect(isModelField("vad_model")).toBe(true);
     expect(isModelField("eot_model_path")).toBe(true);
     expect(isModelField("stt_model")).toBe(false);

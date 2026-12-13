@@ -28,6 +28,16 @@ pub enum DownloadError {
         expected: String,
         actual: String,
     },
+    #[error(
+        "{url} returned HTTP {status}: accept the model terms on Hugging Face and set HF_TOKEN"
+    )]
+    AuthenticationRequired { url: String, status: u16 },
+    #[error("size mismatch for {path}: expected {expected} bytes, got {actual}")]
+    SizeMismatch {
+        path: String,
+        expected: u64,
+        actual: u64,
+    },
     #[error("download cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -43,6 +53,54 @@ pub fn download_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("failed to build download HTTP client")
+}
+
+/// Hugging Face token from the standard environment / CLI location.
+///
+/// The token is never logged. It is only attached to requests whose URL points
+/// at Hugging Face, so unrelated model hosts never receive it.
+pub fn hugging_face_token() -> Option<String> {
+    fn non_empty(value: Option<String>) -> Option<String> {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    if let Some(token) = non_empty(std::env::var("HF_TOKEN").ok()) {
+        return Some(token);
+    }
+    let path = std::env::var("HF_TOKEN_PATH")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var("HF_HOME")
+                .ok()
+                .filter(|home| !home.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let cache_root = std::env::var("XDG_CACHE_HOME")
+                        .ok()
+                        .filter(|path| !path.trim().is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var("HOME")
+                                .ok()
+                                .filter(|home| !home.trim().is_empty())
+                                .map(|home| PathBuf::from(home).join(".cache"))
+                        });
+                    cache_root.map(|root| root.join("huggingface"))
+                })?;
+            Some(home.join("token"))
+        });
+    path.and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|token| non_empty(Some(token)))
+}
+
+fn is_hugging_face_url(url: &str) -> bool {
+    url.starts_with("https://huggingface.co/")
+        || url.starts_with("https://www.huggingface.co/")
+        || url.starts_with("https://hf.co/")
 }
 
 /// `<final>.part` companion path for a target file.
@@ -95,7 +153,18 @@ pub async fn download_file(
                 }
                 tokio::fs::remove_file(&final_path).await?;
             }
-            None => return Ok(()),
+            None => {
+                let length = tokio::fs::metadata(&final_path).await?.len();
+                if length == model_file.size_bytes {
+                    on_progress(
+                        &model_file.rel_path,
+                        model_file.size_bytes,
+                        model_file.size_bytes,
+                    );
+                    return Ok(());
+                }
+                tokio::fs::remove_file(&final_path).await?;
+            }
         }
     }
 
@@ -121,12 +190,23 @@ pub async fn download_file(
     if start > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
     }
+    if is_hugging_face_url(&model_file.url)
+        && let Some(token) = hugging_face_token()
+    {
+        request = request.bearer_auth(token);
+    }
     let response = request
         .send()
         .await
         .map_err(|error| anyhow::anyhow!("request to {} failed: {error}", model_file.url))?;
     let status = response.status();
     let resumed = start > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(DownloadError::AuthenticationRequired {
+            url: model_file.url.clone(),
+            status: status.as_u16(),
+        });
+    }
     if !status.is_success() {
         return Err(DownloadError::Http {
             url: model_file.url.clone(),
@@ -201,6 +281,16 @@ pub async fn download_file(
             actual,
         });
     }
+    if model_file.sha256.is_none() && downloaded != model_file.size_bytes {
+        // Gated Hugging Face files expose only their git blob id; at least
+        // refuse a truncated or stale artifact before installing it.
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(DownloadError::SizeMismatch {
+            path: model_file.rel_path.clone(),
+            expected: model_file.size_bytes,
+            actual: downloaded,
+        });
+    }
 
     tokio::fs::rename(&part_path, &final_path).await?;
     Ok(())
@@ -255,6 +345,76 @@ mod tests {
         assert!(!part_file(&final_path).exists());
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), PAYLOAD);
         let _ = server;
+    }
+
+    #[tokio::test]
+    async fn gated_checksumless_download_verifies_exact_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, url) = serve_full().await;
+        let cancel = CancellationToken::new();
+        let mut model = model_file(&url);
+        model.sha256 = None;
+
+        download_file(
+            &download_client(),
+            dir.path(),
+            &model,
+            &cancel,
+            &|_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::fs::read(dir.path().join("test-model.bin"))
+                .await
+                .unwrap(),
+            PAYLOAD
+        );
+
+        let mut wrong_size = model;
+        wrong_size.size_bytes += 1;
+        tokio::fs::remove_file(dir.path().join("test-model.bin"))
+            .await
+            .unwrap();
+        let error = download_file(
+            &download_client(),
+            dir.path(),
+            &wrong_size,
+            &cancel,
+            &|_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, DownloadError::SizeMismatch { .. }));
+        assert!(!dir.path().join("test-model.bin").exists());
+        let _ = server;
+    }
+
+    #[test]
+    fn hugging_face_token_prefers_environment_and_reads_the_cli_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token_path = dir.path().join("token");
+        std::fs::write(&token_path, "  file-token\n").unwrap();
+        let token_str = token_path.to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("HF_TOKEN", None::<&str>),
+                ("HF_TOKEN_PATH", Some(token_str.as_str())),
+                ("HOME", None::<&str>),
+            ],
+            || {
+                assert_eq!(hugging_face_token().as_deref(), Some("file-token"));
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("HF_TOKEN", Some("env-token")),
+                ("HF_TOKEN_PATH", Some(token_str.as_str())),
+            ],
+            || {
+                assert_eq!(hugging_face_token().as_deref(), Some("env-token"));
+            },
+        );
     }
 
     #[tokio::test]

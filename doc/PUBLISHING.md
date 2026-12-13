@@ -34,6 +34,7 @@ of the desktop release matrix yet.
 | Platform | Feature flags | TTS backend |
 |----------|--------------|-------------|
 | macOS Apple Silicon | `--features speech,avspeech,tui,parakeet` | AVSpeechSynthesizer (system, no models needed) |
+| Linux x86_64 | `--features kokoro,phonon,eot-smart-turn` | Phonon 40m CPU (installer default) or Kokoro fallback |
 
 macOS Intel is **not released**: ONNX Runtime (>= 1.24) and `ort-sys` no
 longer publish binaries for Intel macOS, so the `parakeet` STT feature
@@ -324,7 +325,8 @@ The `readme.md` and `install.sh` already use the real GitHub URL
 - [ ] No stale placeholders: `grep -Rn 'OWNER/REPO\|github.com/seneschal/seneschal\|origin main\|merge into main' Cargo.toml install.sh readme.md doc/PUBLISHING.md CONTRIBUTING.md`
 - [ ] No old VAD path references: `grep -Rn 'models/silero_vad.onnx' src/e2e_tests.rs readme.md .env.example doc/`
 - [ ] VAD model URL in installers is correct (`VAD_MODEL_URL` defaults to k2-fsa/sherpa-onnx release)
-- [ ] All model URLs overrideable: `WHISPER_MODEL_URL`, `VAD_MODEL_URL`, `KOKORO_MODEL_URL`, `KOKORO_VOICES_URL`
+- [ ] All model URLs overrideable: `WHISPER_MODEL_URL`, `VAD_MODEL_URL`, `KOKORO_MODEL_URL`, `KOKORO_VOICES_URL`, `PHONON_ES_MODEL_BASE`, `PHONON_MULTILINGUAL_MODEL_BASE`, `PHONON_VOICES_BASE`
+- [ ] Linux release includes `phonon`; installer smoke test covers the Kokoro fallback and the Phonon token preflight, and a manual gated-model install with `HF_TOKEN` was verified
 - [ ] Installer smoke test passes: `bash scripts/test-installers.sh`
 - [ ] `readme.md` updated for new features / config vars
 - [ ] `GITHUB_REPO` at the top of `install.sh` points to the real repo

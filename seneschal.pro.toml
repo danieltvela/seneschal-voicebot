@@ -229,6 +229,7 @@ deep_worker_vision_enabled = false
 # ── TTS ───────────────────────────────────────────────────────────────────────
 # Sin `tts_provider` aquí ni `TTS_PROVIDER` en el entorno, el backend se elige
 # por plataforma: "avspeech" en macOS, "kokoro" en Linux (issue #33/#36).
+# El instalador Linux escribe `tts_provider = "phonon"` por defecto.
 avspeech_voice = "Jorge (Enhanced)"
 avspeech_rate = 0.55
 kokoro_model = "models/kokoro-v1.0.onnx"
@@ -236,6 +237,14 @@ kokoro_voices = "models/voices-v1.0.bin"
 kokoro_voice = "af_bella"
 kokoro_language = "en-us"
 kokoro_speed = 1.3
+
+# Phonon 40m (CPU, feature `phonon`) — usado cuando tts_provider = "phonon".
+# Los pesos 40m son CC BY-NC 4.0 y se descargan desde repos gated; el runtime
+# nunca descarga nada. El catálogo es opcional: vacío = solo voces del checkpoint.
+phonon_model_dir = "models/phonon-40m-es"
+phonon_voice_catalog = ""
+phonon_language = "es"
+phonon_voice = "default"
 
 # OpenAI-compatible TTS (issue #16) — usado cuando tts_provider = "openai"
 # (vLLM-Omni / Qwen3-TTS o NeMo-Speech.cpp / MagpieTTS en :8025; issue #20)

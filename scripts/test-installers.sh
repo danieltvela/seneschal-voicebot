@@ -258,6 +258,7 @@ run_installer_noninteractive "$PROJECT_ROOT/install.sh" \
     "BIN_DIR=$INSTALL_DIR/launcher" \
     "GITHUB_REPO=localhost:9876" \
     "SENESCHAL_VERSION=" \
+    "TTS_PROVIDER=kokoro" \
     "WHISPER_MODEL_URL=http://localhost:9876/ggml-large-v3-turbo.bin" \
     "VAD_MODEL_URL=http://localhost:9876/silero_vad.onnx" \
     "KOKORO_MODEL_URL=http://localhost:9876/kokoro-v1.0.onnx" \
@@ -313,6 +314,7 @@ run_installer_noninteractive "$PROJECT_ROOT/install.sh" \
     "BIN_DIR=$WHISPER_DIR/launcher" \
     "GITHUB_REPO=localhost:9876" \
     "STT_PROVIDER=whisper" \
+    "TTS_PROVIDER=kokoro" \
     "WHISPER_MODEL_URL=http://localhost:9876/ggml-large-v3-turbo.bin" \
     "VAD_MODEL_URL=http://localhost:9876/silero_vad.onnx" \
     "KOKORO_MODEL_URL=http://localhost:9876/kokoro-v1.0.onnx" \
@@ -352,6 +354,7 @@ run_installer_noninteractive "$PROJECT_ROOT/install.sh" \
     "BIN_DIR=$TINY_DIR/launcher" \
     "GITHUB_REPO=localhost:9876" \
     "STT_PROVIDER=whisper" \
+    "TTS_PROVIDER=kokoro" \
     "WHISPER_MODEL_URL=http://localhost:9876/ggml-tiny.bin" \
     "VAD_MODEL_URL=http://localhost:9876/silero_vad.onnx" \
     "KOKORO_MODEL_URL=http://localhost:9876/kokoro-v1.0.onnx" \
@@ -366,6 +369,38 @@ if [ "$ERR" = "1" ]; then
 fi
 echo ""
 echo "  [+] tiny model test passed"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Test 3.5 — default Linux Phonon without HF_TOKEN fails fast with guidance
+# ═══════════════════════════════════════════════════════════════════════════════
+echo ""
+echo "═══════════════════════════════════════════════"
+echo "  Test 3.5: Phonon preflight without HF_TOKEN"
+echo "═══════════════════════════════════════════════"
+echo ""
+
+PHONON_GATED_DIR="$TEST_DIR/install-phonon-gated"
+PHONON_GATED_LOG="$TEST_DIR/phonon-gated.log"
+if env -u HF_TOKEN -u HF_TOKEN_PATH \
+       "HF_HOME=$TEST_DIR/no-hf-home" \
+       "TTS_PROVIDER=phonon" \
+       "SENESCHAL_HOME=$PHONON_GATED_DIR" \
+       "BIN_DIR=$PHONON_GATED_DIR/launcher" \
+       "GITHUB_REPO=localhost:9876" \
+       bash "$PROJECT_ROOT/install.sh" </dev/null >"$PHONON_GATED_LOG" 2>&1; then
+    echo "  [!!] Phonon install without HF_TOKEN unexpectedly succeeded"
+    exit 1
+fi
+if ! grep -q 'Phonon 40m needs a Hugging Face token' "$PHONON_GATED_LOG"; then
+    echo "  [!!] missing actionable HF_TOKEN guidance"
+    tail -40 "$PHONON_GATED_LOG"
+    exit 1
+fi
+if [ -e "$PHONON_GATED_DIR/bin/seneschal" ]; then
+    echo "  [!!] binary was downloaded before the Phonon token preflight"
+    exit 1
+fi
+echo "  [+] Phonon token preflight fails fast with guidance"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Test 4 — SIMULATE_LLM_DOWN (LLM probe returns failure)
@@ -383,6 +418,7 @@ if [ "$SIMULATE_LLM_DOWN" = "1" ]; then
         "SENESCHAL_HOME=$LLM_DOWN_DIR" \
         "BIN_DIR=$LLM_DOWN_DIR/launcher" \
         "GITHUB_REPO=localhost:9876" \
+        "TTS_PROVIDER=kokoro" \
         "WHISPER_MODEL_URL=http://localhost:9876/ggml-large-v3-turbo.bin" \
         "VAD_MODEL_URL=http://localhost:9876/silero_vad.onnx" \
         "KOKORO_MODEL_URL=http://localhost:9876/kokoro-v1.0.onnx" \

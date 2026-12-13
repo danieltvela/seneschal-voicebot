@@ -29,10 +29,17 @@ una transcripción incorrecta.
 
 ## TTS
 
-- `TTS_PROVIDER`: `kokoro`, `avspeech` u `openai`.
+- `TTS_PROVIDER`: `phonon`, `kokoro`, `avspeech` u `openai`.
+- `PHONON_MODEL_DIR`, `PHONON_VOICE_CATALOG`, `PHONON_LANGUAGE`,
+  `PHONON_VOICE`.
 - `KOKORO_MODEL`, `KOKORO_VOICES`, `KOKORO_VOICE`, `KOKORO_SPEED`.
 - `AVSPEECH_VOICE`, `AVSPEECH_RATE`.
 - `OPENAI_TTS_*`.
+
+Phonon 40m corre en CPU con `ptts` y no consume VRAM. El instalador instala el
+checkpoint español, el multilingual y 25 voces españolas. Los pesos 40m son
+CC BY-NC 4.0 y requieren aceptar los términos en Hugging Face. Consulta
+[`doc/tts-phonon.md`](../tts-phonon.md) para rutas, licencia y audición.
 
 ## Modelos locales
 

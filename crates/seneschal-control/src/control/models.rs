@@ -186,6 +186,15 @@ impl ModelControl {
                         && self.configured_file_matches(&config.kokoro_model, spec)
                         && self.configured_file_matches(&config.kokoro_voices, spec)
                 }
+                seneschal_models::ModelBackend::Phonon => {
+                    tts_provider == "phonon"
+                        && self.configured_dir_matches(&config.phonon_model_dir, spec)
+                }
+                seneschal_models::ModelBackend::PhononVoices => {
+                    tts_provider == "phonon"
+                        && !config.phonon_voice_catalog.trim().is_empty()
+                        && self.configured_file_matches(&config.phonon_voice_catalog, spec)
+                }
                 seneschal_models::ModelBackend::SmartTurn => config
                     .eot_model_path
                     .as_deref()
@@ -327,6 +336,24 @@ impl ModelControl {
                     } else if file.rel_path.ends_with(".bin") {
                         patch.kokoro_voices = Some(abs(&file.rel_path));
                     }
+                }
+            }
+            seneschal_models::ModelBackend::Phonon => {
+                patch.tts_provider = Some("phonon".to_string());
+                if let Some(dir) = spec.bundle_dir() {
+                    patch.phonon_model_dir = Some(abs(&dir));
+                }
+                if let Some(catalog) = self
+                    .manager
+                    .spec("phonon-voices-es")
+                    .and_then(|voices| voices.files.first())
+                {
+                    patch.phonon_voice_catalog = Some(abs(&catalog.rel_path));
+                }
+            }
+            seneschal_models::ModelBackend::PhononVoices => {
+                if let Some(catalog) = spec.files.first() {
+                    patch.phonon_voice_catalog = Some(abs(&catalog.rel_path));
                 }
             }
             seneschal_models::ModelBackend::SmartTurn => {

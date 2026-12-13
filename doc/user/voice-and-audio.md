@@ -30,12 +30,21 @@ cuánto se espera después.
 
 Proveedores disponibles según la compilación:
 
+- `phonon`: Phonon 40m local en CPU (`ptts`), PCM a 24 kHz; no usa GPU.
+  Requiere `--features phonon` y checkpoints locales.
 - `kokoro`: ONNX local, multiplataforma.
 - `avspeech`: AVSpeechSynthesizer en macOS.
 - `openai`: cualquier servicio compatible con `/v1/audio/speech`.
 
-La voz y la velocidad se pueden cambiar en caliente. El volumen maestro
-(`AUDIO_OUTPUT_VOLUME`) también.
+La voz del backend activo se puede cambiar en caliente. Phonon no tiene ajuste
+de velocidad; Kokoro, OpenAI y AVSpeech sí. El volumen maestro
+(`AUDIO_OUTPUT_VOLUME`) también se aplica en caliente.
+
+`PHONON_MODEL_DIR`, `PHONON_VOICE_CATALOG`, `PHONON_LANGUAGE` y
+`PHONON_VOICE` configuran Phonon. Cambiar de checkpoint o de idioma requiere
+reiniciar; cambiar de voz no. El instalador Linux deja Phonon con el
+checkpoint español, el catálogo de 25 voces y la voz `Iker`. Detalle completo
+en [`doc/tts-phonon.md`](../tts-phonon.md).
 
 `OPENAI_TTS_URL`, `OPENAI_TTS_VOICE`, `OPENAI_TTS_SPEED` y
 `OPENAI_TTS_SAMPLE_RATE` configuran el proveedor OpenAI. MagpieTTS requiere

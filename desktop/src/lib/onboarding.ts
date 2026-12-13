@@ -168,6 +168,9 @@ export function relevantModels(
     if (model.backend === "whisper") return selection.sttProvider === "whisper";
     if (model.backend === "parakeet") return selection.sttProvider === "parakeet";
     if (model.backend === "kokoro") return selection.ttsProvider === "kokoro";
+    if (model.backend === "phonon" || model.backend === "phonon_voices") {
+      return selection.ttsProvider === "phonon";
+    }
     return false;
   });
 }
@@ -231,6 +234,14 @@ export function defaultModelIds(
     const kokoro = catalog.models.find((model) => model.backend === "kokoro");
     if (kokoro) ids.push(kokoro.id);
   }
+  if (selection.ttsProvider === "phonon") {
+    const preferred =
+      catalog.models.find((model) => model.id === "phonon-40m-es") ??
+      catalog.models.find((model) => model.backend === "phonon");
+    if (preferred) ids.push(preferred.id);
+    const voices = catalog.models.find((model) => model.backend === "phonon_voices");
+    if (voices) ids.push(voices.id);
+  }
   // Smart Turn is required even when STT/TTS are remote/native.
   const eot = catalog.models.find((model) => model.backend === "smart_turn");
   if (eot) ids.push(eot.id);
@@ -241,7 +252,8 @@ export function localBackend(selection: BackendSelection): boolean {
   return (
     selection.sttProvider === "whisper" ||
     selection.sttProvider === "parakeet" ||
-    selection.ttsProvider === "kokoro"
+    selection.ttsProvider === "kokoro" ||
+    selection.ttsProvider === "phonon"
   );
 }
 

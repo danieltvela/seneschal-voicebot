@@ -14,6 +14,7 @@
 #   make test-stt-nemotron — live Nemotron REST + real VAD fixtures
 #   make test-llm   — ignored LLM tests (needs running LLM server)
 #   make test-openai  — ignored OpenAI-compatible TTS tests (needs service on :8025)
+#   make test-phonon  — ignored Phonon live tests (needs models/phonon-40m-es)
 #   make test-stt-openai — ignored OpenAI-compatible STT tests + #217 audit (needs service on :8024)
 #   make build      — cargo build --features full (+ speech,avspeech on macOS)
 #   make audit      — cargo audit (needs cargo-audit)
@@ -26,7 +27,7 @@
 SHELL := /usr/bin/env bash
 QA    := bash scripts/qa.sh
 
-.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-barge-in test-stt test-stt-nemotron test-llm test-openai test-stt-openai build audit coverage
+.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build audit coverage
 
 help:
 	@printf 'Seneschal QA targets:\n'
@@ -43,6 +44,7 @@ help:
 	@printf '  make test-stt-nemotron  live Nemotron REST + real VAD fixtures\n'
 	@printf '  make test-llm   ignored LLM tests (needs running LLM server)\n'
 	@printf '  make test-openai  ignored OpenAI-compatible TTS tests (needs service on :8025)\n'
+	@printf '  make test-phonon  ignored Phonon live tests (needs local Phonon checkpoints)\n'
 	@printf '  make test-stt-openai  ignored OpenAI-compatible STT tests + #217 audit (needs :8024)\n'
 	@printf '  make build      cargo build --features full (+ speech,avspeech on macOS)\n'
 	@printf '  make audit      cargo audit (needs cargo-audit)\n'
@@ -67,6 +69,8 @@ test-stt-nemotron:
 	@cargo test -p asr --test service -- --ignored --nocapture --test-threads=1
 test-llm:   ; @$(QA) test-llm
 test-openai:  ; @$(QA) test-openai
+test-phonon:
+	@cargo test -p seneschal-core --features phonon --test phonon_live -- --ignored --nocapture
 test-stt-openai: ; @$(QA) test-stt-openai
 build:      ; @$(QA) build
 audit:      ; @$(QA) audit

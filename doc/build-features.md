@@ -31,6 +31,7 @@ retained in `seneschal-core`.
 | Feature | Enables | Extra deps | Requirements |
 |---------|---------|------------|--------------|
 | `kokoro` | Kokoro ONNX TTS | kokorox | `brew install espeak-ng` |
+| `phonon` | Phonon 40m CPU TTS | ptts (pinned 0.8.5, local-only) | checkpoint + voices downloaded by the installer/model manager |
 | `avspeech` | macOS AVSpeechSynthesizer | objc2*, block2 | macOS only |
 | `openai-tts` | OpenAI-compatible TTS (Qwen3-TTS via vLLM-Omni) | — (reqwest already present) | reachable speech service (`OPENAI_TTS_URL`) |
 | `parakeet` | Legacy NVIDIA Parakeet STT (ONNX) | parakeet-rs | ParakeetTDT model files |
@@ -82,9 +83,10 @@ SENECHAL_CUDA=1 ./linux-seneschal.sh   # opt-in CUDA build via the launcher
 ```
 
 Device indices refer to the devices visible to the process (after
-`CUDA_VISIBLE_DEVICES` filtering). The external LLM server is pinned
-separately: the `nvidia` profile's Gemma 4 spans both GPUs with TP=2, while
-the `qwen` profile's Qwen3.8 uses `GPU_PRIMARY`.
+`CUDA_VISIBLE_DEVICES` filtering). Phonon 40m is always CPU (`ptts` q8) and
+ignores `TTS_GPU`; that variable only pins the Kokoro ONNX session. The external
+LLM server is pinned separately: the `nvidia` profile's Gemma 4 spans both GPUs
+with TP=2, while the `qwen` profile's Qwen3.8 uses `GPU_PRIMARY`.
 
 ## Build commands
 

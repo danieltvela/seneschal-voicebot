@@ -436,7 +436,9 @@ pub struct Config {
 
     // ── TTS ──────────────────────────────────────────────────────────────────
     /// TTS backend: "avspeech" (default on macOS, native AVSpeechSynthesizer,
-    /// --features avspeech) or "kokoro" (default elsewhere, --features kokoro).
+    /// --features avspeech), "kokoro" (default elsewhere, --features kokoro),
+    /// "phonon" (Phonon 40m CPU, --features phonon; installer Linux default) or
+    /// "openai" (OpenAI-compatible service, --features openai-tts).
     #[serde(default = "default_tts_provider")]
     pub tts_provider: String,
     /// AVSpeechSynthesizer voice display name (AVSPEECH_VOICE, default "Jorge (Enhanced)").
@@ -454,6 +456,26 @@ pub struct Config {
     pub kokoro_language: String,
     /// Default Kokoro speech speed (KOKORO_SPEED, default 1.3).
     pub kokoro_speed: f32,
+
+    // ── TTS: Phonon 40m (native CPU runtime) ────────────────────────────────
+    /// Local Phonon checkpoint directory (PHONON_MODEL_DIR). The directory must
+    /// contain config.json, tokenizer.json and model.q8.gguf.
+    #[serde(default = "default_phonon_model_dir")]
+    pub phonon_model_dir: String,
+    /// Optional JSONL voice catalog (PHONON_VOICE_CATALOG). Empty uses only the
+    /// voices bundled with the checkpoint. Catalog rows whose files are missing
+    /// are ignored, so a shared multi-language catalog can coexist with a
+    /// Spanish-only voice pack.
+    #[serde(default)]
+    pub phonon_voice_catalog: String,
+    /// Text-normalization language for Phonon (PHONON_LANGUAGE, default "es").
+    /// Must be one of the spoken languages of the active checkpoint.
+    #[serde(default = "default_phonon_language")]
+    pub phonon_language: String,
+    /// Phonon voice name (PHONON_VOICE, default "default"). Changing it applies
+    /// to the next synthesized sentence without restarting.
+    #[serde(default = "default_phonon_voice")]
+    pub phonon_voice: String,
 
     // ── TTS: OpenAI-compatible speech API (issue #16) ───────────────────────
     /// Base URL of the OpenAI-compatible speech service (OPENAI_TTS_URL,
@@ -874,6 +896,21 @@ fn default_openai_tts_voice() -> String {
 /// Adaptive language by default — the model decides per utterance (issue #16).
 fn default_openai_tts_language() -> String {
     "auto".to_string()
+}
+
+/// Default local Phonon checkpoint (Spanish, higher-quality single-language model).
+fn default_phonon_model_dir() -> String {
+    "models/phonon-40m-es".to_string()
+}
+
+/// Default text-normalization language for Phonon.
+fn default_phonon_language() -> String {
+    "es".to_string()
+}
+
+/// Default voice shipped inside every Phonon checkpoint.
+fn default_phonon_voice() -> String {
+    "default".to_string()
 }
 
 /// Platform-aware TTS backend for launches that specify neither `TTS_PROVIDER`
@@ -1353,6 +1390,10 @@ impl Config {
         if let Ok(v) = env::var("KOKORO_SPEED") {
             self.kokoro_speed = v.parse().context("Invalid KOKORO_SPEED")?;
         }
+        merge_env_string(&mut self.phonon_model_dir, "PHONON_MODEL_DIR");
+        merge_env_string(&mut self.phonon_voice_catalog, "PHONON_VOICE_CATALOG");
+        merge_env_string(&mut self.phonon_language, "PHONON_LANGUAGE");
+        merge_env_string(&mut self.phonon_voice, "PHONON_VOICE");
         // OpenAI-compatible speech API (issue #16)
         merge_env_string(&mut self.openai_tts_url, "OPENAI_TTS_URL");
         merge_env_string(&mut self.openai_tts_voice, "OPENAI_TTS_VOICE");
@@ -1730,9 +1771,21 @@ impl Config {
             anyhow::bail!(
                 "Invalid STT_PROVIDER '{}'. Values: nemotron (queue-backed REST runtime), \
                  whisper, parakeet, speech, openai (legacy). \
-                 Note: for TTS backends use TTS_PROVIDER (avspeech, kokoro, openai).",
+                 Note: for TTS backends use TTS_PROVIDER (avspeech, kokoro, phonon, openai).",
                 self.stt_provider
             );
+        }
+
+        if self.tts_provider == "phonon" {
+            if self.phonon_model_dir.trim().is_empty() {
+                anyhow::bail!("PHONON_MODEL_DIR must be set when TTS_PROVIDER=phonon");
+            }
+            if self.phonon_language.trim().is_empty() {
+                anyhow::bail!("PHONON_LANGUAGE must be set when TTS_PROVIDER=phonon");
+            }
+            if self.phonon_voice.trim().is_empty() {
+                anyhow::bail!("PHONON_VOICE must be set when TTS_PROVIDER=phonon");
+            }
         }
 
         if let Some(hour) = self.s_dream_scheduled_hour
@@ -1910,6 +1963,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.llm_system_prompt, "installed prompt");
+    }
+
+    #[test]
+    fn phonon_defaults_are_local_and_safe_without_a_catalog() {
+        let config = Config::embedded_defaults();
+        assert_eq!(config.phonon_model_dir, "models/phonon-40m-es");
+        assert_eq!(config.phonon_voice_catalog, "");
+        assert_eq!(config.phonon_language, "es");
+        assert_eq!(config.phonon_voice, "default");
+    }
+
+    #[test]
+    fn phonon_requires_a_model_directory_when_selected() {
+        let mut config = Config::embedded_defaults();
+        config.tts_provider = "phonon".to_string();
+        config.phonon_model_dir.clear();
+        assert!(config.validate().is_err());
+        config.phonon_model_dir = "models/phonon-40m-es".to_string();
+        config.phonon_language.clear();
+        assert!(config.validate().is_err());
+        config.phonon_language = "es".to_string();
+        config.phonon_voice.clear();
+        assert!(config.validate().is_err());
+        config.phonon_voice = "Iker".to_string();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

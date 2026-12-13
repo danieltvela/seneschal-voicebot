@@ -4,6 +4,8 @@ pub mod avspeech;
 pub mod kokoro;
 #[cfg(feature = "openai-tts")]
 pub mod openai;
+#[cfg(feature = "phonon")]
+pub mod phonon;
 pub mod sentence;
 
 #[cfg(feature = "avspeech")]
@@ -12,6 +14,8 @@ pub use avspeech::AvSpeechTts;
 pub use kokoro::KokoroTts;
 #[cfg(feature = "openai-tts")]
 pub use openai::{OpenAiTts, OpenAiTtsConfig};
+#[cfg(feature = "phonon")]
+pub use phonon::{PhononTts, PhononVoiceInfo};
 pub use sentence::SentenceSplitter;
 
 use tokio::sync::mpsc;
@@ -54,6 +58,8 @@ pub struct TtsStreamHandle {
 /// - `"kokoro"` — Kokoro ONNX model; requires `--features kokoro` and espeak-ng.
 /// - `"openai"` — Qwen3-TTS via an OpenAI-compatible service (OpenAI-compatible
 ///   speech API); requires `--features openai-tts`. Configured by `OPENAI_TTS_*`.
+/// - `"phonon"` — Phonon 40m via the native `ptts` CPU runtime; requires
+///   `--features phonon`. Configured by `PHONON_*`; models and voices are local.
 ///
 /// All variants expose the same `synthesize` / `synthesize_stream` /
 /// `sample_rate` interface so the rest of the pipeline is backend-agnostic.
@@ -64,6 +70,8 @@ pub enum TtsEngine {
     Kokoro(KokoroTts),
     #[cfg(feature = "openai-tts")]
     OpenAi(OpenAiTts),
+    #[cfg(feature = "phonon")]
+    Phonon(PhononTts),
     /// Test-only variant: captures synthesized text instead of producing audio.
     Mock(self::mock_tts::MockTts),
 }
@@ -82,6 +90,8 @@ impl TtsEngine {
             Self::AvSpeech(t) => t.synthesize(text),
             #[cfg(feature = "kokoro")]
             Self::Kokoro(t) => t.synthesize(text),
+            #[cfg(feature = "phonon")]
+            Self::Phonon(t) => t.synthesize(text),
             Self::Mock(t) => t.synthesize(text),
             #[cfg(feature = "openai-tts")]
             Self::OpenAi(_) => Err(anyhow::anyhow!(
@@ -104,6 +114,41 @@ impl TtsEngine {
                 Ok(TtsStreamHandle {
                     rx: stream.rx,
                     sample_rate: stream.sample_rate,
+                })
+            }
+            #[cfg(feature = "phonon")]
+            Self::Phonon(t) => {
+                // `ptts` starts the generation workers and returns a blocking
+                // iterator. Build it on the current worker (voice priming is
+                // cheap relative to first audio), then drain it from a blocking
+                // thread into the bounded pipeline channel.
+                let stream = blocking(|| t.stream(text))?;
+                let rate = t.sample_rate();
+                let (tx, rx) = mpsc::channel(32);
+                tokio::task::spawn_blocking(move || {
+                    for chunk in stream {
+                        match chunk {
+                            Ok(samples) if samples.is_empty() => continue,
+                            Ok(samples) => {
+                                if tx.blocking_send(samples).is_err() {
+                                    // Playback was cancelled or the turn ended;
+                                    // dropping the receiver stops ptts workers.
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "tts",
+                                    "Phonon stream failed: {error}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                });
+                Ok(TtsStreamHandle {
+                    rx,
+                    sample_rate: rate,
                 })
             }
             other => {
@@ -131,12 +176,14 @@ impl TtsEngine {
             Self::Kokoro(t) => t.sample_rate(),
             #[cfg(feature = "openai-tts")]
             Self::OpenAi(t) => t.sample_rate(),
+            #[cfg(feature = "phonon")]
+            Self::Phonon(t) => t.sample_rate(),
             Self::Mock(t) => t.sample_rate(),
             _ => unreachable!("no TTS backend enabled"),
         }
     }
 
-    /// Human-readable backend token (`avspeech`, `kokoro`, `openai`, `mock`).
+    /// Human-readable backend token (`avspeech`, `kokoro`, `openai`, `phonon`, `mock`).
     #[allow(unreachable_patterns)]
     pub fn provider_name(&self) -> &'static str {
         match self {
@@ -146,12 +193,15 @@ impl TtsEngine {
             Self::Kokoro(_) => "kokoro",
             #[cfg(feature = "openai-tts")]
             Self::OpenAi(_) => "openai",
+            #[cfg(feature = "phonon")]
+            Self::Phonon(_) => "phonon",
             Self::Mock(_) => "mock",
             _ => unreachable!("no TTS backend enabled"),
         }
     }
 
     /// TTS backend tokens compiled into this binary (issue #33).
+    #[allow(clippy::vec_init_then_push)] // each push is cfg-gated by its feature
     pub fn supported_providers() -> Vec<&'static str> {
         #[allow(unused_mut)]
         let mut providers = Vec::new();
@@ -159,6 +209,8 @@ impl TtsEngine {
         providers.push("avspeech");
         #[cfg(feature = "kokoro")]
         providers.push("kokoro");
+        #[cfg(feature = "phonon")]
+        providers.push("phonon");
         #[cfg(feature = "openai-tts")]
         providers.push("openai");
         providers
@@ -200,6 +252,17 @@ impl TtsEngine {
                 }
                 if let Some(rate) = rate {
                     t.set_speed(rate);
+                }
+            }
+            #[cfg(feature = "phonon")]
+            Self::Phonon(t) => {
+                // Phonon does not expose a speed multiplier. Reject a rate
+                // preflight instead of silently ignoring a persisted setting.
+                if rate.is_some() {
+                    anyhow::bail!("the phonon provider does not support a speech rate");
+                }
+                if let Some(voice) = voice {
+                    t.set_voice(voice)?;
                 }
             }
             Self::Mock(_) => {}

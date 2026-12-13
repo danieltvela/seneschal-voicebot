@@ -52,6 +52,8 @@
     "parakeet_model_dir",
     "kokoro_model",
     "kokoro_voices",
+    "phonon_model_dir",
+    "phonon_voice_catalog",
     "vad_model",
     "eot_model_path",
   ]);
@@ -123,6 +125,12 @@
       );
       if (option?.voices) setForm("kokoro_voices", option.voices);
     }
+    if (field.key === "phonon_model_dir") {
+      const option = modelOptionsFor("phonon_model_dir").find(
+        (candidate) => candidate.value === value,
+      );
+      if (option?.catalog) setForm("phonon_voice_catalog", option.catalog);
+    }
     if (field.key === "eot_model_path") {
       const option = modelOptionsFor("eot_model_path").find(
         (candidate) => candidate.value === value,
@@ -164,6 +172,10 @@
     if (provider === "kokoro" && field.key.startsWith("openai_tts_")) return false;
     if (provider === "openai" && field.key.startsWith("avspeech_")) return false;
     if (provider === "openai" && field.key.startsWith("kokoro_")) return false;
+    if (provider !== "phonon" && field.key.startsWith("phonon_")) return false;
+    if (provider === "phonon" && field.key.startsWith("avspeech_")) return false;
+    if (provider === "phonon" && field.key.startsWith("kokoro_")) return false;
+    if (provider === "phonon" && field.key.startsWith("openai_tts_")) return false;
     return true;
   }
 

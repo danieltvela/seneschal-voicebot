@@ -76,7 +76,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "models-and-providers",
         "Modelos y proveedores",
         "Endpoints y modelos de LLM, STT, TTS, modelos locales, gestor de modelos y concierge.",
-        "llm stt tts modelo proveedor endpoint nemotron kokoro whisper parakeet nemotron magpie neMo",
+        "llm stt tts modelo proveedor endpoint nemotron kokoro phonon whisper parakeet nemotron magpie neMo",
         "models-and-providers.md"
     ),
     topic!(

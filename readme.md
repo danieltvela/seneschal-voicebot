@@ -109,6 +109,15 @@ cargo build --features avspeech --release
 cargo run --features avspeech --release
 ```
 
+**With Phonon 40m TTS (local CPU, highest Spanish quality):**
+
+```bash
+cargo build --features phonon --release
+TTS_PROVIDER=phonon PHONON_MODEL_DIR=models/phonon-40m-es \
+PHONON_VOICE_CATALOG=models/phonon-voices-es/voices.jsonl \
+PHONON_LANGUAGE=es cargo run --features phonon --release
+```
+
 **With Kokoro TTS (high-quality, ONNX-based):**
 
 ```bash
@@ -140,6 +149,7 @@ LIST_VOICES=1 cargo run
 
 The output depends on the `TTS_PROVIDER` setting:
 - `avspeech` - lists all AVSpeechSynthesizer voices (name, language, quality, gender, identifier)
+- `phonon` - lists the local Phonon checkpoint voices (name, locale, gender)
 - `kokoro` - lists all Kokoro ONNX voice styles (voice ID, language, gender)
 
 ---
@@ -310,7 +320,7 @@ brew install node
 
 ### Models Required
 
-The installer (`install.sh`) automatically downloads the legacy local models (Whisper STT, Silero VAD, and Kokoro TTS on Linux). The runtime Nemotron path needs the local Silero VAD and the Docker `nemotron-asr` REST service; its server-side VAD/endpointer is not used.
+The installer (`install.sh`) automatically downloads the local models (Whisper/Parakeet STT, Silero VAD, and Phonon TTS on Linux; Kokoro is the explicit fallback). Phonon 40m weights are CC BY-NC 4.0 and their Hugging Face repos are gated, so a first download needs `HF_TOKEN`. The runtime Nemotron path needs the local Silero VAD and the Docker `nemotron-asr` REST service; its server-side VAD/endpointer is not used.
 
 **What the installer downloads:**
 
@@ -318,7 +328,8 @@ The installer (`install.sh`) automatically downloads the legacy local models (Wh
 |-------|---------|--------|
 | Whisper STT | Legacy speech-to-text | HuggingFace (ggml-small.bin) |
 | Silero VAD | Legacy voice activity detection | sherpa-onnx (ggml-silero-vad.bin) |
-| Kokoro TTS | Text-to-speech (Linux) | Kokoro GitHub release |
+| Phonon 40m | Text-to-speech (Linux default, CPU) | HuggingFace gated, CC BY-NC 4.0 |
+| Kokoro TTS | Text-to-speech fallback | Kokoro GitHub release |
 | Nemotron ASR + Silero GGUF | Runtime STT + server-side endpointing | `docker/nemotron-asr/download-weights.sh` |
 
 #### Advanced: Manual Model Setup
@@ -362,7 +373,12 @@ wget https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_v
 # Place tokenizer.json, config.json, and ONNX files in the directory below
 ```
 
-**Optional: Kokoro TTS Models:**
+**Phonon 40m (default on Linux, CPU):** accept the CC BY-NC 4.0 terms on
+<https://huggingface.co/gradium/phonon-40m-es>, export `HF_TOKEN`, and run
+`./install.sh`. It downloads both checkpoints and the 25 Spanish voices. See
+[`doc/tts-phonon.md`](doc/tts-phonon.md) for manual layout and auditioning.
+
+**Optional: Kokoro TTS Models (fallback):**
 
 ```bash
 # Download Kokoro ONNX model and voices
@@ -465,7 +481,11 @@ Most configuration is done via environment variables (or `.env` file):
 | `AUDIO_INPUT_DEVICE` | - | Substring match of input device name; unset = system default |
 | `AUDIO_OUTPUT_DEVICE` | - | Substring match of output device name; unset = system default |
 | **TTS** | | |
-| `TTS_PROVIDER` | `kokoro` | Provider: `kokoro` (default, ONNX cross-platform) or `avspeech` (macOS AVSpeechSynthesizer) |
+| `TTS_PROVIDER` | `kokoro` | Provider: `phonon` (Phonon 40m CPU, installer Linux default), `kokoro` (ONNX cross-platform), `avspeech` (macOS AVSpeechSynthesizer) or `openai` |
+| `PHONON_MODEL_DIR` | `models/phonon-40m-es` | Local Phonon checkpoint directory (`--features phonon`) |
+| `PHONON_VOICE_CATALOG` | _(empty)_ | Optional Phonon `voices.jsonl`; empty uses checkpoint voices only |
+| `PHONON_LANGUAGE` | `es` | Phonon text-normalization language |
+| `PHONON_VOICE` | `default` | Phonon voice name (hot-swappable; installer uses `Iker`) |
 | `AVSPEECH_VOICE` | `""` | AVSpeechSynthesizer voice display name. Empty string = auto-select first available system voice. |
 | `AVSPEECH_RATE` | `0.55` | Normalized speech rate 0.0-1.0 (0.5 = 180 wpm, 0.55 = 215 wpm) |
 | `KOKORO_MODEL` | `models/kokoro-v1.0.onnx` | Kokoro ONNX model path |
@@ -632,7 +652,10 @@ cargo build --release
 # Build with AVSpeech TTS (macOS native)
 cargo build --release --features avspeech
 
-# Build with Kokoro TTS (ONNX)
+# Build with Phonon 40m TTS (native CPU runtime)
+cargo build --release --features phonon
+
+# Build with Kokoro TTS (ONNX fallback)
 cargo build --release --features kokoro
 
 # Build with TUI (terminal user interface)
@@ -742,7 +765,7 @@ AUDIO_INPUT_DEVICE="Poly Sync 20-M#1"   # second match (Bluetooth)
 
 - AVSpeech: Check voices are installed with `say -v ?`
 - Kokoro: Ensure models exist in `./models/` directory and `espeak-ng` is installed via `brew install espeak-ng`
-- Check feature flag: `--features kokoro` for Kokoro (default), `--features avspeech` for AVSpeech (macOS)
+- Check feature flag: `--features phonon` for Phonon, `--features kokoro` for Kokoro, `--features avspeech` for AVSpeech (macOS)
 
 ### High latency
 

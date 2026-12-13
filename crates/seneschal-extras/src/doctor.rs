@@ -388,14 +388,26 @@ pub fn static_checks(config: &Config, capabilities: &RuntimeCapabilities) -> Vec
                 "El bundle de voces Kokoro no existe en la ruta configurada.",
             ));
         }
-        "openai" => {
-            if config.openai_tts_url.trim().is_empty() {
-                checks.push(Diagnostic::error(
-                    "openai_tts",
-                    "OPENAI_TTS_URL está vacío.",
-                    "Configura la URL del servicio OpenAI-compatible de TTS.",
+        "phonon" => {
+            checks.push(path_check(
+                "phonon_model_dir",
+                &config.phonon_model_dir,
+                "El checkpoint Phonon no existe en la ruta configurada.",
+            ));
+            if !config.phonon_voice_catalog.trim().is_empty() {
+                checks.push(path_check(
+                    "phonon_voice_catalog",
+                    &config.phonon_voice_catalog,
+                    "El catálogo de voces Phonon no existe en la ruta configurada.",
                 ));
             }
+        }
+        "openai" if config.openai_tts_url.trim().is_empty() => {
+            checks.push(Diagnostic::error(
+                "openai_tts",
+                "OPENAI_TTS_URL está vacío.",
+                "Configura la URL del servicio OpenAI-compatible de TTS.",
+            ));
         }
         _ => {}
     }
@@ -589,6 +601,7 @@ fn tts_voice(config: &Config) -> String {
     match config.tts_provider.as_str() {
         "avspeech" => config.avspeech_voice.clone(),
         "kokoro" => config.kokoro_voice.clone(),
+        "phonon" => config.phonon_voice.clone(),
         "openai" => config.openai_tts_voice.clone(),
         _ => String::new(),
     }

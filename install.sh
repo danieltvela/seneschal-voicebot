@@ -57,11 +57,48 @@ case "$(uname -m)" in
 esac
 TARBALL="voicebot-${ARCH_TRIPLE}-${PLATFORM}.tar.gz"
 
-# TTS defaults — overridden at runtime by select_voice_macos / select_voice_kokoro
+# TTS defaults — overridden at runtime by the voice/model selectors.
 DEFAULT_TTS_PROVIDER="avspeech"
 DEFAULT_TTS_VOICE="Marisol (Enhanced)"
 DEFAULT_KOKORO_VOICE="es_xb"
 DEFAULT_KOKORO_LANG="es"
+DEFAULT_PHONON_MODEL_VARIANT="es"
+DEFAULT_PHONON_LANGUAGE="es"
+DEFAULT_PHONON_VOICE="Iker"
+
+# Phonon 40m is CC BY-NC 4.0 and gated on Hugging Face. The installer pins the
+# revisions it was designed against; the runtime itself never downloads.
+PHONON_ES_REVISION="10ebf088aa5f45982b1c418ecba239e6198efa40"
+PHONON_MULTILINGUAL_REVISION="6cd789ef4d045ecaaf164e8c49483f90f7346c48"
+PHONON_VOICES_REVISION="bedb08b99d9e5470eb17fc0005b0049c7e54f748"
+PHONON_VOICES_JSONL_SHA="6890f7c6b9edad0169cce4d46125920d0948bd7f48b3768dec0f06d7d3ad3a9b"
+
+# voice id | SHA-256. Names are read from the official catalog at install time.
+PHONON_ES_VOICES='b6FvJAiokjdqIti4|0bc37938a306a35f6c9f8ea53ccca14c5fc8b5575850f0cd15b352f4c3ce826e
+3p0eIGbkmny71GlA|275928c11b3c8b02e51c72653d060433e1d73a01458ef21b18e9a7f5cbd5205c
+c9wqBDmQiBie5q6Y|4857d013c7502e4d074778b17122e85919bffa52741a0072e412dd3926853dcb
+rmLBOdHrfkFym9MM|6ed37f47fe59674b0c9f2c099ab983d4a847ca14d09aedf80f1608a11148c757
+u2UscyAnHilpiwmf|edd14cc89944ec7a9b1a87cc6be6f371f1a56791d344d921f850e2106e6dee9e
+4701YgRXjkBcg6sL|74c6bf732b76478e77072d21feca13b0bf0c664eccd2186902a63ba0d9effe59
+jvPx8j8zLGQ3utZz|be8c5f329070f40c39007bea13cee9503fe71599704cfe55c67d6eb51f5e6eb2
+tIjCgP8v3RY8UpgM|fc8828dcdad4a09b7066b9008b108b77976ec4880d531da7761ded9a431bd208
+t-_TS1e-0GzDAX02|25c6df91a261bcb96d9e5152c9b0988398859c0e6f4ee5f08dd577fd3bd0300d
+fghJGlv90qu8OJ36|60656e9cd518454850a7e6ecacb953572a4a23f0a358fe3b4fb946b67f6bf934
+Ejb29qHnSOK0cIHY|471332253b2f76c406e395230453a7a737708cca18461237cfce0239430cb071
+FaLVVqpFQcDOtq45|31a3837cc6705f37f95c27282ebeba71609b32204622245a6436258cd3d3497d
+Sx8m6WdXBG06zwZT|8756dddf95fa449d0e5a8649c6a242a460329c53e2f870bbe6ed744d0573a251
+s58clrg2fe0MO7Y-|ab923d4fd9ed09954e3a91c61780bcd536f5bb5787e1d0541cb6ff56dd7ff531
+evfxKSxpDIhmsNoq|549f2a8dec851b967edbbd67b29d2da0799eec9ec2fefb5b0ec8aa99436d3eea
+KJpIQlbYrZPA4aLq|b5bcbbce39a6332b2f79067be19688753c28c1fc4053bf41fd4608d54c24e1ee
+qG5BXOJYrKEnXLIX|3d5590357dbd87b697a14573bbdc1f29e2abc5b6cd8a5e9ed3c98e325dede435
+VDwnGxAo68C8U8vC|ccb1b88e3899db1cb7ba71007d08ed56dd743882214f0495b67feab89850ffe0
+F05gqkzX7WhKVpSL|08159aad0d92cb391361abaf8c4bf6ac0d8358ab1514cce8cf5c89b448395ce5
+ax7dW1XB0eiMfHgO|128eeba9b5f5c6d336e1246ae20a40765fba8e5ac268aafa691b98bce1e0acfd
+ALczEazoF4n6PmGl|f4ebe6b59ebfa09339cb4c15c9c8f0af72fb6cecd9feb1f550dee0d95c8092c1
+G5HLUsQd659UtRe7|fba1a4349c3c86aabc58d6570a82fac0ed643e5e7aa97b52a3ede6b792e6d420
+BkuASiOJRrJEB5qA|d32ad93e71b8c726a8f1aac62f276db82346fc1a74a02cfc18ce2b867cf20a07
+PwgPEaweQILZdGc4|91af1c0e9233b3069fab26eabd191e6be4d7825eff5d5e1ce3034fbd8f7fcf24
+EQcQFGkYfMn5YJgx|c419a49606182c98e06c369d0cfb9b66cc0f16bfdbc70490fa7daf2289144986'
 
 # ── All installer logic (inlined from scripts/lib-installer-common.sh) ─────
 
@@ -230,6 +267,12 @@ _apply_defaults() {
     KOKORO_VOICES_URL="${KOKORO_VOICES_URL:-https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin}"
     VAD_MODEL_URL="${VAD_MODEL_URL:-https://huggingface.co/ggml-org/silero-v5.1.2/resolve/main/ggml-silero-v5.1.2.bin}"
     PARAKEET_MODEL_BASE="${PARAKEET_MODEL_BASE:-https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main}"
+    PHONON_ES_MODEL_BASE="${PHONON_ES_MODEL_BASE:-https://huggingface.co/gradium/phonon-40m-es/resolve/${PHONON_ES_REVISION}}"
+    PHONON_MULTILINGUAL_MODEL_BASE="${PHONON_MULTILINGUAL_MODEL_BASE:-https://huggingface.co/gradium/phonon-40m-multilingual/resolve/${PHONON_MULTILINGUAL_REVISION}}"
+    PHONON_VOICES_BASE="${PHONON_VOICES_BASE:-https://huggingface.co/gradium/phonon-voices/resolve/${PHONON_VOICES_REVISION}}"
+    PHONON_MODEL_VARIANT="${PHONON_MODEL_VARIANT:-$DEFAULT_PHONON_MODEL_VARIANT}"
+    PHONON_VOICE="${PHONON_VOICE:-$DEFAULT_PHONON_VOICE}"
+    PHONON_LANGUAGE="${PHONON_LANGUAGE:-$DEFAULT_PHONON_LANGUAGE}"
     # Smart Turn v3.2 is the end-of-turn model required by the conversational
     # turn policy. The installer treats it as required, like the VAD.
     EOT_MODEL_URL="${EOT_MODEL_URL:-https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx}"
@@ -284,6 +327,107 @@ download() {
     else
         error "Neither curl nor wget found. Please install one and re-run."
     fi
+}
+
+# ── Hugging Face token: env, HF_TOKEN_PATH, or `hf auth login` cache ─────────
+# Never printed or written to the generated configuration.
+hf_token() {
+    if [ -n "${HF_TOKEN:-}" ]; then
+        printf "%s" "${HF_TOKEN//[$'\r\n']/}"
+        return
+    fi
+    _token_file="${HF_TOKEN_PATH:-}"
+    if [ -z "$_token_file" ]; then
+        _hf_home="${HF_HOME:-${XDG_CACHE_HOME:-${HOME}/.cache}/huggingface}"
+        _token_file="${_hf_home}/token"
+    fi
+    if [ -f "$_token_file" ]; then
+        tr -d '\r\n' < "$_token_file"
+    fi
+}
+
+download_hf() {
+    _url="$1"; _dest="$2"; _label="$3"
+    _token="$(hf_token)"
+    info "  Downloading: $_label"
+    if command -v curl >/dev/null 2>&1; then
+        if [ -n "$_token" ]; then
+            # Keep the bearer token out of argv and logs.
+            _hf_header="$(mktemp)"
+            chmod 600 "$_hf_header"
+            printf 'header = "Authorization: Bearer %s"\n' "$_token" > "$_hf_header"
+            if curl -fsSL --progress-bar -K "$_hf_header" -o "$_dest" "$_url"; then
+                _hf_rc=0
+            else
+                _hf_rc=$?
+            fi
+            rm -f "$_hf_header"
+            if [ "$_hf_rc" != "0" ]; then
+                rm -f "$_dest"
+                error "Download failed (gated model?): $_url
+
+  Accept the model terms in a browser and export HF_TOKEN (or run 'hf auth login'):
+    https://huggingface.co/gradium/phonon-40m-es
+    https://huggingface.co/gradium/phonon-40m-multilingual"
+            fi
+        elif ! curl -fsSL --progress-bar -o "$_dest" "$_url"; then
+            rm -f "$_dest"
+            error "Download failed (gated model?): $_url
+
+  Phonon 40m requires accepting its CC BY-NC 4.0 terms on Hugging Face and a token:
+    export HF_TOKEN=...    # or: hf auth login
+  Accept at:
+    https://huggingface.co/gradium/phonon-40m-es
+    https://huggingface.co/gradium/phonon-40m-multilingual"
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if [ -n "$_token" ]; then
+            error "Gated Phonon downloads need curl when HF_TOKEN is set (wget would expose the token in argv). Install curl and re-run."
+        fi
+        if ! wget -q --show-progress -O "$_dest" "$_url"; then
+            rm -f "$_dest"
+            error "Download failed (gated model?): $_url — accept the terms and set HF_TOKEN."
+        fi
+    else
+        error "Neither curl nor wget found. Please install one and re-run."
+    fi
+}
+
+# download_checked URL DEST SIZE SHA256 LABEL
+# Size-only validation is used for the small gated JSON files whose Hugging Face
+# API does not expose a SHA-256; everything else is checksum-pinned.
+download_checked() {
+    _url="$1"; _dest="$2"; _size="$3"; _sha="$4"; _label="$5"
+    if [ -f "$_dest" ]; then
+        _actual_size=$(wc -c < "$_dest" | tr -d ' ')
+        _sha_ok=1
+        if [ -n "$_sha" ]; then
+            _actual_sha=$(sha256_file "$_dest")
+            [ "$_actual_sha" = "$_sha" ] || _sha_ok=0
+        fi
+        if [ "$_actual_size" = "$_size" ] && [ "$_sha_ok" = "1" ]; then
+            info "  Already present and verified ($(basename "$_dest")) — skipping."
+            return
+        fi
+        warn "  Existing $(basename "$_dest") is incomplete or corrupt — replacing."
+        rm -f "$_dest"
+    fi
+    _part="${_dest}.part"
+    rm -f "$_part"
+    download_hf "$_url" "$_part" "$_label"
+    _actual_size=$(wc -c < "$_part" | tr -d ' ')
+    if [ "$_actual_size" != "$_size" ]; then
+        rm -f "$_part"
+        error "Size mismatch for $_label: expected $_size bytes, got $_actual_size"
+    fi
+    if [ -n "$_sha" ]; then
+        _actual_sha=$(sha256_file "$_part")
+        if [ "$_actual_sha" != "$_sha" ]; then
+            rm -f "$_part"
+            error "SHA-256 mismatch for $_label: expected $_sha, got $_actual_sha"
+        fi
+    fi
+    mv "$_part" "$_dest"
 }
 
 # ── Utility: SHA-256 of a file (Linux sha256sum / macOS shasum) ───────────────
@@ -516,6 +660,87 @@ configure_stt_provider() {
         *)          _STT_CHOICE="parakeet" ;;
     esac
     info "  Selected STT: $_STT_CHOICE"
+}
+
+# ── Step 3.6: TTS provider selection ─────────────────────────────────────────
+# Linux defaults to Phonon on CPU; Kokoro remains available explicitly.
+configure_tts_provider() {
+    step "Configuring TTS (text-to-speech)"
+
+    if [ "$OS" = "Darwin" ]; then
+        _TTS_CHOICE="avspeech"
+        _PHONON_MODEL_VARIANT=""
+        info "  macOS: AVSpeechSynthesizer (no model download)"
+        return
+    fi
+
+    _tts_env=$(printf "%s" "${TTS_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
+    case "$_tts_env" in
+        phonon|kokoro)
+            _TTS_CHOICE="$_tts_env"
+            info "  TTS provider from TTS_PROVIDER env: $_TTS_CHOICE"
+            ;;
+        "")
+            _choice=$(pick_from_list "TTS engine (Linux)" 1 \
+                "Phonon 40m (recommended — CPU, best Spanish quality)" \
+                "Kokoro (lightweight ONNX, lower quality)")
+            case "$_choice" in
+                "Kokoro"*) _TTS_CHOICE="kokoro" ;;
+                *)         _TTS_CHOICE="phonon" ;;
+            esac
+            ;;
+        *)
+            warn "  Unknown TTS_PROVIDER '$_tts_env' (expected: phonon | kokoro)."
+            _TTS_CHOICE="phonon"
+            ;;
+    esac
+
+    if [ "$_TTS_CHOICE" = "phonon" ]; then
+        _PHONON_MODEL_VARIANT=$(printf "%s" "${PHONON_MODEL_VARIANT:-$DEFAULT_PHONON_MODEL_VARIANT}" | tr '[:upper:]' '[:lower:]')
+        case "$_PHONON_MODEL_VARIANT" in
+            es|multilingual) ;;
+            *)
+                warn "  Unknown PHONON_MODEL_VARIANT '$_PHONON_MODEL_VARIANT'; using 'es'."
+                _PHONON_MODEL_VARIANT="es"
+                ;;
+        esac
+        _phonon_lang=$(printf "%s" "${PHONON_LANGUAGE:-$DEFAULT_PHONON_LANGUAGE}" | tr '[:upper:]' '[:lower:]')
+        case "$_PHONON_MODEL_VARIANT:$_phonon_lang" in
+            es:es|multilingual:en|multilingual:fr|multilingual:de|multilingual:es|multilingual:pt) ;;
+            *)
+                warn "  PHONON_LANGUAGE '$_phonon_lang' no encaja con el checkpoint '$_PHONON_MODEL_VARIANT'; usando 'es'."
+                _phonon_lang="es"
+                ;;
+        esac
+        export PHONON_LANGUAGE="$_phonon_lang"
+        info "  Selected TTS: Phonon 40m ($_PHONON_MODEL_VARIANT initial checkpoint, lang=$_phonon_lang)"
+        info "  License: Phonon 40m weights are CC BY-NC 4.0 (non-commercial)."
+        info "  Both Spanish and multilingual checkpoints plus 25 Spanish voices will be installed."
+
+        _phonon_needs_token=0
+        for _checkpoint in phonon-40m-es phonon-40m-multilingual; do
+            for _f in config.json tokenizer.json model.q8.gguf default-voice.safetensors; do
+                [ -f "$SENESCHAL_MODELS_DIR/$_checkpoint/$_f" ] || _phonon_needs_token=1
+            done
+        done
+        if [ "$_phonon_needs_token" = "1" ] && [ -z "$(hf_token)" ]; then
+            error "Phonon 40m needs a Hugging Face token for its gated CC BY-NC 4.0 weights.
+
+  1. Accept the terms (non-commercial use):
+       https://huggingface.co/gradium/phonon-40m-es
+       https://huggingface.co/gradium/phonon-40m-multilingual
+  2. Export a token or run 'hf auth login':
+       export HF_TOKEN=...
+  3. Re-run this installer.
+
+  Or install without Phonon:
+       TTS_PROVIDER=kokoro ./install.sh"
+        fi
+        info "  Accept the model terms on Hugging Face; gated downloads use HF_TOKEN."
+    else
+        _PHONON_MODEL_VARIANT=""
+        info "  Selected TTS: Kokoro ONNX"
+    fi
 }
 
 install_whisper_model() {
@@ -1048,6 +1273,123 @@ test_voice_macos() {
     fi
 }
 
+# ── Phonon 40m checkpoints + Spanish voice pack ──────────────────────────────
+install_phonon_checkpoint() {
+    _id="$1"; _label="$2"; _base="$3"
+    _config_size="$4"; _tokenizer_size="$5"
+    _gguf_sha="$6"; _voice_sha="$7"
+    _dir="$SENESCHAL_MODELS_DIR/$_id"
+    mkdir -p "$_dir"
+    info "  Installing $_label in $_dir"
+    download_checked "$_base/config.json" "$_dir/config.json" \
+        "$_config_size" "" "$_label config.json"
+    download_checked "$_base/tokenizer.json" "$_dir/tokenizer.json" \
+        "$_tokenizer_size" "" "$_label tokenizer.json"
+    download_checked "$_base/model.q8.gguf" "$_dir/model.q8.gguf" \
+        74553568 "$_gguf_sha" "$_label model.q8.gguf"
+    download_checked "$_base/default-voice.safetensors" \
+        "$_dir/default-voice.safetensors" 256136 "$_voice_sha" \
+        "$_label default voice"
+}
+
+install_phonon_models() {
+    step "Installing Phonon TTS (both checkpoints + Spanish voices)"
+    info "  Weights: CC BY-NC 4.0. Do not use commercially without a license."
+    install_phonon_checkpoint "phonon-40m-es" "Phonon 40m Spanish" \
+        "$PHONON_ES_MODEL_BASE" 4634 278837 \
+        "b90d5897e5e663c56a8975a8b2d6f7db557b9bad59ad82a82361ac56614c2a5c" \
+        "be8c5f329070f40c39007bea13cee9503fe71599704cfe55c67d6eb51f5e6eb2"
+    install_phonon_checkpoint "phonon-40m-multilingual" "Phonon 40m multilingual" \
+        "$PHONON_MULTILINGUAL_MODEL_BASE" 4674 277749 \
+        "96fa067813244e0c6c5997b98ec2596b65ec8574b14916b48e97db056ff97e27" \
+        "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a"
+
+    _voices_dir="$SENESCHAL_MODELS_DIR/phonon-voices-es"
+    mkdir -p "$_voices_dir/voices"
+    download_checked "$PHONON_VOICES_BASE/voices.jsonl" \
+        "$_voices_dir/voices.jsonl" 51922 "$PHONON_VOICES_JSONL_SHA" \
+        "Phonon voice catalog"
+    _count=0
+    _OLD_IFS="$IFS"
+    IFS='
+'
+    for _row in $PHONON_ES_VOICES; do
+        IFS='|'
+        set -- $_row
+        _voice_id="$1"; _voice_sha="$2"
+        IFS='
+'
+        download_checked "$PHONON_VOICES_BASE/voices/$_voice_id.safetensors" \
+            "$_voices_dir/voices/$_voice_id.safetensors" 256136 "$_voice_sha" \
+            "Phonon voice $_voice_id"
+        _count=$((_count + 1))
+    done
+    IFS="$_OLD_IFS"
+    info "  Phonon installed: 2 checkpoints, $_count Spanish voices."
+}
+
+select_voice_phonon() {
+    step "Selecting Phonon TTS model and voice"
+    _voice_bin="$SENESCHAL_BIN_DIR/seneschal"
+    _PHONON_MODEL_DIR="$SENESCHAL_MODELS_DIR/phonon-40m-$_PHONON_MODEL_VARIANT"
+    _PHONON_VOICE_CATALOG="$SENESCHAL_MODELS_DIR/phonon-voices-es/voices.jsonl"
+
+    if [ ! -x "$_voice_bin" ]; then
+        warn "  seneschal binary not yet installed — cannot enumerate Phonon voices."
+        warn "  Using defaults: $_PHONON_MODEL_VARIANT / $PHONON_VOICE"
+        SELECTED_PHONON_MODEL_DIR="$_PHONON_MODEL_DIR"
+        SELECTED_PHONON_VOICE_CATALOG="$_PHONON_VOICE_CATALOG"
+        SELECTED_PHONON_VOICE="$PHONON_VOICE"
+        SELECTED_PHONON_LANGUAGE="$PHONON_LANGUAGE"
+        return
+    fi
+
+    _list_out=$(PHONON_MODEL_DIR="$_PHONON_MODEL_DIR" \
+                PHONON_VOICE_CATALOG="$_PHONON_VOICE_CATALOG" \
+                PHONON_LANGUAGE="$PHONON_LANGUAGE" \
+                PHONON_VOICE="$PHONON_VOICE" \
+                TTS_PROVIDER=phonon \
+                "$_voice_bin" --list-voices 2>&1) || _list_out=""
+    _ids_file="$(mktemp)"
+    if [ -n "$_list_out" ]; then
+        printf "%s\n" "$_list_out" \
+            | awk 'NR>3 && $1 != "Total:" && NF >= 3 {print $1}' > "$_ids_file"
+    fi
+    if [ ! -s "$_ids_file" ]; then
+        warn "  Could not enumerate Phonon voices. Using default: $PHONON_VOICE"
+        SELECTED_PHONON_VOICE="$PHONON_VOICE"
+        SELECTED_PHONON_MODEL_DIR="$_PHONON_MODEL_DIR"
+        SELECTED_PHONON_VOICE_CATALOG="$_PHONON_VOICE_CATALOG"
+        SELECTED_PHONON_LANGUAGE="$PHONON_LANGUAGE"
+        rm -f "$_ids_file"
+        return
+    fi
+
+    _args=""
+    while IFS= read -r _line; do
+        [ -z "$_line" ] && continue
+        if [ -z "$_args" ]; then _args="$_line"; else _args="$_args|$_line"; fi
+    done < "$_ids_file"
+    _OLD_IFS="$IFS"
+    IFS='|'
+    # shellcheck disable=SC2086
+    set -- $_args
+    IFS="$_OLD_IFS"
+    _def_idx=1; _ii=1
+    for _v in "$@"; do
+        if [ "$_v" = "$PHONON_VOICE" ]; then _def_idx=$_ii; break; fi
+        _ii=$((_ii + 1))
+    done
+    _chosen=$(pick_from_list "Choose a Phonon voice ($_PHONON_MODEL_VARIANT checkpoint)" "$_def_idx" "$@")
+    rm -f "$_ids_file"
+    SELECTED_PHONON_VOICE="$_chosen"
+    SELECTED_PHONON_MODEL_DIR="$_PHONON_MODEL_DIR"
+    SELECTED_PHONON_VOICE_CATALOG="$_PHONON_VOICE_CATALOG"
+    SELECTED_PHONON_LANGUAGE="$PHONON_LANGUAGE"
+    info "  Selected Phonon checkpoint: $_PHONON_MODEL_VARIANT"
+    info "  Selected Phonon voice: $SELECTED_PHONON_VOICE ($SELECTED_PHONON_LANGUAGE)"
+}
+
 # ── Voice selection: Linux Kokoro ────────────────────────────────────────────
 select_voice_kokoro() {
     step "Selecting Kokoro TTS voice"
@@ -1561,10 +1903,16 @@ RULES
 - If essential data is missing, state what's missing in a declarative sentence."
     fi
 
-    # TTS config block based on OS selection
+    # TTS config block based on the selected backend.
     if [ "$OS" = "Darwin" ] && [ -n "${SELECTED_VOICE:-}" ]; then
         _tts_config="tts_provider = \"avspeech\"
 avspeech_voice = \"${SELECTED_VOICE}\""
+    elif [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
+        _tts_config="tts_provider = \"phonon\"
+phonon_model_dir = \"${SELECTED_PHONON_MODEL_DIR:-${SENESCHAL_MODELS_DIR}/phonon-40m-${_PHONON_MODEL_VARIANT:-es}}\"
+phonon_voice_catalog = \"${SELECTED_PHONON_VOICE_CATALOG:-${SENESCHAL_MODELS_DIR}/phonon-voices-es/voices.jsonl}\"
+phonon_language = \"${SELECTED_PHONON_LANGUAGE:-es}\"
+phonon_voice = \"${SELECTED_PHONON_VOICE:-Iker}\""
     else
         _tts_config="tts_provider = \"kokoro\"
 kokoro_voice = \"${SELECTED_KOKORO_VOICE:-es_xb}\"
@@ -1696,7 +2044,7 @@ install_launcher() {
     if [ "$OS" = "Darwin" ]; then
         _default_tts="avspeech"
     else
-        _default_tts="kokoro"
+        _default_tts="phonon"
     fi
     cat > "$_launcher" << LAUNCHEOF
 #!/bin/sh
@@ -1780,6 +2128,17 @@ smoke_test() {
         else
             warn "  Smoke test inconclusive (say returned non-zero)."
         fi
+    elif [ "$OS" = "Linux" ] && [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
+        if PHONON_MODEL_DIR="${SELECTED_PHONON_MODEL_DIR:-${SENESCHAL_MODELS_DIR}/phonon-40m-${_PHONON_MODEL_VARIANT:-es}}" \
+           PHONON_VOICE_CATALOG="${SELECTED_PHONON_VOICE_CATALOG:-${SENESCHAL_MODELS_DIR}/phonon-voices-es/voices.jsonl}" \
+           PHONON_LANGUAGE="${SELECTED_PHONON_LANGUAGE:-es}" \
+           PHONON_VOICE="${SELECTED_PHONON_VOICE:-Iker}" \
+           TTS_PROVIDER=phonon \
+           "$_voice_bin" --list-voices >/dev/null 2>&1; then
+            info "  Smoke test passed (Phonon checkpoint and voices loaded)."
+        else
+            warn "  Smoke test inconclusive — seneschal could not load Phonon."
+        fi
     elif [ "$OS" = "Linux" ] && [ -n "${SELECTED_KOKORO_VOICE:-}" ]; then
         # Use the binary's --list-voices as a no-op health check.
         if KOKORO_MODEL="$SENESCHAL_MODELS_DIR/kokoro-v1.0.onnx" \
@@ -1836,6 +2195,7 @@ main() {
     check_dependencies
     prompt_calendar_reminders
     setup_directories
+    configure_tts_provider
     install_binary
     configure_stt_provider
     if [ "$_STT_CHOICE" = "whisper" ]; then
@@ -1859,6 +2219,9 @@ main() {
     # Kokoro enumerator invokes the binary.
     if [ "$OS" = "Darwin" ]; then
         select_voice_macos
+    elif [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
+        install_phonon_models
+        select_voice_phonon
     else
         install_kokoro_models
         select_voice_kokoro

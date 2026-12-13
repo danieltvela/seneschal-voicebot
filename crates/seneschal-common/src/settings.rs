@@ -93,6 +93,14 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kokoro_voices: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonon_model_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonon_voice_catalog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonon_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonon_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_tts_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_tts_voice: Option<String>,
@@ -333,6 +341,34 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         tier: SettingTier::Hot,
     },
     SettingSpec {
+        key: "phonon_model_dir",
+        label: "Phonon model directory",
+        category: "tts",
+        env_var: "PHONON_MODEL_DIR",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "phonon_voice_catalog",
+        label: "Phonon voice catalog",
+        category: "tts",
+        env_var: "PHONON_VOICE_CATALOG",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "phonon_language",
+        label: "Phonon language",
+        category: "tts",
+        env_var: "PHONON_LANGUAGE",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "phonon_voice",
+        label: "Phonon voice",
+        category: "tts",
+        env_var: "PHONON_VOICE",
+        tier: SettingTier::Hot,
+    },
+    SettingSpec {
         key: "openai_tts_url",
         label: "OpenAI TTS URL",
         category: "tts",
@@ -471,6 +507,10 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
         "kokoro_model" => serde_json::json!(config.kokoro_model),
         "kokoro_voices" => serde_json::json!(config.kokoro_voices),
         "kokoro_speed" => serde_json::json!(config.kokoro_speed),
+        "phonon_model_dir" => serde_json::json!(config.phonon_model_dir),
+        "phonon_voice_catalog" => serde_json::json!(config.phonon_voice_catalog),
+        "phonon_language" => serde_json::json!(config.phonon_language),
+        "phonon_voice" => serde_json::json!(config.phonon_voice),
         "openai_tts_url" => serde_json::json!(config.openai_tts_url),
         "openai_tts_voice" => serde_json::json!(config.openai_tts_voice),
         "openai_tts_speed" => serde_json::json!(config.openai_tts_speed),

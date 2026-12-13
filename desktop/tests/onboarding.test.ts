@@ -183,6 +183,25 @@ describe("onboarding helpers", () => {
     expect(localBackend({ sttProvider: "speech", ttsProvider: "avspeech" })).toBe(false);
   });
 
+  it("selects the Spanish Phonon checkpoint and its voice pack", () => {
+    const entries = [
+      model({ id: "phonon-40m-es", backend: "phonon", purpose: "tts", requires: ["phonon-voices-es"] }),
+      model({ id: "phonon-40m-multilingual", backend: "phonon", purpose: "tts", requires: ["phonon-voices-es"] }),
+      model({ id: "phonon-voices-es", backend: "phonon_voices", purpose: "tts" }),
+      model({ id: "smart-turn", backend: "smart_turn", purpose: "eot" }),
+    ];
+    const cat = catalog(entries);
+    expect(
+      relevantModels(cat, { sttProvider: "speech", ttsProvider: "phonon" }).map(
+        (entry) => entry.id,
+      ),
+    ).toEqual(["phonon-40m-es", "phonon-40m-multilingual", "phonon-voices-es", "smart-turn"]);
+    expect(
+      defaultModelIds(cat, { sttProvider: "speech", ttsProvider: "phonon" }),
+    ).toEqual(["phonon-40m-es", "phonon-voices-es", "smart-turn"]);
+    expect(localBackend({ sttProvider: "speech", ttsProvider: "phonon" })).toBe(true);
+  });
+
   it("requires healthy matching NeMo services before continuing", () => {
     expect(
       nemoReady([

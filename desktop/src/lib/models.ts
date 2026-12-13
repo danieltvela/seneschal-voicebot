@@ -9,6 +9,8 @@ export type ModelBackend =
   | "parakeet"
   | "silero"
   | "kokoro"
+  | "phonon"
+  | "phonon_voices"
   | "smart_turn"
   | "nemotron_asr"
   | "magpie_tts";
@@ -273,6 +275,8 @@ export interface ModelOption {
   modelId: string;
   /** Paired voices path for Kokoro bundles. */
   voices?: string;
+  /** Paired JSONL catalog for Phonon checkpoints. */
+  catalog?: string;
   /** Pinned SHA-256, for the EOT model. */
   sha256?: string;
 }
@@ -336,6 +340,36 @@ export function modelOptionsForField(
           modelId: model.id,
         }))
         .filter((option) => option.value !== "");
+    case "phonon_model_dir": {
+      const voices = installed.find((model) => model.backend === "phonon_voices");
+      const catalogPath = voices
+        ? managedFilePath(catalog, voices, (path) => path.endsWith(".jsonl"))
+        : null;
+      return installed
+        .filter((model) => model.backend === "phonon")
+        .map((model): ModelOption | null => {
+          const first = model.files[0]?.path ?? "";
+          const dir = first.includes("/") ? first.slice(0, first.lastIndexOf("/")) : "";
+          if (!dir) return null;
+          const root = catalog.root.replace(/\/+$/, "");
+          return {
+            value: `${root}/${dir}`,
+            label: model.label,
+            modelId: model.id,
+            catalog: catalogPath ?? undefined,
+          };
+        })
+        .filter((option): option is ModelOption => option !== null);
+    }
+    case "phonon_voice_catalog":
+      return installed
+        .filter((model) => model.backend === "phonon_voices")
+        .map((model) => ({
+          value: managedFilePath(catalog, model, (path) => path.endsWith(".jsonl")) ?? "",
+          label: model.label,
+          modelId: model.id,
+        }))
+        .filter((option) => option.value !== "");
     case "eot_model_path":
       return installed
         .filter((model) => model.backend === "smart_turn")
@@ -363,6 +397,8 @@ export function isModelField(key: string): boolean {
     "parakeet_model_dir",
     "kokoro_model",
     "kokoro_voices",
+    "phonon_model_dir",
+    "phonon_voice_catalog",
     "vad_model",
     "eot_model_path",
   ].includes(key);

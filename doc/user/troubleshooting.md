@@ -37,6 +37,18 @@ mensajes nuevos.
 - Prueba el altavoz desde el escritorio.
 - En OpenAI TTS, revisa URL, voz y frecuencia de muestreo.
 
+## Phonon no arranca o no descarga
+
+- Comprueba que `--features phonon` esté compilado (`./linux-seneschal.sh` lo incluye).
+- Verifica que `PHONON_MODEL_DIR` contenga `config.json`, `tokenizer.json`,
+  `model.q8.gguf` y `default-voice.safetensors`.
+- Si falla la descarga con 401/403, acepta los términos CC BY-NC 4.0 en
+  Hugging Face y exporta `HF_TOKEN`, o ejecuta `hf auth login`.
+- `--list-voices` debe mostrar las 25 voces si el catálogo está instalado.
+- El checkpoint español solo admite `PHONON_LANGUAGE=es`; el multilingual
+  admite `en`, `fr`, `de`, `es` y `pt`.
+- Phonon no tiene ajuste de velocidad; `KOKORO_SPEED` no le afecta.
+
 ## El micrófono no captura
 
 - Revisa los permisos del sistema.
