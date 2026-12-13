@@ -109,7 +109,8 @@ escribe rutas absolutas dentro de `$SENESCHAL_HOME/models`.
 
 ### Lanzador Linux
 
-`linux-seneschal.sh` usa Phonon por defecto:
+`linux-seneschal.sh` usa Phonon por defecto y la voz `Nuno` si
+`PHONON_VOICE` no está definida:
 
 ```bash
 ./linux-seneschal.sh

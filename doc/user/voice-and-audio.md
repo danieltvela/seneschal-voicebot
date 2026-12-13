@@ -43,8 +43,9 @@ de velocidad; Kokoro, OpenAI y AVSpeech sí. El volumen maestro
 `PHONON_MODEL_DIR`, `PHONON_VOICE_CATALOG`, `PHONON_LANGUAGE` y
 `PHONON_VOICE` configuran Phonon. Cambiar de checkpoint o de idioma requiere
 reiniciar; cambiar de voz no. El instalador Linux deja Phonon con el
-checkpoint español, el catálogo de 25 voces y la voz `Iker`. Detalle completo
-en [`doc/tts-phonon.md`](../tts-phonon.md).
+checkpoint español, el catálogo de 25 voces y la voz `Iker`; el lanzador
+`./linux-seneschal.sh` usa `Nuno` si no defines `PHONON_VOICE`. Detalle
+completo en [`doc/tts-phonon.md`](../tts-phonon.md).
 
 `OPENAI_TTS_URL`, `OPENAI_TTS_VOICE`, `OPENAI_TTS_SPEED` y
 `OPENAI_TTS_SAMPLE_RATE` configuran el proveedor OpenAI. MagpieTTS requiere

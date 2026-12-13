@@ -228,7 +228,7 @@ if [ "$TTS_PROVIDER" = "phonon" ]; then
             exit 1
             ;;
     esac
-    PHONON_VOICE="${PHONON_VOICE:-Iker}"
+    PHONON_VOICE="${PHONON_VOICE:-Nuno}"
     export PHONON_MODEL_DIR PHONON_VOICE_CATALOG PHONON_LANGUAGE PHONON_VOICE
 
     phonon_missing=()
