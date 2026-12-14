@@ -21,6 +21,8 @@ concierge o a especialistas externos.
 - `STT_PROVIDER`: `nemotron` por defecto; también `whisper`, `parakeet`,
   `speech` y `openai` cuando la compilación los incluye.
 - `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`, `STT_API_KEY`.
+- `STT_UPLOAD_MAX_TAIL_MS` limita opcionalmente el silencio final del WAV de
+  Nemotron sin recortar el PCM interno.
 - `WHISPER_MODEL`, `PARAKEET_MODEL_DIR` para proveedores legacy.
 - `VAD_MODEL` para el modelo Silero.
 

@@ -69,10 +69,29 @@ without it. A source build without the feature, or a runtime with a missing
 model/SHA mismatch, falls back to the timing-only policy with a warning.
 `make qa` never loads a model.
 
+`TurnPolicy` can overlap the ASR decode with the **short, high-confidence**
+commit grace (`TURN_OVERLAP_ASR_GRACE`, default off). The overlap applies only
+when EOT is in the high band, the transcript is complete, there is no explicit
+wait and the grace is below the profile's max hold. The deadline is anchored at
+the acoustic close; if it has already elapsed when the authoritative final
+arrives, the turn commits immediately. Mid/low EOT, incomplete tails, explicit
+waits and max-hold/re-engage turns keep the historical post-final wait. The
+option is restart-tier and reversible to `false`.
+
 Legacy providers emit `SpeechEvent::EotCandidate` at `SegmentReady`, before the
-final ASR decode. The controller scores that PCM in parallel and caches the
-probability per `segment_seq`; `SpeechEnd` consumes it. This removes the old
-serialization: the audio judge no longer waits for the transcript.
+final ASR decode. The controller starts the scorer at that acoustic close and
+caches the probability per `segment_seq`; `SpeechEnd` consumes it. The Nemotron
+runtime starts the same scan at `UtteranceReady`, so the audio judge no longer
+waits for the transcript. If the final arrives first, it consumes that same
+in-flight scan rather than changing the decision cutoff.
+
+Command-timed turns never re-engage. This includes direct requests detected
+inside `conversation`, which use the command bounds from `looks_like_direct_request`.
+
+Speaker verification is precomputed after an accepted final, during the turn
+hold. It runs read-only; only the finally dispatched representative (longest)
+segment applies its identity to the `ContextLens`, preserving the previous
+single-verification semantics while hiding the embedding cost inside the hold.
 
 ### Backchannel and re-engage
 

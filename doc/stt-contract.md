@@ -129,7 +129,9 @@ cancels VAD/ASR. `legacy` preserves the historical one-segment/one-turn
 behavior.
 
 *Locked by `voice::policy::tests::*`, the conversational controller tests in
-`src/voice/controller.rs`, and `voice::tests::*` (which run `legacy`).*
+`src/voice/controller.rs`, and `voice::tests::*` (which run `legacy`). The
+opt-in `TURN_OVERLAP_ASR_GRACE` only changes where a high-confidence short
+grace starts; it never bypasses the final transcript, FIFO order or C3.*
 
 Legacy providers may emit a read-only `EotCandidate` at `SegmentReady`, before
 the final decode. It carries PCM for the optional audio EOT scorer and never
@@ -149,6 +151,7 @@ becomes a transcript, dispatches a turn or changes the final/abort contract.
 | `STT_NORMALIZE_BELOW` | `0.1` | Uploads at/above this peak pass untouched. |
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Gain cap. |
 | `STT_LEADING_SILENCE_MS` | `200` | Digital silence prepended to the upload; fixes the first-word alignment on abrupt onsets. |
+| `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence in the REST upload. The shared `UtteranceReady` PCM remains complete for barge-in, EOT and speaker verification. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |
 | `VAD_SILENCE_MS` | `300` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |

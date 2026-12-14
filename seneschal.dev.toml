@@ -64,6 +64,9 @@ interruption_min_ms = 600
 turn_adaptive_enabled = true
 turn_adaptive_alpha = 0.3
 turn_adaptive_margin_ms = 200
+# Opt-in: overlap slow ASR with the short high-confidence commit grace. Only
+# high-EOT complete/direct turns qualify; low/mid/explicit/max-hold unchanged.
+turn_overlap_asr_grace = false
 
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.
@@ -79,6 +82,9 @@ whisper_model = "models/ggml-large-v3-turbo.bin"
 stt_url = "http://localhost:8026"
 stt_model = "nemotron-3.5"
 stt_timeout_ms = 15000
+# Optional cap on trailing silence in the Nemotron REST upload (ms). Leave
+# unset/full to send the complete segment. The VAD event PCM is untouched.
+# stt_upload_max_tail_ms = 300
 
 # NoSpeechGate — post-STT quality filter
 stt_no_speech_threshold = 0.6

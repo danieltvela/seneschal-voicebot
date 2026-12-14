@@ -41,8 +41,14 @@ la conversación.
 | `dictation` | Monólogos y dictado, con espera larga. |
 
 En `conversation`, las peticiones directas («dime la hora», «busca en
-internet») usan los límites de `command`. Las aperturas conversacionales
-(«quiero contarte...») mantienen la espera larga.
+internet») usan los límites de `command` y nunca disparan la repregunta de
+continuación. Las aperturas conversacionales («quiero contarte...») mantienen
+la espera larga.
+
+`TURN_OVERLAP_ASR_GRACE=1` permite que una transcripción lenta se solape con la
+gracia corta cuando Smart Turn considera el turno claramente completo. Las
+pausas dudosas, las colas incompletas y los turnos de espera larga conservan el
+comportamiento anterior.
 
 ## Barge-in
 

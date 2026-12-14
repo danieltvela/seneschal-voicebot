@@ -136,13 +136,28 @@ impl NemotronClient {
 
     /// Transcribe one complete utterance.
     pub async fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
+        self.transcribe_with_tail(audio, 0).await
+    }
+
+    /// Transcribe one utterance, optionally bounding the trailing silence sent
+    /// to the service. The original PCM remains owned by the runtime and is
+    /// never modified.
+    pub async fn transcribe_with_tail(
+        &self,
+        audio: &[f32],
+        trailing_silence: usize,
+    ) -> Result<TranscriptionQuality> {
         if audio.is_empty() {
             return Ok(TranscriptionQuality::empty());
         }
-        let (samples, peak, gain) = prepare_upload(audio, &self.cfg);
+        let upload = trim_upload_tail(audio, trailing_silence, self.cfg.upload_max_tail_ms);
+        let (samples, peak, gain) = prepare_upload(&upload, &self.cfg);
         debug!(
             target: "asr",
             samples = audio.len(),
+            upload_samples = samples.len(),
+            trailing_silence,
+            upload_max_tail_ms = self.cfg.upload_max_tail_ms,
             peak = f64::from(peak),
             gain = f64::from(gain),
             leading_silence_ms = self.cfg.leading_silence_ms,
@@ -293,6 +308,26 @@ fn empty_dump_dir() -> std::path::PathBuf {
 /// 20–40 dB below full scale reached the model at -50…-60 dBFS and lost
 /// words. Returns the samples plus the measured peak and applied gain for
 /// logging/diagnostics. Loud captures are borrowed and left untouched.
+/// Keep only the configured amount of the trailing silence in the upload.
+/// Spoken audio, pre-roll and the leading alignment pad are untouched.
+fn trim_upload_tail<'a>(
+    audio: &'a [f32],
+    trailing_silence: usize,
+    max_tail_ms: Option<usize>,
+) -> Cow<'a, [f32]> {
+    let Some(max_tail_ms) = max_tail_ms else {
+        return Cow::Borrowed(audio);
+    };
+    let trailing = trailing_silence.min(audio.len());
+    let keep = max_tail_ms.saturating_mul(16).min(trailing);
+    let end = audio.len() - trailing + keep;
+    if end >= audio.len() {
+        Cow::Borrowed(audio)
+    } else {
+        Cow::Owned(audio[..end].to_vec())
+    }
+}
+
 fn prepare_upload<'a>(audio: &'a [f32], cfg: &AsrConfig) -> (Cow<'a, [f32]>, f32, f32) {
     let peak = audio
         .iter()
@@ -454,6 +489,7 @@ mod tests {
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
             leading_silence_ms: 200,
+            upload_max_tail_ms: None,
             dump_dir: None,
         }
     }
@@ -509,6 +545,28 @@ mod tests {
         assert_eq!(padded.len(), 160 + 200 * 16);
         assert!(padded[..3_200].iter().all(|sample| *sample == 0.0));
         assert_eq!(&padded[3_200..], &audio[..]);
+    }
+
+    #[test]
+    fn upload_tail_cap_keeps_spoken_audio_and_configured_silence() {
+        let mut audio = vec![0.2f32; 16 * 1_000]; // 1 s "speech"
+        audio.extend(std::iter::repeat_n(0.0f32, 16 * 800)); // 800 ms tail
+        let trimmed = trim_upload_tail(&audio, 16 * 800, Some(300));
+        assert_eq!(trimmed.len(), 16 * 1_300);
+        assert_eq!(&trimmed[..16 * 1_000], &audio[..16 * 1_000]);
+        assert!(trimmed[16 * 1_000..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn upload_tail_cap_is_optional_and_never_extends_audio() {
+        let audio = vec![0.2f32; 1_600];
+        assert!(matches!(
+            trim_upload_tail(&audio, 800, None),
+            Cow::Borrowed(_)
+        ));
+        let capped = trim_upload_tail(&audio, 100, Some(5_000));
+        assert_eq!(capped.len(), audio.len(), "a large cap must not extend");
+        assert!(matches!(capped, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -603,6 +661,43 @@ mod tests {
             (peak(&samples) - 0.5).abs() < 0.01,
             "dumped WAV must carry the normalized upload, peak={}",
             peak(&samples)
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_tail_cap_changes_the_wav_not_the_owned_pcm() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hola"})),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg(server.uri());
+        config.dump_dir = Some(dir.path().to_path_buf());
+        config.upload_max_tail_ms = Some(300);
+        let client = NemotronClient::new(config).unwrap();
+        let mut audio = vec![0.1f32; 16_000];
+        audio.extend(std::iter::repeat_n(0.0f32, 12_800));
+        let original_len = audio.len();
+        client.transcribe_with_tail(&audio, 12_800).await.unwrap();
+        assert_eq!(audio.len(), original_len, "the caller's PCM is immutable");
+
+        let dumped: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(dumped.len(), 1);
+        let reader = hound::WavReader::open(&dumped[0]).unwrap();
+        assert_eq!(reader.spec().channels, 1);
+        let samples = reader.len() as usize;
+        assert_eq!(
+            samples,
+            16_000 + 16 * 300 + 16 * 200,
+            "upload keeps 1 s speech, 300 ms tail and 200 ms leading pad"
         );
     }
 

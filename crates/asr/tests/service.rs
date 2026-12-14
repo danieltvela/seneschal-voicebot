@@ -79,6 +79,7 @@ fn config(base_url: String, language: &str) -> AsrConfig {
         input_normalize_below: 0.1,
         input_max_gain: 500.0,
         leading_silence_ms: 200,
+        upload_max_tail_ms: None,
         dump_dir: None,
     }
 }

@@ -256,6 +256,12 @@ pub struct Config {
     /// Safety margin added to the learned pause before using it as grace.
     #[serde(default = "default_turn_adaptive_margin_ms")]
     pub turn_adaptive_margin_ms: u64,
+    /// Overlap the ASR decode with the high-confidence short commit grace
+    /// (TURN_OVERLAP_ASR_GRACE). When enabled, a high-EOT complete final may
+    /// commit from the acoustic close instead of waiting the full grace after
+    /// the ASR result. Never applies to max-hold/incomplete/explicit turns.
+    #[serde(default = "default_turn_overlap_asr_grace")]
+    pub turn_overlap_asr_grace: bool,
 
     // ── Language ─────────────────────────────────────────────────────────────
     /// "es" (default) or "en"
@@ -290,6 +296,10 @@ pub struct Config {
     /// Per-request timeout (ms) for a remote transcription (issue #17).
     #[serde(default = "default_stt_timeout_ms")]
     pub stt_timeout_ms: u64,
+    /// Optional cap on the trailing silence kept in a Nemotron REST upload
+    /// (`STT_UPLOAD_MAX_TAIL_MS`). `None` uploads the complete segment.
+    #[serde(default)]
+    pub stt_upload_max_tail_ms: Option<u64>,
 
     // ── GPU assignment (issue #14: multi-GPU hosts) ──────────────────────────
     /// Master switch for automatic per-model GPU assignment (GPU_AUTO, default
@@ -866,6 +876,10 @@ fn default_turn_adaptive_margin_ms() -> u64 {
     200
 }
 
+fn default_turn_overlap_asr_grace() -> bool {
+    false
+}
+
 /// Reference runtime STT deployment: `nemotron-asr` (Nemotron 3.5) served by
 /// NeMo-Speech.cpp at `http://localhost:8026`.
 fn default_stt_url() -> String {
@@ -1269,6 +1283,10 @@ impl Config {
         if let Ok(v) = env::var("TURN_ADAPTIVE_MARGIN_MS") {
             self.turn_adaptive_margin_ms = v.parse().context("Invalid TURN_ADAPTIVE_MARGIN_MS")?;
         }
+        if let Ok(v) = env::var("TURN_OVERLAP_ASR_GRACE") {
+            self.turn_overlap_asr_grace =
+                !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"));
+        }
 
         // Language
         if let Ok(v) = env::var("SENECHAL_LANGUAGE") {
@@ -1301,6 +1319,16 @@ impl Config {
         }
         if let Ok(v) = env::var("STT_TIMEOUT_MS") {
             self.stt_timeout_ms = v.parse().context("Invalid STT_TIMEOUT_MS")?;
+        }
+        if let Ok(v) = env::var("STT_UPLOAD_MAX_TAIL_MS") {
+            let v = v.trim();
+            self.stt_upload_max_tail_ms =
+                if v.is_empty() || v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(v.parse().context("Invalid STT_UPLOAD_MAX_TAIL_MS")?)
+                };
         }
 
         // GPU assignment (issue #14)
@@ -2012,6 +2040,43 @@ mod tests {
             "kokoro"
         };
         assert_eq!(Config::embedded_defaults().tts_provider, expected);
+    }
+
+    #[test]
+    fn turn_overlap_is_opt_in_and_environment_overridable() {
+        use temp_env::with_vars;
+        with_vars([("TURN_OVERLAP_ASR_GRACE", None::<&str>)], || {
+            let config = Config::from_env().unwrap();
+            assert!(!config.turn_overlap_asr_grace);
+        });
+        with_vars([("TURN_OVERLAP_ASR_GRACE", Some("1"))], || {
+            let config = Config::from_env().unwrap();
+            assert!(config.turn_overlap_asr_grace);
+        });
+        with_vars([("TURN_OVERLAP_ASR_GRACE", Some("false"))], || {
+            let config = Config::from_env().unwrap();
+            assert!(!config.turn_overlap_asr_grace);
+        });
+    }
+
+    #[test]
+    fn stt_upload_tail_defaults_to_full_and_is_environment_overridable() {
+        use temp_env::with_vars;
+        with_vars([("STT_UPLOAD_MAX_TAIL_MS", None::<&str>)], || {
+            let config = Config::from_env().unwrap();
+            assert_eq!(config.stt_upload_max_tail_ms, None);
+        });
+        with_vars([("STT_UPLOAD_MAX_TAIL_MS", Some("300"))], || {
+            let config = Config::from_env().unwrap();
+            assert_eq!(config.stt_upload_max_tail_ms, Some(300));
+        });
+        with_vars([("STT_UPLOAD_MAX_TAIL_MS", Some("full"))], || {
+            let config = Config::from_env().unwrap();
+            assert_eq!(config.stt_upload_max_tail_ms, None);
+        });
+        with_vars([("STT_UPLOAD_MAX_TAIL_MS", Some("nope"))], || {
+            assert!(Config::from_env().is_err());
+        });
     }
 
     #[test]

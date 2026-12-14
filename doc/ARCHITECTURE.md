@@ -462,7 +462,7 @@ All logging uses [`tracing`](https://docs.rs/tracing). Filter targets independen
 | `seneschal` | info | Startup, config summary, shutdown |
 | `audio` | info, debug, trace | Device selection, CPAL stream events, resampling |
 | `pipeline` | info, debug | Per-utterance lifecycle; barge-in; tool calls; cancellation; `[pipe=N]` run IDs |
-| `performance` | info, debug | End-to-end latency milestones |
+| `performance` | info, debug | Per-phase voice latency: acoustic VAD close, ASR queue/request/final, EOT scan, LLM request/TTFT, sentence split and actual first device callback |
 | `sttvad` | info, debug, trace | WhisperSTTVAD events: SpeechStart/SpeechEnd, VAD threshold, transcribe timing |
 | `llm` | info, debug | LLM endpoint, streaming errors, speculative prefill, consolidation |
 | `tts` | info, debug | Per-sentence synthesis, `play_blocking` start/done, WAV header debug |

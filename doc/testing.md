@@ -33,6 +33,13 @@ pause case feeds two human recordings separated by 600 ms and asserts both
 phrases survive. The workspace `make test-stt` still covers the legacy
 Whisper/Parakeet audits and any `stt_nemotron_*` tests.
 
+Voice latency is logged per phase on the `performance` target: acoustic VAD
+close, ASR final, EOT scan, turn commit, LLM request/headers/first token,
+first sentence and the actual first device callback. The controller anchors
+`t_vad_end` at the acoustic close (`UtteranceReady` for Nemotron,
+`EotCandidate` for legacy) rather than at the ASR final. Tests that inject a
+final directly still exercise the historical fallback.
+
 Pipeline-side contracts are locked in `src/audio_events.rs`:
 `owned_utterance_final_is_delivered_from_its_own_pcm` proves speaker
 verification uses the utterance's PCM rather than the old per-event buffer, and

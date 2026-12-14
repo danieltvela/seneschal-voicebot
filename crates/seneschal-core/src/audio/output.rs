@@ -467,6 +467,8 @@ struct PlaybackState {
     drained: bool,
     /// Callback emitted its first real sample.
     playback_started: bool,
+    /// Wall-clock instant of the first device callback carrying audio.
+    first_sample_at: Option<Instant>,
     /// Playback was cancelled (barge-in).
     cancelled: bool,
     /// Total mono samples produced by the resampler (0 = silence only).
@@ -512,6 +514,7 @@ impl StreamSession {
                 input_finished: false,
                 drained: false,
                 playback_started: false,
+                first_sample_at: None,
                 cancelled: false,
                 mono_produced: 0,
                 drain_started: None,
@@ -690,6 +693,11 @@ impl StreamSession {
     /// Returns `true` once the device callback has emitted its first sample.
     pub fn playback_started(&self) -> bool {
         self.shared.0.lock().unwrap().playback_started
+    }
+
+    /// Wall-clock instant of the first device callback carrying audio.
+    pub fn first_sample_at(&self) -> Option<Instant> {
+        self.shared.0.lock().unwrap().first_sample_at
     }
 
     fn notify(&self) {
@@ -893,6 +901,7 @@ where
     }
     if n > 0 {
         st.playback_started = true;
+        st.first_sample_at.get_or_insert_with(Instant::now);
         cvar.notify_all();
     }
     n
@@ -1034,6 +1043,7 @@ mod tests {
             input_finished: false,
             drained: false,
             playback_started: false,
+            first_sample_at: None,
             cancelled: false,
             mono_produced: 0,
             drain_started: None,
@@ -1072,7 +1082,16 @@ mod tests {
         assert_eq!(&out[..3], &[0.25, 0.5, 0.75]);
         assert!(out[3..].iter().all(|s| *s == 0.0));
         assert!(shared.0.lock().unwrap().playback_started);
+        let first_sample = shared.0.lock().unwrap().first_sample_at;
+        assert!(first_sample.is_some());
         assert!(shared.0.lock().unwrap().ring.is_empty());
+        let mut later = [0.0f32; 8];
+        assert_eq!(drain_callback(&shared, &mut later), 0);
+        assert_eq!(
+            shared.0.lock().unwrap().first_sample_at,
+            first_sample,
+            "later callbacks must not move the first-audio timestamp"
+        );
     }
 
     #[test]

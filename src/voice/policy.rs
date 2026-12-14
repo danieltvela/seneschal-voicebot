@@ -50,6 +50,8 @@ pub struct TurnPolicyConfig {
     pub explicit_wait_ms: u64,
     pub eot_p_high: f32,
     pub eot_p_low: f32,
+    /// Overlap the ASR decode with the short high-confidence commit grace.
+    pub overlap_asr_grace: bool,
 }
 
 impl TurnPolicyConfig {
@@ -77,6 +79,7 @@ impl TurnPolicyConfig {
             explicit_wait_ms: config.turn_explicit_wait_ms,
             eot_p_high: config.turn_eot_p_high,
             eot_p_low: config.turn_eot_p_low,
+            overlap_asr_grace: config.turn_overlap_asr_grace,
         }
     }
 }
@@ -90,6 +93,19 @@ pub struct PendingSegment {
     pub is_active: bool,
     /// Audio EOT score for this segment, when a scorer was available.
     pub eot_p: Option<f32>,
+    /// Acoustic close timestamp when the provider supplied one, else `None`.
+    pub closed_at: Option<Instant>,
+    /// When the authoritative ASR final arrived.
+    pub final_at: Instant,
+}
+
+/// Acoustic and final-arrival timing for one authoritative segment.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnFinalTiming {
+    /// Acoustic close when the provider supplied one.
+    pub closed_at: Option<Instant>,
+    /// When the authoritative ASR final arrived.
+    pub final_at: Instant,
 }
 
 /// A logical turn that has not been dispatched yet.
@@ -106,14 +122,24 @@ pub struct PendingTurn {
 }
 
 impl PendingTurn {
-    /// Longest segment's PCM. Speaker verification only needs one clean
-    /// utterance per logical turn; the LLM consumes text, not audio.
-    pub fn representative_audio(&self) -> Arc<Vec<f32>> {
+    /// Longest segment, used for speaker verification.
+    pub fn representative_segment(&self) -> Option<&PendingSegment> {
         self.segments
             .iter()
             .max_by_key(|segment| segment.audio.len())
+    }
+
+    /// Longest segment's PCM. Speaker verification only needs one clean
+    /// utterance per logical turn; the LLM consumes text, not audio.
+    pub fn representative_audio(&self) -> Arc<Vec<f32>> {
+        self.representative_segment()
             .map(|segment| Arc::clone(&segment.audio))
             .unwrap_or_else(|| Arc::new(Vec::new()))
+    }
+
+    /// Sequence of the segment whose PCM speaker verification consumes.
+    pub fn representative_seq(&self) -> Option<u64> {
+        self.representative_segment().map(|segment| segment.seq)
     }
 
     /// Highest-sequence segment's `is_active` flag. It decides whether the
@@ -164,6 +190,9 @@ pub struct TurnPolicy {
     /// True when the current deadline is the profile's max hold (the point at
     /// which a re-engage is allowed), not the short commit grace.
     deadline_is_max: bool,
+    /// True when the current deadline uses the command bounds, including a
+    /// direct request under the conversational profile.
+    deadline_uses_command_bounds: bool,
 }
 
 impl TurnPolicy {
@@ -173,12 +202,20 @@ impl TurnPolicy {
             pending: None,
             deadline: None,
             deadline_is_max: false,
+            deadline_uses_command_bounds: false,
         }
     }
 
     /// True when the held deadline is the max hold (not the short grace).
     pub fn deadline_is_max(&self) -> bool {
         self.deadline_is_max
+    }
+
+    /// True when the held deadline uses command bounds. Direct requests under
+    /// the conversational profile also qualify, matching the documented rule
+    /// that command-timed turns never re-engage.
+    pub fn deadline_uses_command_bounds(&self) -> bool {
+        self.deadline_uses_command_bounds
     }
 
     pub fn profile(&self) -> TurnProfile {
@@ -199,6 +236,20 @@ impl TurnPolicy {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Longest accepted segment currently held, used to avoid starting
+    /// speaker verification for a segment that cannot become representative.
+    pub fn pending_max_audio_len(&self) -> usize {
+        self.pending
+            .as_ref()
+            .and_then(|turn| {
+                turn.segments
+                    .iter()
+                    .map(|segment| segment.audio.len())
+                    .max()
+            })
+            .unwrap_or(0)
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -233,11 +284,12 @@ impl TurnPolicy {
         }
         self.deadline = None;
         self.deadline_is_max = false;
+        self.deadline_uses_command_bounds = false;
         TurnAction::None
     }
 
-    /// Register an authoritative final. `eot_p` is the audio EOT probability
-    /// (`Some(1.0)` means "complete"), or `None` when no scorer is loaded.
+    /// Register an authoritative final without an acoustic-close timestamp.
+    /// This preserves the historical behaviour used by legacy callers/tests.
     pub fn on_final(
         &mut self,
         seq: u64,
@@ -245,7 +297,36 @@ impl TurnPolicy {
         audio: Arc<Vec<f32>>,
         is_active: bool,
         eot_p: Option<f32>,
-        now: Instant,
+        final_at: Instant,
+    ) -> TurnAction {
+        self.on_final_at(
+            seq,
+            text,
+            audio,
+            is_active,
+            eot_p,
+            TurnFinalTiming {
+                closed_at: None,
+                final_at,
+            },
+        )
+    }
+
+    /// Register an authoritative final. `eot_p` is the audio EOT probability
+    /// (`Some(1.0)` means "complete"), or `None` when no scorer is loaded.
+    ///
+    /// `timing.closed_at` is the acoustic close timestamp when the provider
+    /// supplied one. With `TURN_OVERLAP_ASR_GRACE`, a high-confidence complete
+    /// final may start its short grace at that close, overlapping the ASR
+    /// decode. Slow ASR then dispatches as soon as the final is available.
+    pub fn on_final_at(
+        &mut self,
+        seq: u64,
+        text: String,
+        audio: Arc<Vec<f32>>,
+        is_active: bool,
+        eot_p: Option<f32>,
+        timing: TurnFinalTiming,
     ) -> TurnAction {
         let profile = self.config.profile;
         let explicit_wait_ms = self.config.explicit_wait_ms;
@@ -262,6 +343,8 @@ impl TurnPolicy {
                 audio,
                 is_active,
                 eot_p,
+                closed_at: timing.closed_at,
+                final_at: timing.final_at,
             });
             turn.last_seq = turn.last_seq.max(seq);
         }
@@ -276,12 +359,19 @@ impl TurnPolicy {
         // Judge the highest-sequence segment, not the final that happened to
         // arrive last: a late earlier final must not change the timing profile
         // of the acoustic turn tail.
-        let (latest_text, effective_eot) = self
+        let (latest_text, effective_eot, latest_close, latest_final) = self
             .pending
             .as_ref()
             .and_then(|turn| turn.segments.iter().max_by_key(|segment| segment.seq))
-            .map(|segment| (segment.text.clone(), segment.eot_p))
-            .unwrap_or_else(|| (String::new(), None));
+            .map(|segment| {
+                (
+                    segment.text.clone(),
+                    segment.eot_p,
+                    segment.closed_at,
+                    segment.final_at,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), None, None, timing.final_at));
         let explicit = is_explicit_wait(&latest_text);
         let incomplete = is_incomplete_tail(&latest_text);
         let delay = if explicit {
@@ -292,8 +382,26 @@ impl TurnPolicy {
         if let Some(turn) = self.pending.as_mut() {
             turn.explicit_wait = explicit;
         }
-        self.deadline_is_max = delay >= self.bounds(&latest_text).1;
-        self.deadline = Some(now + std::time::Duration::from_millis(delay));
+        let command_bounds = self.bounds_use_command_timing(&latest_text);
+        let max_hold = self.bounds(&latest_text).1;
+        self.deadline_is_max = delay >= max_hold;
+        self.deadline_uses_command_bounds = command_bounds;
+
+        // Only move the short, high-confidence grace to the acoustic close.
+        // max-hold/incomplete/explicit turns keep their full post-final wait.
+        let overlap = self.config.overlap_asr_grace
+            && effective_eot.is_some_and(|p| p >= self.config.eot_p_high)
+            && !incomplete
+            && !explicit
+            && delay < max_hold;
+        let deadline_base = if overlap {
+            latest_close
+                .map(|closed| closed.min(latest_final))
+                .unwrap_or(latest_final)
+        } else {
+            latest_final
+        };
+        self.deadline = Some(deadline_base + std::time::Duration::from_millis(delay));
         TurnAction::Wait {
             deadline: self.deadline.unwrap(),
         }
@@ -318,6 +426,7 @@ impl TurnPolicy {
                 self.pending = None;
                 self.deadline = None;
                 self.deadline_is_max = false;
+                self.deadline_uses_command_bounds = false;
                 return TurnAction::None;
             }
         }
@@ -346,6 +455,7 @@ impl TurnPolicy {
                 self.pending = None;
                 self.deadline = None;
                 self.deadline_is_max = false;
+                self.deadline_uses_command_bounds = false;
                 return TurnAction::None;
             }
         }
@@ -368,6 +478,7 @@ impl TurnPolicy {
             self.pending = None;
             self.deadline = None;
             self.deadline_is_max = false;
+            self.deadline_uses_command_bounds = false;
             return TurnAction::None;
         }
         let Some(deadline) = self.deadline else {
@@ -394,6 +505,7 @@ impl TurnPolicy {
         }
         self.deadline = Some(now + std::time::Duration::from_millis(ms));
         self.deadline_is_max = false;
+        self.deadline_uses_command_bounds = false;
         TurnAction::Wait {
             deadline: self.deadline.expect("deadline just set"),
         }
@@ -404,6 +516,7 @@ impl TurnPolicy {
         self.pending = None;
         self.deadline = None;
         self.deadline_is_max = false;
+        self.deadline_uses_command_bounds = false;
     }
 
     fn ensure_pending(&mut self, seq: u64) -> &mut PendingTurn {
@@ -421,6 +534,7 @@ impl TurnPolicy {
     fn take_pending(&mut self) -> Option<PendingTurn> {
         self.deadline = None;
         self.deadline_is_max = false;
+        self.deadline_uses_command_bounds = false;
         let turn = self.pending.take()?;
         if turn.segments.is_empty() || turn.text().trim().is_empty() {
             return None;
@@ -429,17 +543,22 @@ impl TurnPolicy {
     }
 
     fn rearm_pending(&mut self, now: Instant) -> Option<Instant> {
-        let (delay, max_hold) = {
+        let (delay, max_hold, command_bounds) = {
             let turn = self.pending.as_ref()?;
             let text = turn
                 .segments
                 .last()
                 .map(|segment| segment.text.as_str())
                 .unwrap_or("");
-            (self.rearm_delay(turn), self.bounds(text).1)
+            (
+                self.rearm_delay(turn),
+                self.bounds(text).1,
+                self.bounds_use_command_timing(text),
+            )
         };
         self.deadline = Some(now + delay);
         self.deadline_is_max = delay.as_millis() as u64 >= max_hold;
+        self.deadline_uses_command_bounds = command_bounds;
         self.deadline
     }
 
@@ -474,6 +593,14 @@ impl TurnPolicy {
                 self.config.commit_grace_ms,
                 self.config.max_hold_ms.max(self.config.commit_grace_ms),
             ),
+        }
+    }
+
+    fn bounds_use_command_timing(&self, text: &str) -> bool {
+        match self.config.profile {
+            TurnProfile::Command => true,
+            TurnProfile::Conversation if looks_like_direct_request(text) => true,
+            _ => false,
         }
     }
 
@@ -749,6 +876,7 @@ mod tests {
             explicit_wait_ms: 12_000,
             eot_p_high: 0.70,
             eot_p_low: 0.35,
+            overlap_asr_grace: false,
         }
     }
 
@@ -968,6 +1096,137 @@ mod tests {
         }
     }
 
+    fn overlap_config() -> TurnPolicyConfig {
+        let mut cfg = config(TurnProfile::Conversation);
+        cfg.overlap_asr_grace = true;
+        cfg
+    }
+
+    #[test]
+    fn overlap_starts_high_confidence_grace_at_acoustic_close() {
+        let close = Instant::now();
+        let final_at = close + Duration::from_millis(400);
+        let mut policy = TurnPolicy::new(overlap_config());
+        policy.on_start(1, close);
+        match policy.on_final_at(
+            1,
+            "hola señor".to_string(),
+            Arc::new(vec![0.0; 8]),
+            true,
+            Some(0.9),
+            TurnFinalTiming {
+                closed_at: Some(close),
+                final_at,
+            },
+        ) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(
+                    deadline,
+                    close + Duration::from_millis(900),
+                    "high-confidence grace must overlap the ASR decode"
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        match policy.tick(final_at) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, close + Duration::from_millis(900));
+            }
+            other => panic!("expected the original deadline, got {other:?}"),
+        }
+        match policy.tick(close + Duration::from_millis(900)) {
+            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola señor"),
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overlap_never_shortens_low_confidence_or_incomplete_holds() {
+        let close = Instant::now();
+        let final_at = close + Duration::from_millis(400);
+        let mut policy = TurnPolicy::new(overlap_config());
+        policy.on_start(1, close);
+        match policy.on_final_at(
+            1,
+            "estoy con".to_string(),
+            Arc::new(vec![0.0; 8]),
+            true,
+            Some(0.1),
+            TurnFinalTiming {
+                closed_at: Some(close),
+                final_at,
+            },
+        ) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(
+                    deadline,
+                    final_at + Duration::from_millis(3_000),
+                    "max-hold/incomplete turns keep the full post-final wait"
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overlap_ignores_a_late_earlier_final() {
+        let close = Instant::now();
+        let mut policy = TurnPolicy::new(overlap_config());
+        policy.on_start(1, close);
+        policy.on_start(2, close + Duration::from_millis(200));
+        let latest_close = close + Duration::from_millis(200);
+        let _ = policy.on_final_at(
+            2,
+            "dos".to_string(),
+            Arc::new(vec![0.0; 8]),
+            true,
+            Some(0.9),
+            TurnFinalTiming {
+                closed_at: Some(latest_close),
+                final_at: close + Duration::from_millis(300),
+            },
+        );
+        let _ = policy.on_final_at(
+            1,
+            "uno".to_string(),
+            Arc::new(vec![0.0; 8]),
+            true,
+            Some(0.9),
+            TurnFinalTiming {
+                closed_at: Some(close),
+                final_at: close + Duration::from_millis(700),
+            },
+        );
+        assert_eq!(
+            policy.deadline(),
+            Some(latest_close + Duration::from_millis(900)),
+            "a late earlier final must not postpone the tail's deadline"
+        );
+    }
+
+    #[test]
+    fn direct_request_never_reengages_even_with_low_eot() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, now);
+        let _ = final_for(&mut policy, 1, "dime la hora", Some(0.1), now);
+        assert!(policy.deadline_is_max());
+        assert!(
+            policy.deadline_uses_command_bounds(),
+            "direct requests use command bounds under conversation"
+        );
+    }
+
+    #[test]
+    fn conversational_hold_still_allows_reengage() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, now);
+        let _ = final_for(&mut policy, 1, "quiero contarte", Some(0.1), now);
+        assert!(policy.deadline_is_max());
+        assert!(!policy.deadline_uses_command_bounds());
+    }
+
     #[test]
     fn representative_audio_uses_the_longest_segment() {
         let now = Instant::now();
@@ -994,5 +1253,10 @@ mod tests {
             other => panic!("expected Dispatch, got {other:?}"),
         };
         assert_eq!(turn.representative_audio().len(), 64);
+        assert_eq!(
+            turn.representative_seq(),
+            Some(2),
+            "speaker verification must consume the longest segment's result"
+        );
     }
 }

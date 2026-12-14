@@ -24,12 +24,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::backchannel::BackchannelPlayer;
 use super::eot::{TurnEotScorer, from_config as load_eot_scorer};
 use super::policy::{
-    PendingTurn, TurnAction, TurnPolicy, TurnPolicyConfig, TurnProfile, is_backchannel,
+    PendingTurn, TurnAction, TurnFinalTiming, TurnPolicy, TurnPolicyConfig, TurnProfile,
+    is_backchannel,
 };
 use crate::config::Config;
 use seneschal_common::settings::HotSettings;
@@ -43,7 +45,7 @@ use seneschal_core::pipeline::{
     PipelineState,
 };
 use seneschal_core::stt::{NoSpeechGate, SpeechEvent};
-use seneschal_extras::analysis::identity::IdentityAnalyzer;
+use seneschal_extras::analysis::identity::{IdentityAnalyzer, IdentityResult};
 
 /// Maximum rolling PCM kept for legacy providers whose final carries no audio.
 pub const MAX_SPEECH_BUFFER_SECS: u32 = 30;
@@ -109,6 +111,8 @@ struct PendingFinal {
     /// Every acoustic sequence merged into this logical turn, for late-final
     /// duplicate detection.
     segment_seqs: Vec<u64>,
+    /// Sequence whose PCM speaker verification consumes (longest segment).
+    representative_seq: u64,
     text: String,
     audio: Arc<Vec<f32>>,
     is_active: bool,
@@ -146,9 +150,13 @@ pub struct VoiceController {
     legacy_audio: Vec<f32>,
     /// Complete PCM for every closed utterance, keyed by acoustic sequence.
     utterance_audio: BTreeMap<u64, Arc<Vec<f32>>>,
-    /// Early EOT score for a segment, keyed by acoustic sequence. Produced
-    /// from `EotCandidate` while ASR is still decoding the final.
-    segment_eot: BTreeMap<u64, f32>,
+    /// Acoustic close timestamp for every closed utterance.
+    utterance_closed_at: BTreeMap<u64, Instant>,
+    /// In-flight early EOT scan, started at the acoustic close.
+    eot_tasks: BTreeMap<u64, JoinHandle<Option<f32>>>,
+    /// In-flight speaker verification started after an accepted final is
+    /// reviewed, so the common hold hides the embedding cost.
+    speaker_tasks: BTreeMap<u64, JoinHandle<IdentityResult>>,
     /// Completed logical turns waiting for the interrupting utterance to
     /// close, in acoustic order.
     pending_finals: VecDeque<PendingFinal>,
@@ -233,7 +241,9 @@ impl VoiceController {
             speech_buffer: AudioBuffer::new(deps.source_sample_rate, MAX_SPEECH_BUFFER_SECS),
             legacy_audio: Vec::new(),
             utterance_audio: BTreeMap::new(),
-            segment_eot: BTreeMap::new(),
+            utterance_closed_at: BTreeMap::new(),
+            eot_tasks: BTreeMap::new(),
+            speaker_tasks: BTreeMap::new(),
             pending_finals: VecDeque::new(),
             max_delivered: 0,
             pending_turn_id: None,
@@ -446,31 +456,37 @@ impl VoiceController {
             }
 
             SpeechEvent::UtteranceReady { segment_seq, audio } => {
-                self.utterance_audio.insert(segment_seq, audio);
+                let closed_at = Instant::now();
+                self.utterance_closed_at.insert(segment_seq, closed_at);
+                self.utterance_audio.insert(segment_seq, Arc::clone(&audio));
                 if segment_seq == self.active_segment_seq {
                     self.send_tui(TuiEvent::StateChange(TuiPipelineState::Transcribing));
+                    if let Some(start) = self.t_speech_start {
+                        info!(
+                            target: "performance",
+                            seq = segment_seq,
+                            "[+{}ms] VAD close (acoustic)",
+                            start.elapsed().as_millis()
+                        );
+                    }
+                    // The downstream latency chain is anchored at the acoustic
+                    // close, not at the later ASR final.
+                    *self.t_vad_end.lock().unwrap() = Some(closed_at);
                 }
+                self.start_early_eot(segment_seq, &audio);
             }
 
             SpeechEvent::EotCandidate { segment_seq, audio } => {
-                // Read-only: run the audio scorer while ASR is still decoding
-                // the authoritative final. The result is consumed at
-                // `SpeechEnd`; the event never dispatches or mutates a turn.
-                if segment_seq <= self.max_delivered {
-                    return;
+                // Legacy provider equivalent of the acoustic close. Start the
+                // read-only scorer immediately; the final consumes the cached
+                // result. It never dispatches or mutates a turn.
+                self.utterance_closed_at
+                    .entry(segment_seq)
+                    .or_insert_with(Instant::now);
+                if segment_seq == self.active_segment_seq {
+                    *self.t_vad_end.lock().unwrap() = Some(Instant::now());
                 }
-                if self.turn_policy.profile() != TurnProfile::Legacy
-                    && !audio.is_empty()
-                    && let Some(probability) = self.score_eot(&audio).await
-                {
-                    self.segment_eot.insert(segment_seq, probability);
-                    debug!(
-                        target: "voice",
-                        seq = segment_seq,
-                        eot_p = probability,
-                        "Early EOT score cached"
-                    );
-                }
+                self.start_early_eot(segment_seq, &audio);
             }
 
             SpeechEvent::SpeechEnd {
@@ -479,7 +495,7 @@ impl VoiceController {
             } => {
                 let is_active = segment_seq == self.active_segment_seq;
                 let audio = self.take_segment_audio(segment_seq, is_active);
-                let early_eot = self.segment_eot.remove(&segment_seq);
+                let closed_at = self.utterance_closed_at.remove(&segment_seq);
                 let text = quality.text.trim().to_string();
 
                 if is_active {
@@ -488,11 +504,19 @@ impl VoiceController {
                     if let Some(start) = self.t_speech_start.take() {
                         info!(
                             target: "performance",
-                            "[+{}ms] VAD end",
+                            seq = segment_seq,
+                            "[+{}ms] ASR final (from acoustic onset)",
                             start.elapsed().as_millis()
                         );
                     }
-                    *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+                    if let Some(closed) = closed_at {
+                        info!(
+                            target: "performance",
+                            seq = segment_seq,
+                            "[+{}ms] VAD close → ASR final",
+                            closed.elapsed().as_millis()
+                        );
+                    }
                     *self.last_speech_at.lock().unwrap() = Instant::now();
                     self.announcement_window
                         .lock()
@@ -521,6 +545,8 @@ impl VoiceController {
                             cancelled = was_cancelled,
                             "Adaptive interruption treated as backchannel/noise"
                         );
+                        self.eot_tasks.remove(&segment_seq);
+                        self.speaker_tasks.remove(&segment_seq);
                         let _ = self.turn_policy.on_empty_final(segment_seq, Instant::now());
                         self.turn_deadline = self.turn_policy.deadline();
                         self.backchannel_deadline = None;
@@ -588,6 +614,8 @@ impl VoiceController {
 
                 if self.no_speech_gate.should_reject(&quality) || text.is_empty() {
                     debug!(target: "voice", seq = segment_seq, "Final rejected by NoSpeechGate/empty");
+                    self.eot_tasks.remove(&segment_seq);
+                    self.speaker_tasks.remove(&segment_seq);
                     let _ = self.turn_policy.on_empty_final(segment_seq, Instant::now());
                     self.turn_deadline = self.turn_policy.deadline();
                     if !self.turn_policy.is_pending() {
@@ -610,14 +638,25 @@ impl VoiceController {
                 // onset can contribute a pause sample for the adaptive grace.
                 self.last_final_at = Some(Instant::now());
 
-                // The audio scorer is optional and runs in the blocking pool;
-                // it must never delay the VAD/ASR hot path.
+                // Start speaker verification now, while the turn policy holds
+                // the final. The result stays read-only until dispatch, and the
+                // representative segment's embedding is consumed once. Legacy
+                // dispatches immediately, so it keeps the synchronous path.
+                if self.turn_policy.profile() != TurnProfile::Legacy
+                    && !audio.is_empty()
+                    && audio.len() >= self.turn_policy.pending_max_audio_len()
+                    && let Some(handle) = self.spawn_speaker_scan(&audio)
+                {
+                    self.speaker_tasks.insert(segment_seq, handle);
+                }
+
+                // The EOT scan was started at the acoustic close. Waiting here
+                // only occurs when the scorer is slower than ASR, which keeps
+                // the pre-LLM cost at max(ASR, EOT) instead of ASR + EOT.
                 let eot_p = if self.turn_policy.profile() == TurnProfile::Legacy {
                     None
-                } else if let Some(probability) = early_eot {
-                    Some(probability)
                 } else if !audio.is_empty() {
-                    self.score_eot(&audio).await
+                    self.finish_early_eot(segment_seq).await
                 } else {
                     None
                 };
@@ -631,13 +670,17 @@ impl VoiceController {
                     profile = ?self.turn_policy.profile(),
                     "Final transcript added to logical turn"
                 );
-                let action = self.turn_policy.on_final(
+                let final_at = Instant::now();
+                let action = self.turn_policy.on_final_at(
                     segment_seq,
                     text,
                     Arc::clone(&audio),
                     is_active,
                     eot_p,
-                    Instant::now(),
+                    TurnFinalTiming {
+                        closed_at,
+                        final_at,
+                    },
                 );
                 self.turn_deadline = self.turn_policy.deadline();
 
@@ -667,6 +710,9 @@ impl VoiceController {
                             seq = segment_seq,
                             wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis(),
                             profile = ?self.turn_policy.profile(),
+                            direct = self.turn_policy.deadline_uses_command_bounds(),
+                            max_hold = self.turn_policy.deadline_is_max(),
+                            eot_p,
                             "Holding logical turn for a possible continuation"
                         );
                     }
@@ -700,7 +746,9 @@ impl VoiceController {
                 let was_interruption_probe = self.pending_interruption == Some(segment_seq);
                 let probe_cancelled = self.interruption_cancelled;
                 self.utterance_audio.remove(&segment_seq);
-                self.segment_eot.remove(&segment_seq);
+                self.utterance_closed_at.remove(&segment_seq);
+                self.eot_tasks.remove(&segment_seq);
+                self.speaker_tasks.remove(&segment_seq);
                 if is_active {
                     self.speech_open = false;
                     self.legacy_audio.clear();
@@ -775,18 +823,40 @@ impl VoiceController {
             return;
         }
         let segment_seqs = turn.segments.iter().map(|segment| segment.seq).collect();
+        let representative_seq = turn.representative_seq().unwrap_or(turn.id);
         self.pending_finals.push_back(PendingFinal {
             segment_seq: turn.id,
             last_segment_seq: turn.last_seq,
             segment_seqs,
+            representative_seq,
             text,
             audio: turn.representative_audio(),
             is_active: turn.is_active(),
         });
     }
 
-    /// Run the optional audio EOT scorer off the async hot path.
-    async fn score_eot(&self, audio: &Arc<Vec<f32>>) -> Option<f32> {
+    /// Start the optional audio EOT scorer at the acoustic close, while the
+    /// ASR worker is still decoding the authoritative final. The scan is
+    /// read-only and cached by `segment_seq`.
+    fn start_early_eot(&mut self, segment_seq: u64, audio: &Arc<Vec<f32>>) {
+        if segment_seq <= self.max_delivered
+            || self.turn_policy.profile() == TurnProfile::Legacy
+            || audio.is_empty()
+            || self.eot_tasks.contains_key(&segment_seq)
+        {
+            return;
+        }
+        let Some(handle) = self.spawn_eot_scan(segment_seq, audio) else {
+            return;
+        };
+        self.eot_tasks.insert(segment_seq, handle);
+    }
+
+    fn spawn_eot_scan(
+        &self,
+        segment_seq: u64,
+        audio: &Arc<Vec<f32>>,
+    ) -> Option<JoinHandle<Option<f32>>> {
         // Smart Turn expects 16 kHz mono PCM. Do not silently feed another
         // rate: the model produces plausible but wrong probabilities.
         if self.source_sample_rate != 16_000 {
@@ -799,16 +869,46 @@ impl VoiceController {
         }
         let scorer = Arc::clone(self.eot_scorer.as_ref()?);
         let samples = Arc::clone(audio);
-        match tokio::task::spawn_blocking(move || scorer.score(samples.as_slice())).await {
-            Ok(Ok(probability)) => Some(probability.clamp(0.0, 1.0)),
-            Ok(Err(error)) => {
-                debug!(target: "voice", %error, "EOT scorer failed; using timing-only policy");
-                None
+        Some(tokio::spawn(async move {
+            let started = Instant::now();
+            let result = match tokio::task::spawn_blocking(move || scorer.score(samples.as_slice()))
+                .await
+            {
+                Ok(Ok(probability)) => Some(probability.clamp(0.0, 1.0)),
+                Ok(Err(error)) => {
+                    debug!(target: "voice", %error, "EOT scorer failed; using timing-only policy");
+                    None
+                }
+                Err(error) => {
+                    debug!(target: "voice", %error, "EOT scorer task failed; using timing-only policy");
+                    None
+                }
+            };
+            info!(
+                target: "performance",
+                seq = segment_seq,
+                eot_ms = started.elapsed().as_millis(),
+                "EOT scan finished"
+            );
+            result
+        }))
+    }
+
+    /// Consume a cached EOT probability, or await the scan that started at the
+    /// acoustic close. Returning `None` preserves the timing-only fallback.
+    async fn finish_early_eot(&mut self, segment_seq: u64) -> Option<f32> {
+        let handle = self.eot_tasks.remove(&segment_seq)?;
+        match handle.await {
+            Ok(Some(probability)) => {
+                debug!(
+                    target: "voice",
+                    seq = segment_seq,
+                    eot_p = probability,
+                    "Early EOT score completed"
+                );
+                Some(probability)
             }
-            Err(error) => {
-                debug!(target: "voice", %error, "EOT scorer task failed; using timing-only policy");
-                None
-            }
+            Ok(None) | Err(_) => None,
         }
     }
 
@@ -937,6 +1037,7 @@ impl VoiceController {
         self.config.turn_reengage_enabled
             && !self.reengaged
             && self.turn_policy.deadline_is_max()
+            && !self.turn_policy.deadline_uses_command_bounds()
             && matches!(
                 self.turn_policy.profile(),
                 TurnProfile::Conversation | TurnProfile::Dictation
@@ -1023,16 +1124,28 @@ impl VoiceController {
         }
         while let Some(pending) = self.pending_finals.pop_front() {
             if pending.last_segment_seq <= self.max_delivered {
+                for seq in &pending.segment_seqs {
+                    self.eot_tasks.remove(seq);
+                    self.speaker_tasks.remove(seq);
+                    self.utterance_closed_at.remove(seq);
+                }
                 continue;
             }
+            let speaker = self.finish_speaker_scan(pending.representative_seq).await;
             let delivered = self
                 .dispatch_final(
                     pending.segment_seq,
                     &pending.text,
                     &pending.audio,
                     pending.is_active,
+                    speaker,
                 )
                 .await;
+            for seq in &pending.segment_seqs {
+                self.eot_tasks.remove(seq);
+                self.speaker_tasks.remove(seq);
+                self.utterance_closed_at.remove(seq);
+            }
             if delivered {
                 self.max_delivered = self.max_delivered.max(pending.last_segment_seq);
                 return;
@@ -1054,8 +1167,17 @@ impl VoiceController {
         text: &str,
         audio: &Arc<Vec<f32>>,
         is_active: bool,
+        prefetched_speaker: Option<IdentityResult>,
     ) -> bool {
-        let (is_main_speaker, speaker_label) = self.verify_speaker(audio).await;
+        let identity = match prefetched_speaker {
+            Some(result) => {
+                self.apply_prefetched_identity(&result);
+                result
+            }
+            None => self.verify_speaker(audio).await,
+        };
+        let is_main_speaker = identity.is_main_speaker;
+        let speaker_label = identity.speaker_label;
         self.apply_speaker_side_effects(is_main_speaker, &speaker_label, text);
 
         let mode_snapshot = self.conv_mode.get();
@@ -1132,18 +1254,60 @@ impl VoiceController {
         true
     }
 
+    /// Start speaker verification off the controller actor. It runs during
+    /// the turn hold and never mutates conversation mode or buffers.
+    fn spawn_speaker_scan(&self, audio: &Arc<Vec<f32>>) -> Option<JoinHandle<IdentityResult>> {
+        let analyzer = Arc::clone(self.identity_analyzer.as_ref()?);
+        let audio = Arc::clone(audio);
+        let sample_rate = self.config.sample_rate;
+        Some(tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || {
+                let mut analyzer = analyzer.lock().unwrap();
+                analyzer.verify_only(sample_rate, &audio)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!(target: "speaker", %error, "Speaker verification task failed — defaulting to main speaker");
+                    fallback_identity()
+                }
+            }
+        }))
+    }
+
+    /// Consume verification for the representative segment if it was started at
+    /// the final. Missing/panicked scans fall back to the synchronous path.
+    async fn finish_speaker_scan(&mut self, segment_seq: u64) -> Option<IdentityResult> {
+        let handle = self.speaker_tasks.remove(&segment_seq)?;
+        match handle.await {
+            Ok(result) => Some(result),
+            Err(error) => {
+                warn!(target: "speaker", %error, "Speaker verification task failed — recalculating");
+                None
+            }
+        }
+    }
+
+    /// Apply only the representative segment's precomputed identity to the
+    /// ContextLens, preserving the previous "verify once at dispatch" semantics.
+    fn apply_prefetched_identity(&self, result: &IdentityResult) {
+        if let Some(analyzer) = &self.identity_analyzer {
+            analyzer.lock().unwrap().apply(result);
+        }
+    }
+
     /// Speaker verification on the utterance's own PCM (best-effort).
-    async fn verify_speaker(&self, audio: &Arc<Vec<f32>>) -> (bool, String) {
+    async fn verify_speaker(&self, audio: &Arc<Vec<f32>>) -> IdentityResult {
         let Some(analyzer) = &self.identity_analyzer else {
-            return (true, "Usuario".to_string());
+            return fallback_identity();
         };
         let analyzer = Arc::clone(analyzer);
         let audio = Arc::clone(audio);
         let sample_rate = self.config.sample_rate;
         match tokio::task::spawn_blocking(move || {
             let mut analyzer = analyzer.lock().unwrap();
-            let result = analyzer.verify(sample_rate, &audio);
-            (result.is_main_speaker, result.speaker_label)
+            analyzer.verify(sample_rate, &audio)
         })
         .await
         {
@@ -1153,7 +1317,7 @@ impl VoiceController {
                     target: "voice",
                     "Speaker verification task failed ({error}) — defaulting to main speaker"
                 );
-                (true, "Usuario".to_string())
+                fallback_identity()
             }
         }
     }
@@ -1319,6 +1483,15 @@ impl VoiceController {
         if let Some(tx) = &self.tui_tx {
             tx.send(event).ok();
         }
+    }
+}
+
+fn fallback_identity() -> IdentityResult {
+    IdentityResult {
+        is_main_speaker: true,
+        speaker_label: "Usuario".to_string(),
+        context_value: "Usuario (default)".to_string(),
+        confidence: 1.0,
     }
 }
 
@@ -2131,6 +2304,139 @@ mod tests {
             "a low-confidence/incomplete final should schedule a listener signal"
         );
         assert!(!f.controller.backchannel_sent);
+    }
+
+    struct FixedEotScorer(f32);
+
+    impl TurnEotScorer for FixedEotScorer {
+        fn score(&self, _samples: &[f32]) -> Result<f32, String> {
+            Ok(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn eot_scan_starts_at_acoustic_close_before_the_final() {
+        let mut f = fixture_with_config(conversation_config());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct CountingScorer(Arc<std::sync::atomic::AtomicUsize>);
+        impl TurnEotScorer for CountingScorer {
+            fn score(&self, _samples: &[f32]) -> Result<f32, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(0.9)
+            }
+        }
+        f.controller.eot_scorer = Some(Arc::new(CountingScorer(Arc::clone(&calls))));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the EOT scan must start at the acoustic close"
+        );
+        assert!(
+            f.controller.turn_policy.is_pending(),
+            "EOT must never dispatch a turn by itself"
+        );
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("hola"),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("hola")
+        );
+    }
+
+    #[tokio::test]
+    async fn overlap_deadline_dispatches_as_soon_as_a_slow_final_arrives() {
+        let mut config = conversation_config();
+        config.turn_commit_grace_ms = 100;
+        config.turn_max_hold_ms = 500;
+        config.turn_overlap_asr_grace = true;
+        let mut f = fixture_with_config(config);
+        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        // Simulate an ASR decode slower than the high-confidence grace.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("dime la hora"),
+            })
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "the policy must not bypass the timer while processing SpeechEnd"
+        );
+        f.controller.handle_timer().await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("dime la hora"),
+            "the high-confidence grace had already elapsed at the acoustic close"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_request_does_not_reengage_at_max_hold() {
+        let mut f = fixture_with_config(reengage_config());
+        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.1)));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("dime la hora"),
+            })
+            .await;
+        assert!(f.controller.turn_policy.deadline_is_max());
+        assert!(
+            f.controller.turn_policy.deadline_uses_command_bounds(),
+            "a direct request uses command bounds under conversation"
+        );
+
+        tokio::time::sleep(Duration::from_millis(210)).await;
+        f.controller.handle_timer().await;
+        assert!(
+            !f.controller.reengaged,
+            "command-timed turns must never re-engage"
+        );
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("dime la hora")
+        );
     }
 
     #[tokio::test]

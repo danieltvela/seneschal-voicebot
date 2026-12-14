@@ -22,9 +22,12 @@ Ajustes relevantes:
 - `VAD_SILENCE_MS`: cierre acústico del segmento.
 - `VAD_PREROLL_MS` y `VAD_POST_ROLL_MS`: contexto alrededor de la voz.
 - `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`.
+- `STT_UPLOAD_MAX_TAIL_MS`: tope opcional del silencio final en el WAV de
+  Nemotron. Sin valor se envía el segmento completo; el PCM interno no cambia.
 
 El cierre acústico no es el cierre del turno. `TURN_COMMIT_GRACE_MS` decide
-cuánto se espera después.
+cuánto se espera después. La opción `TURN_OVERLAP_ASR_GRACE=1` solapa el ASR con
+la gracia corta sólo cuando Smart Turn está seguro de que el turno terminó.
 
 ## Salida y TTS
 

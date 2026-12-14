@@ -199,6 +199,11 @@ pub async fn tts_task(
                 )
                 .await;
 
+                let first_sample_at = match &outcome {
+                    SentenceOutcome::Completed { first_sample_at } => *first_sample_at,
+                    _ => None,
+                };
+
                 if let SentenceOutcome::Error(e) = &outcome {
                     error!(target: "tts", "TTS synthesis error: {}", e);
                     if let Some(ref tx) = tui_tx {
@@ -228,8 +233,19 @@ pub async fn tts_task(
 
                 if first_sentence && has_audio_device {
                     first_sentence = false;
-                    if let Some(t0) = t_vad_end.lock().unwrap().as_ref() {
-                        tracing::info!(target: "performance", "[+{}ms] SpeechStart → FirstAudioPlayback", t0.elapsed().as_millis());
+                    if let (Some(t0), Some(played)) =
+                        (t_vad_end.lock().unwrap().as_ref(), first_sample_at)
+                    {
+                        let elapsed = played
+                            .checked_duration_since(*t0)
+                            .unwrap_or_default()
+                            .as_millis();
+                        tracing::info!(
+                            target: "performance",
+                            utterance_id,
+                            "[+{}ms] VAD close → FirstAudioPlayback",
+                            elapsed
+                        );
                     }
                 }
 
@@ -258,7 +274,11 @@ pub async fn tts_task(
 
 /// Result of synthesising + playing one sentence.
 enum SentenceOutcome {
-    Completed,
+    Completed {
+        /// Wall-clock instant of the first device callback, if this path used
+        /// local audio output.
+        first_sample_at: Option<Instant>,
+    },
     /// Barge-in interrupted playback. The payload is the cancelled turn id
     /// (`0` = wildcard), so the caller preserves sentences from newer turns.
     Cancelled(u64),
@@ -342,7 +362,9 @@ async fn exec_sentence(
         if tx.send(packet).await.is_err() {
             tracing::warn!(target: "remote", "Remote TTS channel closed");
         }
-        return SentenceOutcome::Completed;
+        return SentenceOutcome::Completed {
+            first_sample_at: None,
+        };
     }
 
     if !args.has_audio_device {
@@ -363,7 +385,9 @@ async fn exec_sentence(
                 }
             }
         }
-        return SentenceOutcome::Completed;
+        return SentenceOutcome::Completed {
+            first_sample_at: None,
+        };
     }
 
     let session = match crate::tts::blocking(|| {
@@ -405,9 +429,10 @@ async fn exec_sentence(
         }
     }
 
+    let first_sample_at = session.first_sample_at();
     session.finish();
     crate::tts::blocking(|| session.wait());
-    SentenceOutcome::Completed
+    SentenceOutcome::Completed { first_sample_at }
 }
 
 /// Bundle of args for [`exec_sentence`] (avoids a long parameter list).

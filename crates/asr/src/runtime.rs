@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -36,19 +36,31 @@ use crate::config::{AsrConfig, SAMPLE_RATE};
 pub(crate) struct Utterance {
     pub(crate) segment_seq: u64,
     pub(crate) audio: Arc<Vec<f32>>,
+    /// Trailing silence already present at the end of `audio`, in samples.
+    pub(crate) trailing_silence: usize,
+    /// Acoustic close instant, for queue and ASR latency telemetry.
+    pub(crate) closed_at: Instant,
 }
 
 /// Async decoder used by the worker. Kept behind a small trait so the queue
 /// behavior can be tested without an HTTP service.
 #[async_trait]
 pub(crate) trait Transcriber: Send + Sync {
-    async fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality>;
+    async fn transcribe(
+        &self,
+        audio: &[f32],
+        trailing_silence: usize,
+    ) -> Result<TranscriptionQuality>;
 }
 
 #[async_trait]
 impl Transcriber for NemotronClient {
-    async fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
-        NemotronClient::transcribe(self, audio).await
+    async fn transcribe(
+        &self,
+        audio: &[f32],
+        trailing_silence: usize,
+    ) -> Result<TranscriptionQuality> {
+        NemotronClient::transcribe_with_tail(self, audio, trailing_silence).await
     }
 }
 
@@ -239,7 +251,7 @@ pub(crate) async fn run_vad_loop<D>(
                 seneschal_core::stt::SegmenterEvent::SegmentReady {
                     segment_seq,
                     audio,
-                    trailing_silence: _,
+                    trailing_silence,
                 } => {
                     let audio = Arc::new(audio);
                     // Publish the acoustic close before the ASR worker can
@@ -259,10 +271,16 @@ pub(crate) async fn run_vad_loop<D>(
                         target: "asr",
                         seq = segment_seq,
                         samples = audio.len(),
+                        trailing_silence,
                         "Utterance closed — queued for ASR"
                     );
                     if utterance_tx
-                        .send(Utterance { segment_seq, audio })
+                        .send(Utterance {
+                            segment_seq,
+                            audio,
+                            trailing_silence,
+                            closed_at: Instant::now(),
+                        })
                         .await
                         .is_err()
                     {
@@ -284,10 +302,33 @@ pub(crate) async fn run_asr_worker(
     while let Some(utterance) = utterance_rx.recv().await {
         let segment_seq = utterance.segment_seq;
         let mut attempt = 0usize;
+        let mut first_attempt = true;
         let result = loop {
             inflight.fetch_add(1, Ordering::SeqCst);
-            let result = transcriber.transcribe(&utterance.audio).await;
+            let request_started = Instant::now();
+            if first_attempt {
+                info!(
+                    target: "performance",
+                    seq = segment_seq,
+                    queued_ms = request_started
+                        .saturating_duration_since(utterance.closed_at)
+                        .as_millis(),
+                    "ASR request started"
+                );
+                first_attempt = false;
+            }
+            let result = transcriber
+                .transcribe(&utterance.audio, utterance.trailing_silence)
+                .await;
+            let request_ms = request_started.elapsed().as_millis();
             inflight.fetch_sub(1, Ordering::SeqCst);
+            info!(
+                target: "performance",
+                seq = segment_seq,
+                attempt,
+                request_ms,
+                "ASR request finished"
+            );
             match result {
                 Ok(quality) => break Ok(quality),
                 Err(error) if attempt < 2 => {
@@ -476,6 +517,10 @@ mod tests {
         let utterance = utterance_rx.recv().await.expect("queued utterance");
         assert_eq!(utterance.segment_seq, 1);
         assert_eq!(utterance.audio.len(), 11_200);
+        assert!(
+            utterance.trailing_silence > 0,
+            "the hard-capped silence tail must reach the ASR worker"
+        );
     }
 
     struct FixedTranscriber {
@@ -484,7 +529,11 @@ mod tests {
 
     #[async_trait]
     impl Transcriber for FixedTranscriber {
-        async fn transcribe(&self, _audio: &[f32]) -> Result<TranscriptionQuality> {
+        async fn transcribe(
+            &self,
+            _audio: &[f32],
+            _trailing_silence: usize,
+        ) -> Result<TranscriptionQuality> {
             Ok(TranscriptionQuality {
                 text: self.text.to_string(),
                 no_speech_prob: 0.0,
@@ -516,6 +565,7 @@ mod tests {
             input_normalize_below: 0.1,
             input_max_gain: 500.0,
             leading_silence_ms: 200,
+            upload_max_tail_ms: None,
             dump_dir: None,
         }
     }
@@ -570,7 +620,11 @@ mod tests {
 
     #[async_trait]
     impl Transcriber for SelectiveFailure {
-        async fn transcribe(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
+        async fn transcribe(
+            &self,
+            audio: &[f32],
+            _trailing_silence: usize,
+        ) -> Result<TranscriptionQuality> {
             if audio.len() == 1 {
                 anyhow::bail!("transient service failure")
             }
@@ -599,6 +653,8 @@ mod tests {
                 .send(Utterance {
                     segment_seq,
                     audio: Arc::new(vec![0.1; len]),
+                    trailing_silence: 0,
+                    closed_at: Instant::now(),
                 })
                 .await
                 .unwrap();
@@ -640,6 +696,8 @@ mod tests {
                 .send(Utterance {
                     segment_seq,
                     audio: Arc::new(vec![0.1; 1600]),
+                    trailing_silence: 0,
+                    closed_at: Instant::now(),
                 })
                 .await
                 .unwrap();

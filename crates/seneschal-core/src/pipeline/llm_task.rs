@@ -450,6 +450,9 @@ pub async fn llm_task(
                 // (which borrows `messages`) is dropped before the tool loop
                 // mutates `messages`.
                 let stream_result = {
+                    // Anchor TTFT before DNS/connect/upload and the wait for
+                    // response headers, not after the stream is established.
+                    *t_llm_post_send.lock().unwrap() = Some(Instant::now());
                     let stream_fut = llm_client.stream(&messages, &active_tools, request_options);
                     tokio::pin!(stream_fut);
                     'request: loop {
@@ -526,8 +529,6 @@ pub async fn llm_task(
                     }
                 };
 
-                *t_llm_post_send.lock().unwrap() = Some(Instant::now());
-
                 let mut token_rx = token_rx;
 
                 loop {
@@ -544,7 +545,7 @@ pub async fn llm_task(
                                     if !first_token_logged {
                                         first_token_logged = true;
                                         if let Some(t0) = t_llm_post_send.lock().unwrap().as_ref() {
-                                            info!(target: "performance", "[+{}ms] LLM first token (TTFT)", t0.elapsed().as_millis());
+                                            info!(target: "performance", "[+{}ms] LLM request → first token (TTFT)", t0.elapsed().as_millis());
                                         }
                                     }
                                     llm_text.push_str(&t);

@@ -129,7 +129,11 @@ A pragmatic combination supported by the evidence: **B first** (fix the false-cu
 > adaptive interruption (`sí`/`no`) and an in-session pause EMA. See
 > [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
 > Speculative LLM generation remains a follow-up because it needs a
-> provisional-turn protocol across the LLM, DB/session and TTS actors.
+> provisional-turn protocol across the LLM, DB/session and TTS actors. Smart
+> Turn now starts at the acoustic close for both legacy `EotCandidate` and
+> Nemotron `UtteranceReady`; `TURN_OVERLAP_ASR_GRACE` can similarly overlap a
+> slow ASR final with the high-confidence short grace. Low/mid EOT, incomplete
+> tails, explicit waits and max-hold/re-engage rules are unchanged.
 
 ## 8. Open questions
 

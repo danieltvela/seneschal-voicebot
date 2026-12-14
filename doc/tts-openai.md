@@ -149,5 +149,6 @@ TTS_PROVIDER=openai OPENAI_TTS_INSTRUCTIONS="habla con entusiasmo" \
   RUST_LOG=performance cargo run --features openai-tts
 ```
 
-Look for `[+Nms] SpeechStart → FirstAudioPlayback` in the logs; a medium sentence
+Look for `[+Nms] VAD close → FirstAudioPlayback` in the logs; the timestamp is
+the actual first device callback (the line is emitted after the sentence). A medium sentence
 should be well under 500 ms.

@@ -24,6 +24,10 @@ pub struct IdentityResult {
     pub is_main_speaker: bool,
     /// Human-readable label for the detected speaker.
     pub speaker_label: String,
+    /// ContextLens value produced by this observation.
+    pub context_value: String,
+    /// Confidence attached to `context_value`.
+    pub confidence: f32,
 }
 
 impl IdentityAnalyzer {
@@ -34,9 +38,18 @@ impl IdentityAnalyzer {
     /// Verify the speaker for the given audio frame, update the ContextLens,
     /// and return a lightweight result the audio loop can act on immediately.
     pub fn verify(&mut self, sample_rate: u32, audio: &[f32]) -> IdentityResult {
+        let result = self.verify_only(sample_rate, audio);
+        self.apply(&result);
+        result
+    }
+
+    /// Verify without updating the ContextLens. Used to precompute the result
+    /// during a conversational hold; only the finally dispatched representative
+    /// segment applies it.
+    pub fn verify_only(&mut self, sample_rate: u32, audio: &[f32]) -> IdentityResult {
         let verdict = self.verifier.verify(sample_rate, audio);
 
-        let (is_main_speaker, speaker_label, confidence, entry_value) = match &verdict {
+        let (is_main_speaker, speaker_label, confidence, context_value) = match &verdict {
             SpeakerVerdict::Enrolled { id, label } => {
                 let main = *id == 0;
                 let value = if main {
@@ -61,24 +74,65 @@ impl IdentityAnalyzer {
             }
         };
 
-        if is_main_speaker {
-            debug!(target: "speaker", "Main speaker verified: {}", speaker_label);
-        } else {
-            info!(target: "speaker", "Non-main speaker: {} (main=false)", speaker_label);
+        IdentityResult {
+            is_main_speaker,
+            speaker_label,
+            context_value,
+            confidence,
         }
+    }
 
+    /// Apply one verified observation to the shared ContextLens.
+    pub fn apply(&mut self, result: &IdentityResult) {
+        if result.is_main_speaker {
+            debug!(target: "speaker", "Main speaker verified: {}", result.speaker_label);
+        } else {
+            info!(
+                target: "speaker",
+                "Non-main speaker: {} (main=false)",
+                result.speaker_label
+            );
+        }
         let entry = ContextEntry {
             key: "speaker_identity",
-            value: entry_value,
-            confidence,
+            value: result.context_value.clone(),
+            confidence: result.confidence,
             valid_until: Instant::now() + IDENTITY_TTL,
             source: "identity_analyzer",
         };
         self.lens.lock().unwrap().upsert(entry);
+    }
+}
 
-        IdentityResult {
-            is_main_speaker,
-            speaker_label,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn verify_only_defers_context_update_until_apply() {
+        let Ok(verifier) = SpeakerVerifier::new(
+            "unused-model",
+            Path::new("/tmp/seneschal-identity-test/speaker.emb"),
+            0.45,
+            1,
+        ) else {
+            // Feature builds without the pinned embedding model skip the
+            // model-backed half; the production path remains compile-checked.
+            return;
+        };
+        let lens = Arc::new(Mutex::new(ContextLens::new()));
+        let mut analyzer = IdentityAnalyzer::new(verifier, Arc::clone(&lens));
+
+        let result = analyzer.verify_only(16_000, &[0.1f32; 1_600]);
+        assert!(
+            lens.lock().unwrap().get("speaker_identity").is_none(),
+            "prefetched verification must stay read-only"
+        );
+
+        analyzer.apply(&result);
+        let lens = lens.lock().unwrap();
+        let entry = lens.get("speaker_identity").expect("applied identity");
+        assert_eq!(entry.value, result.context_value);
     }
 }

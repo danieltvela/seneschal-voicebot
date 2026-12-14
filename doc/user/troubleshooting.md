@@ -67,6 +67,10 @@ mensajes nuevos.
 
 - Usa el perfil `command` para órdenes o mantén `conversation` y revisa la
   espera configurada.
+- Con Smart Turn, prueba `TURN_OVERLAP_ASR_GRACE=1` en un entorno de prueba: sólo
+  solapa ASR con la gracia corta de alta confianza.
+- Revisa en los logs `performance` el cierre VAD, final ASR, commit, primer token
+  y primer callback de audio por separado.
 - Comprueba la latencia del LLM y del STT por separado.
 - Evita cargar modelos pesados en la misma GPU que el LLM.
 - Revisa si hay una consolidación en curso.

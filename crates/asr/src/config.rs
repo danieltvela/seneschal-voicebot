@@ -79,6 +79,9 @@ pub struct AsrConfig {
     /// default 200). Gives the recognizer a clean boundary before the first
     /// phoneme; an abrupt onset degrades the first-word alignment.
     pub leading_silence_ms: usize,
+    /// Optional cap on trailing silence kept in the REST upload
+    /// (`STT_UPLOAD_MAX_TAIL_MS`). `None` preserves the complete segment.
+    pub upload_max_tail_ms: Option<usize>,
     /// Optional directory for a per-utterance WAV dump (`STT_DUMP_DIR`).
     /// Empty/None disables dumping. The files are exactly what the service
     /// received, which makes recognition regressions reproducible offline.
@@ -123,6 +126,9 @@ impl AsrConfig {
             input_normalize_below: env_f32("STT_NORMALIZE_BELOW", 0.1).clamp(0.0, 1.0),
             input_max_gain: env_f32("STT_NORMALIZE_MAX_GAIN", 500.0).max(1.0),
             leading_silence_ms: env_usize("STT_LEADING_SILENCE_MS", 200).min(2_000),
+            upload_max_tail_ms: config
+                .stt_upload_max_tail_ms
+                .map(|ms| ms.min(5_000) as usize),
             dump_dir: env_string("STT_DUMP_DIR").map(PathBuf::from),
         })
     }
@@ -229,6 +235,20 @@ mod tests {
             let asr = AsrConfig::from_config(&Config::from_env().unwrap()).unwrap();
             assert_eq!(asr.leading_silence_ms, 2_000);
         });
+    }
+
+    #[test]
+    fn upload_tail_cap_is_optional_and_bounded() {
+        let mut config = Config::from_env().unwrap();
+        config.stt_upload_max_tail_ms = None;
+        let asr = AsrConfig::from_config(&config).unwrap();
+        assert_eq!(asr.upload_max_tail_ms, None);
+        config.stt_upload_max_tail_ms = Some(300);
+        let asr = AsrConfig::from_config(&config).unwrap();
+        assert_eq!(asr.upload_max_tail_ms, Some(300));
+        config.stt_upload_max_tail_ms = Some(99_999);
+        let asr = AsrConfig::from_config(&config).unwrap();
+        assert_eq!(asr.upload_max_tail_ms, Some(5_000));
     }
 
     #[test]

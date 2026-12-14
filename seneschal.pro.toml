@@ -78,6 +78,9 @@ interruption_min_ms = 600
 turn_adaptive_enabled = true
 turn_adaptive_alpha = 0.3
 turn_adaptive_margin_ms = 200
+# Opt-in: overlap slow ASR with the short high-confidence commit grace. Only
+# high-EOT complete/direct turns qualify; low/mid/explicit/max-hold unchanged.
+turn_overlap_asr_grace = false
 
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.
@@ -97,6 +100,9 @@ stt_url = "http://localhost:8026"
 stt_model = "nemotron-3.5"
 stt_timeout_ms = 15000          # timeout HTTP del verify / one-shot REST
 # stt_api_key = ""              # bearer token opcional
+# Tope opcional (ms) del silencio final enviado en el WAV REST de Nemotron.
+# Sin valor = segmento completo. El PCM de UtteranceReady no se recorta.
+# stt_upload_max_tail_ms = 300
 
 # ── GPU assignment (issue #14: multi-GPU hosts) ───────────────────────────────
 # gpu_auto: distribute the local ONNX models (Silero VAD, Parakeet, Kokoro TTS)
