@@ -136,5 +136,5 @@ cargo run --bin test_stt_plus --release
 - Default unit tests: `#[test]` / `#[tokio::test]` anywhere under `src/`. Picked up by `test`.
 - Wiremock-based e2e: add to `src/e2e_tests.rs` and mark `#[ignore]`. Picked up by `test-e2e`.
 - Real-LLM / real-audio integration: `#[ignore]` + check env at top of fn. Add to `test-llm` / `test-stt` filter patterns.
-- Real Phonon checkpoints: `make test-phonon` runs `cargo test -p seneschal-core --features phonon --test phonon_live -- --ignored`; it skips cleanly when `models/phonon-40m-es` is absent.
+- Real Phonon checkpoints: `make test-phonon` runs `cargo test -p seneschal-core --features phonon --test phonon_live -- --ignored`; default `models/...` paths resolve from the workspace root (not the crate cwd), and it skips cleanly only when the checkpoint is truly absent. An explicit `PHONON_TEST_MODEL_DIR`/`PHONON_TEST_VOICE_CATALOG` that does not exist fails the run instead of skipping.
 - Zero-coverage modules: **add unit tests**, do not ignore them.

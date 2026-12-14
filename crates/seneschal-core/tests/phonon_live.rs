@@ -6,11 +6,13 @@
 //!
 //! `PHONON_TEST_MODEL_DIR` and `PHONON_TEST_VOICE_CATALOG` override the paths;
 //! otherwise `models/phonon-40m-es`, `models/phonon-40m-multilingual` and
-//! `models/phonon-voices-es/voices.jsonl` are used when present.
+//! `models/phonon-voices-es/voices.jsonl` are resolved from the workspace root
+//! (then the cwd) and used when present. An explicit override that does not
+//! exist is a hard failure, so a typo cannot silently skip the check.
 
 #![cfg(feature = "phonon")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use seneschal_core::tts::PhononTts;
 
@@ -18,14 +20,69 @@ const ES: &str = "models/phonon-40m-es";
 const MULTILINGUAL: &str = "models/phonon-40m-multilingual";
 const CATALOG: &str = "models/phonon-voices-es/voices.jsonl";
 
+/// Workspace root (.../voicebot) as seen from crates/seneschal-core.
+///
+/// Cargo runs each integration test with the crate directory as cwd, so plain
+/// `models/...` paths would look under `crates/seneschal-core/models` and every
+/// live check would skip even when the checkpoints are installed.
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root above the crate directory")
+        .to_path_buf()
+}
+
+/// Resolve a relative path against the workspace root first, then the cwd.
+fn resolve_path(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return path.exists().then(|| path.to_path_buf());
+    }
+    [workspace_root().join(path), path.to_path_buf()]
+        .into_iter()
+        .find(|candidate| candidate.exists())
+}
+
+/// Resolve an override or the default path, as an owned string.
+///
+/// An explicit `env_var` value that does not exist panics; a missing default
+/// returns `None` so the caller can skip.
+fn resolve_test_path(env_var: &str, default: &str) -> Option<String> {
+    let (requested, explicit) = match std::env::var(env_var) {
+        Ok(value) => (value, true),
+        Err(_) => (default.to_string(), false),
+    };
+    match resolve_path(&requested) {
+        Some(path) => Some(path.to_string_lossy().into_owned()),
+        None if explicit => panic!("{env_var}={requested} does not exist"),
+        None => None,
+    }
+}
+
 fn checkpoint_dir(primary: &str) -> Option<String> {
-    let dir = std::env::var("PHONON_TEST_MODEL_DIR").unwrap_or_else(|_| primary.to_string());
-    Path::new(&dir).is_dir().then_some(dir)
+    resolve_test_path("PHONON_TEST_MODEL_DIR", primary)
 }
 
 fn catalog() -> Option<String> {
-    let path = std::env::var("PHONON_TEST_VOICE_CATALOG").unwrap_or_else(|_| CATALOG.to_string());
-    Path::new(&path).is_file().then_some(path)
+    resolve_test_path("PHONON_TEST_VOICE_CATALOG", CATALOG)
+}
+
+#[test]
+fn model_paths_resolve_from_the_workspace_root() {
+    assert!(
+        workspace_root().join("Cargo.toml").is_file(),
+        "workspace root does not contain Cargo.toml"
+    );
+    // Regression guard: the test cwd is the crate directory, so a plain
+    // `models/...` path must still find a checkpoint installed at the root
+    // instead of silently skipping every live check.
+    if workspace_root().join(ES).is_dir() {
+        assert_eq!(
+            checkpoint_dir(ES),
+            Some(workspace_root().join(ES).to_string_lossy().into_owned())
+        );
+    }
 }
 
 #[test]
