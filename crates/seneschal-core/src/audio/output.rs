@@ -712,7 +712,7 @@ fn drain_after_empty() -> Duration {
     let ms = std::env::var("AUDIO_DRAIN_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(150);
+        .unwrap_or(0);
     Duration::from_millis(ms)
 }
 
