@@ -17,30 +17,50 @@ use seneschal_common::events::ProactiveEvent;
 use seneschal_common::i18n;
 use seneschal_common::tools::PromptBuildState;
 
-/// Character threshold for L1 saturation detection.
-///
-/// When the combined length of `[USER PROFILE]` + `[MEMORIES]` sections exceeds
-/// this value, a `ProactiveEvent::L1Saturated` is emitted (at most once per session).
-/// Set to 4000 chars (~1000 tokens), roughly 50% of a modest context window.
-const L1_SATURATION_THRESHOLD_CHARS: usize = 4000;
+/// Convert a token budget to the character estimate used by
+/// [`crate::llm::LlmSession::needs_consolidation`] (3.5 chars/token).
+fn token_budget_to_chars(tokens: usize) -> usize {
+    tokens.saturating_mul(7) / 2
+}
 
-/// Check whether the profile + memories context sections exceed the L1
-/// saturation threshold and emit `ProactiveEvent::L1Saturated` if so.
+/// Character budget for `[USER PROFILE] + [MEMORIES]`, derived from the
+/// configured context window and `MEMORY_BUDGET_PCT`.
 ///
-/// This is a non-blocking check — it sends the event via `try_send` so the
-/// pipeline is not delayed. The `already_notified` flag ensures the event is
-/// emitted at most once per session (using `compare_exchange` for thread safety).
+/// `0` means the L1 saturation check is disabled. The returned value mirrors
+/// the estimate used by `LlmSession::needs_consolidation` (10 tokens per
+/// 35 characters).
+fn memory_budget_chars(context_tokens: usize, memory_budget_pct: usize) -> Option<usize> {
+    if memory_budget_pct == 0 {
+        return None;
+    }
+    let budget_tokens = context_tokens.saturating_mul(memory_budget_pct) / 100;
+    Some(token_budget_to_chars(budget_tokens))
+}
+
+/// Check whether the profile + memories context sections exceed the configured
+/// memory budget and emit `ProactiveEvent::L1Saturated` if so.
+///
+/// The budget is `MEMORY_BUDGET_PCT` percent of the configured LLM context
+/// window, not a fixed character count. This is a non-blocking check — it sends
+/// the event via `try_send` so the pipeline is not delayed. The `already_notified`
+/// flag ensures the event is emitted at most once per session (using
+/// `compare_exchange` for thread safety).
 pub fn check_system_prompt_saturation(
     profile_facts: &[ProfileFact],
     memories: &[Memory],
+    context_tokens: usize,
+    memory_budget_pct: usize,
     proactive_tx: &mpsc::Sender<ProactiveEvent>,
     already_notified: &AtomicBool,
 ) {
+    let Some(threshold) = memory_budget_chars(context_tokens, memory_budget_pct) else {
+        return;
+    };
+
     let profile_len = build_profile_context(profile_facts).len();
     let memory_len = build_memory_context(memories).len();
     // corrections_len reserved for future use (T12 — immutable rules injection)
     let total_chars = profile_len + memory_len;
-    let threshold = L1_SATURATION_THRESHOLD_CHARS;
 
     if total_chars > threshold
         && already_notified
@@ -56,7 +76,8 @@ pub fn check_system_prompt_saturation(
         } else {
             info!(
                 target: "memory",
-                "L1 saturation detected: {total_chars} chars > {threshold} threshold — event emitted"
+                "L1 saturation detected: {total_chars} chars > {threshold} chars \
+                 ({memory_budget_pct}% of {context_tokens} tokens) — event emitted"
             );
         }
     }
@@ -122,6 +143,8 @@ pub async fn run_consolidation_cycle(
     llm_session: &Arc<Mutex<LlmSession>>,
     prompt_build_state: &Arc<Mutex<PromptBuildState>>,
     keep_turns: usize,
+    context_tokens: usize,
+    memory_budget_pct: usize,
     base_prompt: &str,
     wake_word: &str,
     agent_section: &str,
@@ -261,6 +284,8 @@ pub async fn run_consolidation_cycle(
     check_system_prompt_saturation(
         &fresh_profile_facts,
         &fresh_memories,
+        context_tokens,
+        memory_budget_pct,
         proactive_tx,
         already_notified,
     );
@@ -316,6 +341,7 @@ pub async fn consolidation_task(
     context_tokens: usize,
     keep_turns: usize,
     threshold_pct: usize,
+    memory_budget_pct: usize,
     idle_consolidation_secs: u64,
     idle_min_context_pct: usize,
     base_prompt: String,
@@ -435,6 +461,8 @@ pub async fn consolidation_task(
             &llm_session,
             &prompt_build_state,
             keep_turns,
+            context_tokens,
+            memory_budget_pct,
             &base_prompt,
             &wake_word,
             &agent_section,
@@ -498,12 +526,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<ProactiveEvent>(8);
         let notified = AtomicBool::new(false);
 
-        // Build enough data to exceed L1_SATURATION_THRESHOLD_CHARS (4000).
+        // 1000 tokens -> 3500 chars at the 3.5 chars/token estimate.
         let facts = vec![long_fact(&"x".repeat(3000))]; // profile ~3000 chars
         let mems = vec![long_memory(&"y".repeat(2000))]; // memories ~2000 chars
-        // total ~5000 > 4000
+        // total ~5000 > 3500
 
-        check_system_prompt_saturation(&facts, &mems, &tx, &notified);
+        check_system_prompt_saturation(&facts, &mems, 1000, 100, &tx, &notified);
 
         // Flush — try_send is synchronous so the event should be in the channel.
         let received = rx.try_recv().expect("Expected L1Saturated event");
@@ -516,7 +544,7 @@ mod tests {
                     total_chars > threshold,
                     "total_chars={total_chars} should exceed threshold={threshold}"
                 );
-                assert_eq!(threshold, L1_SATURATION_THRESHOLD_CHARS);
+                assert_eq!(threshold, token_budget_to_chars(1000));
             }
             other => panic!("Expected L1Saturated, got {other:?}"),
         }
@@ -530,7 +558,7 @@ mod tests {
         let facts = vec![long_fact("short")];
         let mems = vec![long_memory("tiny")];
 
-        check_system_prompt_saturation(&facts, &mems, &tx, &notified);
+        check_system_prompt_saturation(&facts, &mems, 1000, 100, &tx, &notified);
 
         // Channel should be empty — nothing sent.
         assert!(
@@ -548,14 +576,62 @@ mod tests {
         let mems = vec![long_memory(&"y".repeat(2000))];
 
         // First call: should emit.
-        check_system_prompt_saturation(&facts, &mems, &tx, &notified);
+        check_system_prompt_saturation(&facts, &mems, 1000, 100, &tx, &notified);
         assert!(rx.try_recv().is_ok(), "First call should emit an event");
 
         // Second call: `notified` is now true, should NOT emit.
-        check_system_prompt_saturation(&facts, &mems, &tx, &notified);
+        check_system_prompt_saturation(&facts, &mems, 1000, 100, &tx, &notified);
         assert!(
             rx.try_recv().is_err(),
             "Second call must NOT emit — deduplication failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_saturation_uses_memory_budget_pct() {
+        let (tx, mut rx) = mpsc::channel::<ProactiveEvent>(8);
+        let notified = AtomicBool::new(false);
+
+        // 20% of 32,768 tokens = 6,553 tokens -> 22,935 chars.
+        let threshold = token_budget_to_chars(32_768 * 20 / 100);
+        let facts = vec![long_fact("short")];
+        let below = vec![long_memory(&"y".repeat(20_000))];
+
+        check_system_prompt_saturation(&facts, &below, 32_768, 20, &tx, &notified);
+        assert!(
+            rx.try_recv().is_err(),
+            "20,000 chars must stay below the 20% budget ({threshold})"
+        );
+
+        let notified = AtomicBool::new(false);
+        let above = vec![long_memory(&"y".repeat(23_000))];
+        check_system_prompt_saturation(&facts, &above, 32_768, 20, &tx, &notified);
+
+        let received = rx.try_recv().expect("Expected L1Saturated event");
+        match received {
+            ProactiveEvent::L1Saturated {
+                total_chars,
+                threshold: reported,
+            } => {
+                assert!(total_chars > reported);
+                assert_eq!(reported, threshold);
+            }
+            other => panic!("Expected L1Saturated, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_saturation_disabled_at_zero_budget() {
+        let (tx, mut rx) = mpsc::channel::<ProactiveEvent>(8);
+        let notified = AtomicBool::new(false);
+
+        let facts = vec![long_fact(&"x".repeat(100_000))];
+        let mems = vec![long_memory(&"y".repeat(100_000))];
+
+        check_system_prompt_saturation(&facts, &mems, 32_768, 0, &tx, &notified);
+        assert!(
+            rx.try_recv().is_err(),
+            "MEMORY_BUDGET_PCT=0 must disable the L1 saturation check"
         );
     }
 
@@ -833,6 +909,7 @@ mod tests {
             10, // context_tokens — tiny → consolidation needed
             10, // keep_turns — ≥ messages → nothing summarised
             50, // threshold_pct
+            20, // memory_budget_pct
             0,  // idle_consolidation_secs — announced path only
             50, // idle_min_context_pct
             "base".into(),
@@ -921,6 +998,7 @@ mod tests {
             10, // context_tokens — tiny → consolidation needed
             10, // keep_turns — ≥ messages → nothing summarised
             50, // threshold_pct
+            20, // memory_budget_pct
             0,  // idle_consolidation_secs — announced path only
             50, // idle_min_context_pct
             "base".into(),

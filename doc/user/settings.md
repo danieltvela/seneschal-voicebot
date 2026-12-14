@@ -36,6 +36,7 @@ En caliente, sin reiniciar:
 Requieren reinicio:
 
 - Endpoint o modelo del LLM.
+- Presupuesto de memoria (`MEMORY_BUDGET_PCT`).
 - Proveedor o endpoint de STT.
 - Proveedor de TTS, checkpoint Phonon, catálogo de voces Phonon y rutas de
   modelos.

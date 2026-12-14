@@ -51,6 +51,10 @@ pub struct SettingsPatch {
     pub llm_max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_thinking: Option<bool>,
+    /// Percentage of the context window reserved for `[USER PROFILE]` +
+    /// `[MEMORIES]`. 0 disables the L1 saturation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget_pct: Option<usize>,
     /// Write-only credential for the OpenAI-compatible LLM endpoint (issue #36).
     /// Never serialized in the Settings snapshot. `Some("")` clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,6 +237,13 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         label: "Thinking",
         category: "llm",
         env_var: "LLM_THINKING",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "memory_budget_pct",
+        label: "Memory budget (%)",
+        category: "llm",
+        env_var: "MEMORY_BUDGET_PCT",
         tier: SettingTier::Restart,
     },
     SettingSpec {
@@ -492,6 +503,7 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
         "llm_temperature" => serde_json::json!(config.llm_temperature),
         "llm_max_tokens" => serde_json::json!(config.llm_max_tokens),
         "llm_thinking" => serde_json::json!(config.llm_thinking),
+        "memory_budget_pct" => serde_json::json!(config.memory_budget_pct),
         "stt_provider" => serde_json::json!(config.stt_provider),
         "stt_url" => serde_json::json!(config.stt_url),
         "stt_model" => serde_json::json!(config.stt_model),

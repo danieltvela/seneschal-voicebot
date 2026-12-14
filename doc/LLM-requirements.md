@@ -217,7 +217,8 @@ Anadido al base prompt para el check "hay algo importante que decir?":
 | `[IMMUTABLE RULES]` | 0-1 KB |
 | **Total** | **~4-8 KB (~1000-2000 tokens)** |
 
-**L1 saturation:** si `[USER PROFILE]` + `[MEMORIES]` > 4000 chars, se dispara consolidacion.---
+**L1 saturation:** si `[USER PROFILE]` + `[MEMORIES]` supera `MEMORY_BUDGET_PCT`
+(20 % por defecto) de `LLM_CONTEXT_TOKENS`, se emite el aviso L1.---
 
 ## 5. Registro de herramientas (tools)
 
@@ -399,6 +400,7 @@ Daemon en background:
 | `llm_consolidation_threshold_pct` | `LLM_CONSOLIDATION_THRESHOLD_PCT` | 80 | % umbral consolidacion |
 | `llm_idle_consolidation_secs` | `LLM_IDLE_CONSOLIDATION_SECS` | 900 | Idle secs antes consolidar |
 | `llm_idle_min_context_pct` | `LLM_IDLE_MIN_CONTEXT_PCT` | 20 | % min contexto para idle consolidation |
+| `memory_budget_pct` | `MEMORY_BUDGET_PCT` | 20 | % del contexto reservado a `[USER PROFILE]` + `[MEMORIES]` (0 = sin aviso L1) |
 | `llm_history_load_limit` | `LLM_HISTORY_LOAD_LIMIT` | 0 | Max mensajes cargados de DB (0 = ilimitado) |
 | `llm_self_managed` | `LLM_SELF_MANAGED` | false | Seneschal gestiona proceso LLM |
 | `llm_command` | `LLM_COMMAND` | — | Comando para lanzar servidor |

@@ -113,6 +113,7 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `LLM_SYSTEM_PROMPT` | — | Legacy fallback for the system prompt. The base prompt is loaded from `SENESCHAL.md` in the working directory, falling back to the config file's directory |
 | `LLM_CONTEXT_TOKENS` | `8192` | Context window size |
 | `LLM_CONSOLIDATION_THRESHOLD_PCT` | `80` | % threshold for consolidation |
+| `MEMORY_BUDGET_PCT` | `20` | % of `LLM_CONTEXT_TOKENS` reserved for `[USER PROFILE]` + `[MEMORIES]`. `0` disables the L1 saturation check. |
 | `LLM_SUMMARY_KEEP_TURNS` | `6` | Recent turns to keep after consolidation |
 | `TTS_PROVIDER` | `kokoro` | TTS backend: `phonon` (local Phonon 40m CPU runtime; installer Linux default; `--features phonon`), `kokoro` (ONNX fallback), `avspeech` (macOS AVSpeechSynthesizer) or `openai` (any OpenAI-compatible `POST /v1/audio/speech` service — vLLM-Omni/Qwen3-TTS or NeMo-Speech.cpp/MagpieTTS; requires `--features openai-tts`) |
 | `PHONON_MODEL_DIR` | `models/phonon-40m-es` | Local Phonon checkpoint (`config.json`, `tokenizer.json`, `model.q8.gguf`, `default-voice.safetensors`). The runtime never downloads. |

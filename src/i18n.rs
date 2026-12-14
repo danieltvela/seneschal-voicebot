@@ -53,10 +53,10 @@ pub fn get_notification(key: &str, lang: &str) -> &'static str {
         }
 
         ("l1_saturated", "es") => {
-            "[Sistema: he almacenado mucha información sobre ti ({total_chars} caracteres, umbral: {threshold}). ¿Quieres que revise y limpie los datos obsoletos?]"
+            "[Sistema: el bloque de memoria ocupa {total_chars} caracteres y supera el presupuesto configurado ({threshold} caracteres). ¿Quieres que lo compacte?]"
         }
         ("l1_saturated", "en") => {
-            "[System: I have stored a lot of information about you ({total_chars} chars, threshold: {threshold}). Would you like me to review and clean up outdated data?]"
+            "[System: the memory block is {total_chars} chars and exceeds the configured budget ({threshold} chars). Would you like me to compact it?]"
         }
 
         _ => "[Sistema: seneschal acaba de arrancar.]\n Saluda al usuario.",

@@ -532,6 +532,10 @@ pub struct Config {
     /// If the current context is below this threshold, idle consolidation is skipped.
     /// Default: 20. Set to 0 to disable the minimum check.
     pub llm_idle_min_context_pct: usize,
+    /// Percentage of the context window reserved for `[USER PROFILE]` + `[MEMORIES]`.
+    /// The L1 saturation check compares the rendered block against this budget.
+    /// 0 disables the L1 saturation check. Default: 20.
+    pub memory_budget_pct: usize,
     /// Maximum number of messages loaded from the DB on startup (0 = unlimited).
     /// Older messages beyond this count are skipped — the session summary covers them.
     /// Default: 0. Recommended: 40–60 to prevent restart compaction. (LLM_HISTORY_LOAD_LIMIT)
@@ -1432,6 +1436,9 @@ impl Config {
             self.llm_idle_min_context_pct =
                 v.parse().context("Invalid LLM_IDLE_MIN_CONTEXT_PCT")?;
         }
+        if let Ok(v) = env::var("MEMORY_BUDGET_PCT") {
+            self.memory_budget_pct = v.parse().context("Invalid MEMORY_BUDGET_PCT")?;
+        }
         if let Ok(v) = env::var("LLM_HISTORY_LOAD_LIMIT") {
             self.llm_history_load_limit = v.parse().context("Invalid LLM_HISTORY_LOAD_LIMIT")?;
         }
@@ -1792,6 +1799,13 @@ impl Config {
             && hour > 23
         {
             anyhow::bail!("Invalid S_DREAM_SCHEDULED_HOUR: {hour}. Must be between 0 and 23.");
+        }
+
+        if self.memory_budget_pct > 100 {
+            anyhow::bail!(
+                "Invalid MEMORY_BUDGET_PCT: {}. Must be between 0 and 100.",
+                self.memory_budget_pct
+            );
         }
 
         // Deep Worker (issue #236): the mode must always be valid; the endpoint

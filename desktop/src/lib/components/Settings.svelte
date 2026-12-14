@@ -38,6 +38,7 @@
   const NUMBER_FIELDS = new Set([
     "llm_temperature",
     "llm_max_tokens",
+    "memory_budget_pct",
     "avspeech_rate",
     "kokoro_speed",
     "openai_tts_speed",

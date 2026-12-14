@@ -361,6 +361,17 @@ impl SettingsService {
         if patch.llm_thinking.is_some() {
             consider("llm_thinking", SettingTier::Restart);
         }
+        if let Some(value) = patch.memory_budget_pct {
+            consider("memory_budget_pct", SettingTier::Restart);
+            check(
+                "memory_budget_pct",
+                if value <= 100 {
+                    Ok(())
+                } else {
+                    Err("Memory budget must be between 0 and 100".to_string())
+                },
+            );
+        }
         if let Some(value) = &patch.llm_api_key {
             consider("llm_api_key", SettingTier::Restart);
             // The effective value would keep coming from the environment after a
@@ -658,6 +669,9 @@ pub(crate) fn apply_patch_to_config(
     if let Some(value) = patch.llm_thinking {
         config.llm_thinking = value;
     }
+    if let Some(value) = patch.memory_budget_pct {
+        config.memory_budget_pct = value;
+    }
     if let Some(value) = &patch.llm_api_key {
         config.llm_api_key = value.trim().to_string();
     }
@@ -853,6 +867,10 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
             }
             "llm_thinking" => {
                 document["llm_thinking"] = toml_edit::value(patch.llm_thinking.unwrap())
+            }
+            "memory_budget_pct" => {
+                document["memory_budget_pct"] =
+                    toml_edit::value(patch.memory_budget_pct.unwrap() as i64)
             }
             "stt_provider" => {
                 document["stt_provider"] = toml_edit::value(patch.stt_provider.clone().unwrap())
@@ -1134,6 +1152,36 @@ pub(crate) mod tests {
                 );
                 assert!(persisted.contains("phonon_voice = \"Noa\""));
                 assert_eq!(service.config().await.phonon_voice, "Noa");
+            });
+        });
+    }
+
+    #[test]
+    fn memory_budget_validates_and_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+
+        let mut config = seneschal_common::config::Config::embedded_defaults();
+        config.memory_budget_pct = 10;
+
+        temp_env::with_vars([("SENECHAL_CONFIG_FILE", Some(path_str.as_str()))], || {
+            runtime().block_on(async {
+                let (service, _tts, _output, _hot, _rx) = service_with_config(&path, config);
+
+                let invalid: SettingsPatch =
+                    serde_json::from_value(json!({ "memory_budget_pct": 101 })).unwrap();
+                assert!(service.apply(&invalid).await.is_err());
+
+                let patch: SettingsPatch =
+                    serde_json::from_value(json!({ "memory_budget_pct": 20 })).unwrap();
+                let response = service.apply(&patch).await.unwrap();
+                assert_eq!(response.tier, SettingTier::Restart);
+                assert_eq!(service.config().await.memory_budget_pct, 20);
+                let persisted = std::fs::read_to_string(&path).unwrap();
+                assert!(persisted.contains("memory_budget_pct = 20"));
             });
         });
     }

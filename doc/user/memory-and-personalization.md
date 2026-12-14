@@ -63,6 +63,14 @@ Las categorías son `general`, `project`, `preference`, `decision` y
 `relationship`. Los identificadores deben ser únicos y positivos. Solo se
 inyectan los primeros 50.
 
+## Presupuesto de memoria
+
+El almacenamiento no se recorta: `MEMORIES.md` conserva todas las entradas.
+Lo que tiene presupuesto es el bloque que se inyecta en el prompt.
+`MEMORY_BUDGET_PCT` (20 % por defecto) reserva ese porcentaje de
+`LLM_CONTEXT_TOKENS` para `[USER PROFILE]` + `[MEMORIES]`. Si el bloque
+supera el presupuesto, Seneschal avisa; `0` desactiva el aviso.
+
 ## Consolidación
 
 Cuando el contexto se acerca al límite, Seneschal resume turnos antiguos y

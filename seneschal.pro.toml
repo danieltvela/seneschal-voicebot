@@ -263,6 +263,7 @@ llm_summary_keep_turns = 6
 llm_consolidation_threshold_pct = 80
 llm_idle_consolidation_secs = 900
 llm_idle_min_context_pct = 20
+memory_budget_pct = 20
 llm_history_load_limit = 0
 
 # ── Visible agent sessions (PTY) ─────────────────────────────────────────────

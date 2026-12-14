@@ -1365,6 +1365,8 @@ async fn async_main() -> Result<()> {
     check_system_prompt_saturation(
         &profile_facts,
         &memories,
+        config.llm_context_tokens,
+        config.memory_budget_pct,
         &proactive_tx,
         &l1_saturation_notified,
     );
@@ -2420,6 +2422,7 @@ async fn async_main() -> Result<()> {
         let context_tokens = config.llm_context_tokens;
         let keep_turns = config.llm_summary_keep_turns;
         let threshold_pct = config.llm_consolidation_threshold_pct;
+        let memory_budget_pct = config.memory_budget_pct;
         let idle_secs = config.llm_idle_consolidation_secs;
         let idle_min_pct = config.llm_idle_min_context_pct;
         let base_prompt = config.llm_system_prompt.clone();
@@ -2447,6 +2450,7 @@ async fn async_main() -> Result<()> {
                 context_tokens,
                 keep_turns,
                 threshold_pct,
+                memory_budget_pct,
                 idle_secs,
                 idle_min_pct,
                 base_prompt,
@@ -2592,6 +2596,8 @@ async fn async_main() -> Result<()> {
                 &llm_session,
                 &prompt_build_state,
                 config.llm_summary_keep_turns,
+                config.llm_context_tokens,
+                config.memory_budget_pct,
                 &config.llm_system_prompt,
                 config.primary_wake_word(),
                 &agent_section,
