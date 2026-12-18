@@ -197,6 +197,29 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // Buzz inbound dedupe/audit metadata. No message content is stored.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS buzz_inbound_events (
+                relay_url     TEXT NOT NULL,
+                event_id      TEXT NOT NULL,
+                channel_id    TEXT NOT NULL,
+                author_pubkey TEXT NOT NULL,
+                created_at    INTEGER NOT NULL,
+                state         TEXT NOT NULL,
+                task_id       TEXT,
+                updated_at    INTEGER NOT NULL,
+                PRIMARY KEY (relay_url, event_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_buzz_inbound_relay_created
+                ON buzz_inbound_events(relay_url, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+
         // ── FTS5 full-text search on messages ──────────────────────────────
 
         // Virtual table for fast keyword search across conversation history.
@@ -1038,6 +1061,72 @@ impl Database {
             .collect())
     }
 
+    // ── Buzz inbound dedupe ─────────────────────────────────────────────────
+
+    /// Atomically claim a Buzz event id. Returns `true` only for a new event.
+    pub async fn buzz_claim_event(
+        &self,
+        relay_url: &str,
+        event_id: &str,
+        channel_id: &str,
+        author_pubkey: &str,
+        created_at: i64,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO buzz_inbound_events
+                (relay_url, event_id, channel_id, author_pubkey, created_at, state, task_id, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'claimed', NULL, ?)",
+        )
+        .bind(relay_url)
+        .bind(event_id)
+        .bind(channel_id)
+        .bind(author_pubkey)
+        .bind(created_at)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn buzz_mark_event(
+        &self,
+        relay_url: &str,
+        event_id: &str,
+        state: &str,
+        task_id: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE buzz_inbound_events
+             SET state = ?, task_id = ?, updated_at = ?
+             WHERE relay_url = ? AND event_id = ?",
+        )
+        .bind(state)
+        .bind(task_id)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(relay_url)
+        .bind(event_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Latest claimed-event timestamp at or after `min_created_at`.
+    pub async fn buzz_last_processed(
+        &self,
+        relay_url: &str,
+        min_created_at: i64,
+    ) -> Result<Option<i64>> {
+        let row = sqlx::query(
+            "SELECT MAX(created_at) AS latest FROM buzz_inbound_events
+             WHERE relay_url = ? AND created_at >= ?",
+        )
+        .bind(relay_url)
+        .bind(min_created_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<Option<i64>, _>("latest").unwrap_or(None))
+    }
+
     /// Export all messages for a session as JSONL (one JSON object per line).
     ///
     /// Each line has fields: `timestamp`, `role`, `content`.
@@ -1639,5 +1728,49 @@ mod tests {
             1,
             "FTS5 trigger must index newly inserted messages"
         );
+    }
+
+    #[tokio::test]
+    async fn buzz_events_are_claimed_once_and_advance_the_cursor() {
+        let (db, _d) = fresh_db().await;
+        let relay = "wss://relay.example";
+
+        assert!(
+            db.buzz_claim_event(relay, "evt-1", "chan-1", "pub-1", 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.buzz_claim_event(relay, "evt-1", "chan-1", "pub-1", 100)
+                .await
+                .unwrap(),
+            "same event id must be rejected as duplicate"
+        );
+        assert!(
+            db.buzz_claim_event(relay, "evt-2", "chan-1", "pub-1", 200)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(db.buzz_last_processed(relay, 100).await.unwrap(), Some(200));
+        assert_eq!(db.buzz_last_processed(relay, 201).await.unwrap(), None);
+        assert_eq!(
+            db.buzz_last_processed("wss://other.example", 0)
+                .await
+                .unwrap(),
+            None
+        );
+
+        db.buzz_mark_event(relay, "evt-1", "submitted", Some("task-7"))
+            .await
+            .unwrap();
+        let (state, task_id): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, task_id FROM buzz_inbound_events WHERE event_id = 'evt-1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "submitted");
+        assert_eq!(task_id.as_deref(), Some("task-7"));
     }
 }

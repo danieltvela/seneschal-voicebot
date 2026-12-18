@@ -235,6 +235,24 @@ deep_worker_max_iterations = 10
 deep_worker_timeout_ms = 300000
 deep_worker_vision_enabled = false
 
+# ── Buzz (relay Nostr NIP-29/NIP-42) ──────────────────────────────────────────
+# Integración opcional. La clave privada se lee de la variable nombrada por
+# buzz_private_key_env (o BUZZ_PRIVATE_KEY); nunca se guarda en este archivo.
+buzz_enabled = false
+buzz_relay_url = ""
+buzz_private_key_env = "SENESCHAL_BUZZ_PRIVATE_KEY"
+buzz_allow_insecure_ws = false
+buzz_allowed_senders = []
+buzz_catch_up_max_age_secs = 900
+buzz_max_inbound_concurrency = 1
+buzz_rate_limit_per_minute = 6
+# Ejemplo:
+# [[buzz_channels]]
+# id = "00000000-0000-0000-0000-000000000000"
+# alias = "general"
+# subscribe = true
+# send = true
+
 # ── TTS ───────────────────────────────────────────────────────────────────────
 # Sin `tts_provider` aquí ni `TTS_PROVIDER` en el entorno, el backend se elige
 # por plataforma: "avspeech" en macOS, "kokoro" en Linux (issue #33/#36).

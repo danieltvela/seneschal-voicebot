@@ -187,6 +187,22 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `DEEP_WORKER_TIMEOUT_MS` | `300000` | Hard timeout for a whole worker task. |
 | `DEEP_WORKER_VISION_ENABLED` | `false` | Route the EYES daemon to the worker endpoint instead of the voice LLM. Requires a multimodal worker model. `take_screenshot` is not part of the native concierge pool. |
 
+### Buzz (Nostr NIP-29/NIP-42)
+
+See [`doc/user/integrations.md`](user/integrations.md#buzz) for provisioning and security rules. All Buzz settings are **restart-tier**.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BUZZ_ENABLED` | `false` | Enable the Buzz bridge. Requires a relay URL, at least one channel, and a signing key. |
+| `BUZZ_RELAY_URL` | _(empty)_ | Buzz relay WebSocket URL (`wss://`; loopback `ws://` or explicit insecure flag for development). |
+| `BUZZ_PRIVATE_KEY_ENV` | `SENESCHAL_BUZZ_PRIVATE_KEY` | Name of the environment variable holding the agent's Nostr secret key (`nsec1...` or 64-char hex). `BUZZ_PRIVATE_KEY` is accepted as a fallback. The key is never written to TOML or exposed in logs/help. |
+| `BUZZ_ALLOW_INSECURE_WS` | `false` | Allow non-loopback `ws://` relay URLs. Development only. |
+| `BUZZ_ALLOWED_SENDERS` | _(empty)_ | Comma-separated pubkeys (hex or `npub1...`) allowed to direct the concierge from subscribed channels. Membership alone is not authority. Required for inbound. |
+| `BUZZ_CHANNELS` | _(TOML list)_ | Comma-separated `alias=<uuid>:r|w|rw` channels. When set, replaces `[[buzz_channels]]` from TOML. |
+| `BUZZ_CATCH_UP_MAX_AGE_SECS` | `900` | Maximum age of messages replayed after reconnect/restart; older backlog is skipped. Max `86400`. |
+| `BUZZ_MAX_INBOUND_CONCURRENCY` | `1` | Concurrent Buzz-origin tasks in the concierge (`1`–`8`); voice delegations are not throttled by this. |
+| `BUZZ_RATE_LIMIT_PER_MINUTE` | `6` | Inbound accepted messages per sender per minute (`1`–`60`); outbound has a fixed global cap of 10/min. |
+
 **Mixed stdio + HTTP example**: `MCPS=local,remote` with `MCP_LOCAL_COMMAND=bunx my-local-mcp` and `MCP_REMOTE_URL=http://remote:8080/mcp` spawns a local subprocess for `local` and connects via HTTP for `remote`.
 
 **Precedence**: If both `MCP_<NAME>_URL` and `MCP_<NAME>_COMMAND` are set for the same server, the URL variant is used and a warning is emitted. The `MCP_<NAME>_TIMEOUT_SECS` value applies regardless of transport type.

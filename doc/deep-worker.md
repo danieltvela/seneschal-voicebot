@@ -67,6 +67,18 @@ voice.
    `tool_call_id` → `AnnouncementWindow` → one spoken announcement. Worker
    tool-calling never enters the voice history.
 
+Tasks can also originate outside a voice turn. `spawn_external_task(prompt,
+label, announcement_prefix)` inserts the same registry record and uses the
+same engine/timeout/cancel path, but:
+- is gated by a separate concurrency limit (`set_external_concurrency`) so
+  channel traffic cannot starve voice delegations;
+- shows a short `label` in status/TUI while the LLM receives the full prompt;
+- prepends the deterministic source envelope to completed results (errors and
+  timeouts keep their machine-readable prefixes).
+
+The Buzz bridge is the first user of this door; see
+[`42-buzz-integration.md`](42-buzz-integration.md).
+
 ## Task lifecycle
 
 `TaskState` is explicit:

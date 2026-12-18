@@ -49,6 +49,9 @@ use asr::create_provider;
 use seneschal_agents::agent_session::VisibleSessionManager;
 use seneschal_agents::herdr_session::HerdrSessionManager;
 use seneschal_agents::{AcpSessionManager, AgentRegistry, OpenCodeHttpTransport};
+use seneschal_buzz::{
+    BuzzSendTool, BuzzService, BuzzStore, BuzzTaskRequest, BuzzTaskSink, InboundPump,
+};
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
@@ -79,8 +82,8 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool,
-    McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
+    AgentSnapshot, BuzzSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE,
+    ManagementTool, McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
     PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService, ProviderSnapshot,
     RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
     SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
@@ -516,6 +519,8 @@ async fn async_main() -> Result<()> {
 
     // ── Proactive event channel ───────────────────────────────────────────────
     let (proactive_tx, proactive_rx) = mpsc::channel::<ProactiveEvent>(32);
+    // Cancels the long-lived Buzz subscription on graceful shutdown.
+    let buzz_shutdown = tokio_util::sync::CancellationToken::new();
     // Per-session flag: ensures L1Saturated is emitted at most once.
     let l1_saturation_notified: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
@@ -647,6 +652,33 @@ async fn async_main() -> Result<()> {
             }
         };
 
+    // ── Buzz (relay Nostr NIP-29/NIP-42) ─────────────────────────────────────
+    // Optional integration. A runtime failure here disables Buzz without
+    // affecting the voice pipeline.
+    let mut buzz_service: Option<Arc<BuzzService>> = None;
+    if config.buzz_enabled {
+        match BuzzService::from_config(&config) {
+            Ok(service) => {
+                let service = Arc::new(service);
+                if service.has_send_channels() {
+                    tool_registry.register(BuzzSendTool::new(Arc::clone(&service)));
+                    info!(
+                        target: "buzz",
+                        send_channels = service.send_channels().len(),
+                        "buzz_send_message tool enabled for the voice model"
+                    );
+                }
+                buzz_service = Some(service);
+            }
+            Err(error) => {
+                warn!(
+                    target: "buzz",
+                    "Buzz integration disabled: {error}"
+                );
+            }
+        }
+    }
+
     // ── Deep Worker = CONSERJE (native secondary LLM, issue #236) ────────────
     // Heavy subagent with its own endpoint/model/sampling. The voice model
     // delegates through `run_deep_task`; the concierge owns personal context,
@@ -701,6 +733,12 @@ async fn async_main() -> Result<()> {
             )));
             info!(target: "deep_worker", "quick_search enabled in the concierge pool (provider={})", search_provider.name());
         }
+        if let Some(service) = &buzz_service
+            && service.has_send_channels()
+        {
+            worker_registry.register(BuzzSendTool::new(Arc::clone(service)));
+            info!(target: "deep_worker", "buzz_send_message enabled in the concierge pool");
+        }
 
         let worker_registry = Arc::new(Mutex::new(worker_registry));
         let (engine, worker_event_rx) = seneschal_worker::DeepWorkerEngine::new(
@@ -709,6 +747,7 @@ async fn async_main() -> Result<()> {
             proactive_tx.clone(),
             params,
         );
+        engine.set_external_concurrency(config.buzz_max_inbound_concurrency);
 
         // Voice-facing single door to the worker plus foreground task control.
         tool_registry.register(seneschal_worker::RunDeepTaskTool::new(Arc::clone(&engine)));
@@ -1235,6 +1274,7 @@ async fn async_main() -> Result<()> {
     }
     *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
         &config,
+        buzz_service.as_ref(),
         &tool_registry,
         deep_worker.as_ref(),
         &agent_registry,
@@ -1315,6 +1355,7 @@ async fn async_main() -> Result<()> {
         // `seneschal_help` reports the archive tool immediately.
         *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
             &config,
+            buzz_service.as_ref(),
             &tool_registry,
             deep_worker.as_ref(),
             &agent_registry,
@@ -1323,6 +1364,27 @@ async fn async_main() -> Result<()> {
             config.active_plugin.as_deref(),
             herdr_session_manager.is_some(),
             skill_service.as_deref(),
+        );
+    }
+
+    // ── Buzz inbound pump ────────────────────────────────────────────────────
+    // Runs only with a live concierge and an explicit sender allowlist, so
+    // channel traffic can never feed the voice model or create tasks on its own.
+    if let (Some(service), Some(ctx)) = (&buzz_service, &deep_worker)
+        && service.has_subscriptions()
+    {
+        let store = Arc::new(DatabaseBuzzStore { db: db.clone() });
+        let sink = Arc::new(ConciergeBuzzSink {
+            engine: Arc::clone(&ctx.engine),
+        });
+        let pump = InboundPump::new(Arc::clone(service), store, sink, buzz_shutdown.clone());
+        tokio::spawn(async move {
+            pump.run().await;
+        });
+        info!(
+            target: "buzz",
+            channels = service.subscribed_channels().len(),
+            "Buzz inbound pump started"
         );
     }
 
@@ -1793,6 +1855,7 @@ async fn async_main() -> Result<()> {
         .set_system_prompt(management_prompt);
     *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
         &config,
+        buzz_service.as_ref(),
         &tools.lock().unwrap(),
         deep_worker.as_ref(),
         &agent_registry,
@@ -1866,6 +1929,7 @@ async fn async_main() -> Result<()> {
     if let Some(ctx) = &deep_worker {
         *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
             &config,
+            buzz_service.as_ref(),
             &tools.lock().unwrap(),
             deep_worker.as_ref(),
             &agent_registry,
@@ -3363,6 +3427,7 @@ async fn async_main() -> Result<()> {
                             let voice_tools = tools.lock().unwrap();
                             *capabilities = build_runtime_capabilities(
                                 &config,
+                                buzz_service.as_ref(),
                                 &voice_tools,
                                 deep_worker.as_ref(),
                                 &agent_registry,
@@ -3523,6 +3588,7 @@ async fn async_main() -> Result<()> {
                 info!(target: "seneschal", "Shutting down...");
                 events.barge_in_tx.send(0).ok();
                 play_cancel.store(true, Ordering::SeqCst);
+                buzz_shutdown.cancel();
                 shutdown.store(true, Ordering::SeqCst);
             }
         }
@@ -3573,6 +3639,7 @@ fn activate_plugin_checked(
 #[allow(clippy::too_many_arguments)]
 fn build_runtime_capabilities(
     config: &Config,
+    buzz_service: Option<&Arc<BuzzService>>,
     voice_tools: &ToolRegistry,
     deep_worker: Option<&DeepWorkerCtx>,
     agents: &AgentRegistry,
@@ -3646,6 +3713,27 @@ fn build_runtime_capabilities(
         .map(|service| service.list().into_iter().map(|skill| skill.name).collect())
         .unwrap_or_default();
 
+    let buzz = buzz_service.map(|service| {
+        let mut channels = Vec::new();
+        for channel in service.channels() {
+            let mut permissions = Vec::new();
+            if channel.subscribe {
+                permissions.push("lectura");
+            }
+            if channel.send {
+                permissions.push("envío");
+            }
+            channels.push(format!("#{} [{}]", channel.alias, permissions.join("+")));
+        }
+        channels.sort();
+        BuzzSnapshot {
+            relay: safe_endpoint(service.relay_url()),
+            inbound_active: service.has_subscriptions() && deep_worker.is_some(),
+            send_enabled: service.has_send_channels(),
+            channels,
+        }
+    });
+
     RuntimeCapabilities {
         assistant_name: config.primary_wake_word().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -3677,6 +3765,7 @@ fn build_runtime_capabilities(
         }),
         voice_tools: voice_tool_names,
         worker_tools: worker_tool_names,
+        buzz,
         agents: agents
             .agents
             .iter()
@@ -3707,6 +3796,75 @@ fn build_runtime_capabilities(
         skills: skill_names,
         config_file: config_path.map(|path| path.display().to_string()),
         settings,
+    }
+}
+
+/// SQLite-backed Buzz dedupe/audit metadata (no message content).
+struct DatabaseBuzzStore {
+    db: Database,
+}
+
+#[async_trait::async_trait]
+impl BuzzStore for DatabaseBuzzStore {
+    async fn claim(
+        &self,
+        relay_url: &str,
+        event_id: &str,
+        channel_id: &str,
+        author_pubkey: &str,
+        created_at: u64,
+    ) -> Result<bool, String> {
+        self.db
+            .buzz_claim_event(
+                relay_url,
+                event_id,
+                channel_id,
+                author_pubkey,
+                created_at as i64,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn mark(
+        &self,
+        relay_url: &str,
+        event_id: &str,
+        state: &str,
+        task_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.db
+            .buzz_mark_event(relay_url, event_id, state, task_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn last_processed(
+        &self,
+        relay_url: &str,
+        min_created_at: u64,
+    ) -> Result<Option<u64>, String> {
+        self.db
+            .buzz_last_processed(relay_url, min_created_at as i64)
+            .await
+            .map(|value| value.map(|ts| ts.max(0) as u64))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Adapts a validated Buzz request to the concierge's external-task door.
+struct ConciergeBuzzSink {
+    engine: Arc<seneschal_worker::DeepWorkerEngine>,
+}
+
+#[async_trait::async_trait]
+impl BuzzTaskSink for ConciergeBuzzSink {
+    async fn submit(&self, request: BuzzTaskRequest) -> Result<String, String> {
+        Ok(self.engine.spawn_external_task(
+            request.prompt,
+            request.label,
+            request.announcement_prefix,
+        ))
     }
 }
 

@@ -110,8 +110,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     topic!(
         "integrations",
         "Integraciones",
-        "MCP, plugins, agentes externos, formatos actuales y limitaciones de carga en caliente.",
-        "mcp plugin integracion servidor agente externo acp herdr stdio http",
+        "MCP, plugins, agentes externos y Buzz (Nostr). Canales, permisos, identidad y limitaciones.",
+        "mcp plugin integracion servidor agente externo acp herdr stdio http buzz nostr relay canal mensaje npub nsec",
         "integrations.md"
     ),
     topic!(
@@ -147,6 +147,19 @@ pub struct AgentSnapshot {
     pub available: bool,
 }
 
+/// Secret-free view of the configured Buzz integration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuzzSnapshot {
+    /// Host-only relay endpoint (`safe_endpoint`).
+    pub relay: String,
+    /// Subscriptions actually started (channels + sender allowlist + concierge).
+    pub inbound_active: bool,
+    /// Send tool registered for the voice/concierge path.
+    pub send_enabled: bool,
+    /// Configured channel aliases with their permissions, never their UUIDs.
+    pub channels: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpSnapshot {
     pub name: String,
@@ -172,6 +185,7 @@ pub struct RuntimeCapabilities {
     pub plugins: Vec<String>,
     pub active_plugin: Option<String>,
     pub mcp_servers: Vec<McpSnapshot>,
+    pub buzz: Option<BuzzSnapshot>,
     pub control_enabled: bool,
     pub remote_enabled: bool,
     pub skills_native: bool,
@@ -487,6 +501,27 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         }
     }
 
+    match &capabilities.buzz {
+        Some(buzz) => {
+            output.push_str(&format!(
+                "\nBuzz: configurado; relay={}; entrada={}; envío={}; canales: {}\n",
+                empty_as_dash(&buzz.relay),
+                if buzz.inbound_active {
+                    "iniciada"
+                } else {
+                    "inactiva"
+                },
+                if buzz.send_enabled {
+                    "habilitado"
+                } else {
+                    "deshabilitado"
+                },
+                list_or_none(&buzz.channels),
+            ));
+        }
+        None => output.push_str("\nBuzz: desactivado\n"),
+    }
+
     if capabilities.plugins.is_empty() {
         output.push_str("Plugins: ninguno disponible\n");
     } else {
@@ -701,6 +736,7 @@ mod tests {
                 timeout_secs: 30,
                 tools: vec!["reminders".into()],
             }],
+            buzz: None,
             control_enabled: true,
             remote_enabled: false,
             skills_native: true,

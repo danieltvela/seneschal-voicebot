@@ -191,6 +191,16 @@ deep_worker_max_iterations = 10
 deep_worker_timeout_ms = 300000
 deep_worker_vision_enabled = false
 
+# ── Buzz (relay Nostr NIP-29/NIP-42) ──────────────────────────────────────────
+buzz_enabled = false
+buzz_relay_url = ""
+buzz_private_key_env = "SENESCHAL_BUZZ_PRIVATE_KEY"
+buzz_allow_insecure_ws = false
+buzz_allowed_senders = []
+buzz_catch_up_max_age_secs = 900
+buzz_max_inbound_concurrency = 1
+buzz_rate_limit_per_minute = 6
+
 # ── TTS ───────────────────────────────────────────────────────────────────────
 tts_provider = "kokoro"
 avspeech_voice = ""

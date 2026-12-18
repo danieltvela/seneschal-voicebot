@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -133,6 +133,9 @@ pub struct DeepWorkerEngine {
     context_provider: ContextProviderSlot,
     /// In-flight plus recently finished task records.
     tasks: TaskRegistry,
+    /// Concurrency gate for external-origin tasks (Buzz). Voice delegations
+    /// are never throttled by this limit.
+    external_limit: Arc<Semaphore>,
 }
 
 impl DeepWorkerEngine {
@@ -155,6 +158,7 @@ impl DeepWorkerEngine {
             extra_sections: Mutex::new(String::new()),
             context_provider: Mutex::new(None),
             tasks: TaskRegistry::new(),
+            external_limit: Arc::new(Semaphore::new(1)),
         });
         (engine, event_rx)
     }
@@ -174,6 +178,16 @@ impl DeepWorkerEngine {
     #[allow(dead_code)]
     pub fn clear_context_provider(&self) {
         *self.context_provider.lock().unwrap() = None;
+    }
+
+    /// Set how many external-origin tasks may run concurrently. Must be called
+    /// before the first external task is submitted (startup wiring).
+    pub fn set_external_concurrency(&self, max: usize) {
+        let target = max.max(1);
+        let current = self.external_limit.available_permits();
+        if target > current {
+            self.external_limit.add_permits(target - current);
+        }
     }
 
     /// Number of tasks that can still produce work.
@@ -212,17 +226,90 @@ impl DeepWorkerEngine {
     /// The task is inserted into the registry synchronously, before the future
     /// is spawned, so an immediate `status`/`cancel` can always find it.
     pub fn spawn_task(self: &Arc<Self>, task: String) -> String {
+        self.spawn_task_inner(task.clone(), task, None, false)
+    }
+
+    /// Launch a task originating outside the voice turn (Buzz).
+    ///
+    /// `task_prompt` is the full LLM input, `task_label` is the short
+    /// secret-free row shown in status/TUI, and `announcement_prefix` gives the
+    /// user the channel/author context when the result is spoken. External
+    /// tasks share a separate concurrency limit and never throttle voice work.
+    pub fn spawn_external_task(
+        self: &Arc<Self>,
+        task_prompt: String,
+        task_label: String,
+        announcement_prefix: String,
+    ) -> String {
+        self.spawn_task_inner(task_prompt, task_label, Some(announcement_prefix), true)
+    }
+
+    fn spawn_task_inner(
+        self: &Arc<Self>,
+        task_prompt: String,
+        task_label: String,
+        announcement_prefix: Option<String>,
+        external: bool,
+    ) -> String {
         let task_id = Uuid::new_v4().to_string();
-        let cancel = self.tasks.insert(task_id.clone(), task.clone());
+        let cancel = self.tasks.insert(task_id.clone(), task_label.clone());
         let engine = Arc::clone(self);
         let spawned_task_id = task_id.clone();
-        tokio::spawn(async move {
-            engine.run_task(spawned_task_id, task, cancel).await;
-        });
+        if external {
+            let cancel_wait = cancel.clone();
+            let limit = Arc::clone(&self.external_limit);
+            tokio::spawn(async move {
+                let permit = tokio::select! {
+                    _ = cancel_wait.cancelled() => {
+                        engine.emit(WorkerEvent::Cancelled {
+                            task_id: spawned_task_id.clone(),
+                        });
+                        return;
+                    }
+                    permit = limit.acquire_owned() => permit,
+                };
+                let Ok(_permit) = permit else {
+                    engine.emit(WorkerEvent::Failed {
+                        task_id: spawned_task_id.clone(),
+                        message: "Deep worker error: el límite de tareas externas está cerrado."
+                            .to_string(),
+                    });
+                    return;
+                };
+                engine
+                    .run_task(
+                        spawned_task_id,
+                        task_prompt,
+                        task_label,
+                        announcement_prefix,
+                        cancel,
+                    )
+                    .await;
+            });
+        } else {
+            tokio::spawn(async move {
+                engine
+                    .run_task(
+                        spawned_task_id,
+                        task_prompt,
+                        task_label,
+                        announcement_prefix,
+                        cancel,
+                    )
+                    .await;
+            });
+        }
         task_id
     }
 
-    async fn run_task(&self, task_id: String, task: String, cancel: CancellationToken) {
+    async fn run_task(
+        &self,
+        task_id: String,
+        task_prompt: String,
+        task_label: String,
+        announcement_prefix: Option<String>,
+        cancel: CancellationToken,
+    ) {
         if cancel.is_cancelled() {
             self.emit(WorkerEvent::Cancelled {
                 task_id: task_id.clone(),
@@ -233,9 +320,9 @@ impl DeepWorkerEngine {
         self.tasks.set_state(&task_id, TaskState::RunningNative);
         self.emit(WorkerEvent::TaskStarted {
             task_id: task_id.clone(),
-            task_text: task.clone(),
+            task_text: task_label.clone(),
         });
-        info!(target: "deep_worker", "task started (id={task_id}): {task}");
+        info!(target: "deep_worker", "task started (id={task_id}): {task_label}");
 
         // Cancellation semantics: a dispatched task is detached from the
         // conversation (barge-in does not cancel it). The explicit control
@@ -243,7 +330,7 @@ impl DeepWorkerEngine {
         let loop_cancel = cancel.child_token();
         let outcome = match tokio::time::timeout(
             self.params.timeout,
-            self.run_loop(&task_id, &task, loop_cancel.clone()),
+            self.run_loop(&task_id, &task_prompt, loop_cancel.clone()),
         )
         .await
         {
@@ -308,14 +395,22 @@ impl DeepWorkerEngine {
             "task complete (id={task_id}, state={terminal_state:?}, {} chars)",
             outcome.text.len()
         );
+        // A completed external task carries its deterministic source envelope
+        // so the spoken result identifies the Buzz channel and author. Errors
+        // and timeouts keep their machine-readable prefixes so the pipeline's
+        // error classification still works.
+        let result = match (terminal_state, announcement_prefix) {
+            (TaskState::Completed, Some(prefix)) => format!("{prefix} {}", outcome.text),
+            _ => outcome.text,
+        };
         // tool_call_id=None → the main loop queues a single announcement
         // (anti-#218) and never persists this into the voice history
         // (anti-#221: the bg_ route already stored the abbreviated exchange).
         let _ = self
             .proactive_tx
             .send(ProactiveEvent::AgentResult {
-                task: task.clone(),
-                result: outcome.text,
+                task: task_label.clone(),
+                result,
                 tool_call_id: None,
                 correlation_id: task_id.clone(),
             })
@@ -1057,5 +1152,57 @@ mod tests {
         assert!(saw_plan, "reasoning-only plan must emit a Thinking event");
         let (_, result, _) = next_result(&mut rx).await;
         assert_eq!(result, "final");
+    }
+
+    #[tokio::test]
+    async fn external_task_carries_source_prefix_and_short_label() {
+        let mock = MockProvider::new(vec![MockResponse::text("Hay 3 incidencias abiertas")]);
+        let (engine, mut rx, _) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 2),
+        );
+        let task_id = engine.spawn_external_task(
+            "prompt largo con el mensaje original".to_string(),
+            "Buzz #soporte · Ana".to_string(),
+            "Mensaje de Buzz en el canal «soporte» de «Ana»:".to_string(),
+        );
+        let (task, result, correlation) = next_result(&mut rx).await;
+        assert_eq!(correlation, task_id);
+        assert_eq!(task, "Buzz #soporte · Ana");
+        assert_eq!(
+            result,
+            "Mensaje de Buzz en el canal «soporte» de «Ana»: Hay 3 incidencias abiertas"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_concurrency_limit_queues_second_buzz_task() {
+        let mock = MockProvider::new(vec![MockResponse::Hang, MockResponse::Hang]);
+        let provider: Arc<dyn LlmProvider> = Arc::new(mock);
+        let tools = Arc::new(Mutex::new(ToolRegistry::new()));
+        let (proactive_tx, _rx) = mpsc::channel::<ProactiveEvent>(8);
+        let (engine, mut event_rx) = DeepWorkerEngine::new(
+            provider,
+            tools,
+            proactive_tx,
+            params(false, ThinkingMode::External, 2),
+        );
+        engine.set_external_concurrency(1);
+        engine.spawn_external_task("uno".into(), "Buzz #a".into(), "A:".into());
+        engine.spawn_external_task("dos".into(), "Buzz #b".into(), "B:".into());
+
+        let first = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, WorkerEvent::TaskStarted { .. }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), event_rx.recv())
+                .await
+                .is_err(),
+            "second external task must wait for the single permit"
+        );
+        engine.cancel_all();
     }
 }

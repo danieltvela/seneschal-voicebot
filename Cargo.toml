@@ -19,6 +19,7 @@ members = [
     "crates/seneschal-worker",
     "crates/seneschal-extras",
     "crates/seneschal-tui",
+    "crates/seneschal-buzz",
 ]
 # The Tauri shell has its own native dependencies and lockfile; keep it out of
 # the core workspace so `make qa` does not require Linux WebKit/GTK packages.
@@ -40,6 +41,7 @@ seneschal-common = { path = "crates/seneschal-common" }
 seneschal-core = { path = "crates/seneschal-core" }
 seneschal-settings = { path = "crates/seneschal-settings" }
 seneschal-worker = { path = "crates/seneschal-worker" }
+seneschal-buzz = { path = "crates/seneschal-buzz" }
 # Opt-in workspace crates (each gated by a feature flag)
 seneschal-search = { path = "crates/seneschal-search", optional = true }
 seneschal-mcp = { path = "crates/seneschal-mcp", optional = true }

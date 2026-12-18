@@ -69,6 +69,32 @@ fn default_mcp_tool_timeout() -> u64 {
     30
 }
 
+/// One Buzz channel the assistant may read and/or write.
+///
+/// `id` is the Buzz channel UUID used in NIP-29 `h` tags and relay filters.
+/// `alias` is the stable, human-facing name the voice model and the user use.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BuzzChannelConfig {
+    pub id: String,
+    pub alias: String,
+    #[serde(default)]
+    pub subscribe: bool,
+    #[serde(default)]
+    pub send: bool,
+}
+
+fn default_buzz_catch_up_secs() -> u64 {
+    900
+}
+
+fn default_buzz_max_concurrency() -> usize {
+    1
+}
+
+fn default_buzz_rate_per_minute() -> usize {
+    6
+}
+
 /// Active Seneschal runtime environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -443,6 +469,35 @@ pub struct Config {
     /// en vez de contra el modelo de voz (arregla la deuda vision_client).
     /// Requiere un modelo multimodal en el endpoint del worker.
     pub deep_worker_vision_enabled: bool,
+
+    // ── Buzz (relay Nostr NIP-29/NIP-42) ─────────────────────────────────────
+    /// Activa la integración con Buzz. Requiere relay, identidad y al menos
+    /// un canal con `subscribe` o `send`. (BUZZ_ENABLED, restart-only)
+    pub buzz_enabled: bool,
+    /// URL WebSocket del relay Buzz (p. ej. wss://buzz.example.com).
+    pub buzz_relay_url: String,
+    /// Nombre de la variable de entorno que contiene la clave privada Nostr.
+    /// La clave nunca se guarda en el TOML ni se expone en logs o estado.
+    pub buzz_private_key_env: String,
+    /// Permite `ws://` sin TLS solo para desarrollo local explícito.
+    #[serde(default)]
+    pub buzz_allow_insecure_ws: bool,
+    /// Pubkeys (npub o hex) que pueden dirigir tareas al conserje desde Buzz.
+    /// La pertenencia al canal no autoriza por sí sola.
+    #[serde(default)]
+    pub buzz_allowed_senders: Vec<String>,
+    /// Canales configurados en TOML. `BUZZ_CHANNELS` en el entorno los sustituye.
+    #[serde(default)]
+    pub buzz_channels: Vec<BuzzChannelConfig>,
+    /// Ventana máxima de recuperación de mensajes perdidos tras reconectar.
+    #[serde(default = "default_buzz_catch_up_secs")]
+    pub buzz_catch_up_max_age_secs: u64,
+    /// Máximo de tareas externas de Buzz ejecutándose a la vez en el conserje.
+    #[serde(default = "default_buzz_max_concurrency")]
+    pub buzz_max_inbound_concurrency: usize,
+    /// Límite de mensajes entrantes por remitente y minuto.
+    #[serde(default = "default_buzz_rate_per_minute")]
+    pub buzz_rate_limit_per_minute: usize,
 
     // ── TTS ──────────────────────────────────────────────────────────────────
     /// TTS backend: "avspeech" (default on macOS, native AVSpeechSynthesizer,
@@ -951,6 +1006,44 @@ fn default_openai_tts_timeout_ms() -> u64 {
 /// 22050 Hz and must override this (issue #20).
 fn default_openai_tts_sample_rate() -> u32 {
     24_000
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse `BUZZ_CHANNELS=releases=<uuid>:rw,general=<uuid>:r`.
+fn parse_buzz_channels_env(raw: &str) -> Result<Vec<BuzzChannelConfig>> {
+    let mut channels = Vec::new();
+    for entry in split_csv(raw) {
+        let (alias, rest) = entry.split_once('=').with_context(|| {
+            format!("Invalid BUZZ_CHANNELS entry '{entry}' (expected alias=uuid:rw)")
+        })?;
+        let (id, perms) = rest.split_once(':').with_context(|| {
+            format!("Invalid BUZZ_CHANNELS entry '{entry}' (missing :r, :w or :rw)")
+        })?;
+        let alias = alias.trim();
+        let id = id.trim();
+        let perms = perms.trim().to_ascii_lowercase();
+        let subscribe = perms == "r" || perms == "rw";
+        let send = perms == "w" || perms == "rw";
+        if alias.is_empty() || id.is_empty() || !(subscribe || send) {
+            anyhow::bail!(
+                "Invalid BUZZ_CHANNELS entry '{entry}' (expected alias=uuid:r, :w or :rw)"
+            );
+        }
+        channels.push(BuzzChannelConfig {
+            id: id.to_string(),
+            alias: alias.to_string(),
+            subscribe,
+            send,
+        });
+    }
+    Ok(channels)
 }
 
 /// Split a raw WAKE_WORD value into its individual wake words (issue #228).
@@ -1651,6 +1744,38 @@ impl Config {
             self.deep_worker_vision_enabled = v == "1" || v.to_lowercase() == "true";
         }
 
+        // ── Buzz ──────────────────────────────────────────────────────────────
+        if let Ok(v) = env::var("BUZZ_ENABLED") {
+            self.buzz_enabled = v == "1" || v.to_lowercase() == "true";
+        }
+        if let Ok(v) = env::var("BUZZ_RELAY_URL") {
+            self.buzz_relay_url = v;
+        }
+        if let Ok(v) = env::var("BUZZ_PRIVATE_KEY_ENV") {
+            self.buzz_private_key_env = v;
+        }
+        if let Ok(v) = env::var("BUZZ_ALLOW_INSECURE_WS") {
+            self.buzz_allow_insecure_ws = v == "1" || v.to_lowercase() == "true";
+        }
+        if let Ok(v) = env::var("BUZZ_ALLOWED_SENDERS") {
+            self.buzz_allowed_senders = split_csv(&v);
+        }
+        if let Ok(v) = env::var("BUZZ_CHANNELS") {
+            self.buzz_channels = parse_buzz_channels_env(&v)?;
+        }
+        if let Ok(v) = env::var("BUZZ_CATCH_UP_MAX_AGE_SECS") {
+            self.buzz_catch_up_max_age_secs =
+                v.parse().context("Invalid BUZZ_CATCH_UP_MAX_AGE_SECS")?;
+        }
+        if let Ok(v) = env::var("BUZZ_MAX_INBOUND_CONCURRENCY") {
+            self.buzz_max_inbound_concurrency =
+                v.parse().context("Invalid BUZZ_MAX_INBOUND_CONCURRENCY")?;
+        }
+        if let Ok(v) = env::var("BUZZ_RATE_LIMIT_PER_MINUTE") {
+            self.buzz_rate_limit_per_minute =
+                v.parse().context("Invalid BUZZ_RATE_LIMIT_PER_MINUTE")?;
+        }
+
         // Shell tool
         if let Ok(v) = env::var("SHELL_ENABLED") {
             self.shell_enabled = v == "1" || v.to_lowercase() == "true";
@@ -1871,6 +1996,114 @@ impl Config {
             anyhow::bail!(
                 "DEEP_WORKER_URL and DEEP_WORKER_MODEL must be set when DEEP_WORKER_ENABLED=1"
             );
+        }
+
+        self.validate_buzz_config()?;
+        Ok(())
+    }
+
+    /// Validate the Buzz block independently so startup can disable the
+    /// integration with an actionable warning instead of aborting the voice
+    /// pipeline.
+    pub fn validate_buzz_config(&self) -> Result<()> {
+        if self.buzz_catch_up_max_age_secs > 86_400 {
+            anyhow::bail!("BUZZ_CATCH_UP_MAX_AGE_SECS must be at most 86400");
+        }
+        if !(1..=8).contains(&self.buzz_max_inbound_concurrency) {
+            anyhow::bail!("BUZZ_MAX_INBOUND_CONCURRENCY must be between 1 and 8");
+        }
+        if !(1..=60).contains(&self.buzz_rate_limit_per_minute) {
+            anyhow::bail!("BUZZ_RATE_LIMIT_PER_MINUTE must be between 1 and 60");
+        }
+
+        let mut aliases = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for channel in &self.buzz_channels {
+            let alias = channel.alias.trim();
+            if alias.is_empty()
+                || alias.len() > 64
+                || !alias
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                anyhow::bail!(
+                    "Invalid Buzz channel alias '{}' (use 1-64 ASCII letters, digits, '-' or '_')",
+                    channel.alias
+                );
+            }
+            if channel.alias != alias {
+                anyhow::bail!(
+                    "Buzz channel alias '{}' must not have surrounding whitespace",
+                    channel.alias
+                );
+            }
+            if uuid::Uuid::parse_str(channel.id.trim()).is_err() {
+                anyhow::bail!(
+                    "Buzz channel '{}' has invalid UUID '{}'",
+                    channel.alias,
+                    channel.id
+                );
+            }
+            if !channel.subscribe && !channel.send {
+                anyhow::bail!(
+                    "Buzz channel '{}' must enable subscribe, send, or both",
+                    channel.alias
+                );
+            }
+            if !aliases.insert(alias.to_ascii_lowercase()) {
+                anyhow::bail!("Duplicate Buzz channel alias '{}'", channel.alias);
+            }
+            if !ids.insert(channel.id.trim().to_owned()) {
+                anyhow::bail!("Duplicate Buzz channel UUID '{}'", channel.id);
+            }
+        }
+
+        for sender in &self.buzz_allowed_senders {
+            let sender = sender.trim();
+            let hex = sender.len() == 64 && sender.chars().all(|c| c.is_ascii_hexdigit());
+            if !(hex || sender.starts_with("npub1")) {
+                anyhow::bail!(
+                    "Invalid Buzz sender pubkey '{sender}' (expected 64-char hex or npub1...)"
+                );
+            }
+        }
+
+        if self.buzz_enabled {
+            if self.buzz_relay_url.trim().is_empty() {
+                anyhow::bail!("BUZZ_RELAY_URL must be set when BUZZ_ENABLED=1");
+            }
+            let relay = self.buzz_relay_url.trim().to_ascii_lowercase();
+            let secure = relay.starts_with("wss://");
+            let local_ws = relay.starts_with("ws://")
+                && (relay.contains("://localhost")
+                    || relay.contains("://127.0.0.1")
+                    || relay.contains("://[::1]"));
+            if !secure && !(local_ws || self.buzz_allow_insecure_ws) {
+                anyhow::bail!(
+                    "BUZZ_RELAY_URL must use wss:// (ws:// requires loopback or BUZZ_ALLOW_INSECURE_WS=1)"
+                );
+            }
+            if !(relay.starts_with("wss://") || relay.starts_with("ws://")) {
+                anyhow::bail!("BUZZ_RELAY_URL must be a WebSocket URL");
+            }
+            if self.buzz_private_key_env.trim().is_empty() {
+                anyhow::bail!("BUZZ_PRIVATE_KEY_ENV must name an environment variable");
+            }
+            if self.buzz_channels.is_empty() {
+                anyhow::bail!("BUZZ_ENABLED=1 requires at least one Buzz channel");
+            }
+            if self.buzz_channels.iter().any(|c| c.subscribe)
+                && self.buzz_allowed_senders.is_empty()
+            {
+                anyhow::bail!(
+                    "Subscribed Buzz channels require BUZZ_ALLOWED_SENDERS so unattended channel messages cannot direct the concierge"
+                );
+            }
+            if self.buzz_channels.iter().any(|c| c.subscribe) && !self.deep_worker_enabled {
+                anyhow::bail!(
+                    "Buzz inbound subscriptions require DEEP_WORKER_ENABLED=1 (the concierge owns those tasks)"
+                );
+            }
         }
 
         Ok(())
@@ -2188,6 +2421,15 @@ mod tests {
                 ("DEEP_WORKER_TIMEOUT_MS", None),
                 ("DEEP_WORKER_VISION_ENABLED", None),
                 ("DEEP_WORKER_MAX_TOKENS", None),
+                ("BUZZ_ENABLED", None),
+                ("BUZZ_RELAY_URL", None),
+                ("BUZZ_PRIVATE_KEY_ENV", None),
+                ("BUZZ_ALLOW_INSECURE_WS", None),
+                ("BUZZ_ALLOWED_SENDERS", None),
+                ("BUZZ_CHANNELS", None),
+                ("BUZZ_CATCH_UP_MAX_AGE_SECS", None),
+                ("BUZZ_MAX_INBOUND_CONCURRENCY", None),
+                ("BUZZ_RATE_LIMIT_PER_MINUTE", None),
             ],
             || {
                 let config = Config::from_env().unwrap();
@@ -2336,6 +2578,15 @@ mod tests {
             [
                 ("DEEP_WORKER_ENABLED", None::<&str>),
                 ("DEEP_WORKER_URL", None),
+                ("BUZZ_ENABLED", None),
+                ("BUZZ_RELAY_URL", None),
+                ("BUZZ_PRIVATE_KEY_ENV", None),
+                ("BUZZ_ALLOW_INSECURE_WS", None),
+                ("BUZZ_ALLOWED_SENDERS", None),
+                ("BUZZ_CHANNELS", None),
+                ("BUZZ_CATCH_UP_MAX_AGE_SECS", None),
+                ("BUZZ_MAX_INBOUND_CONCURRENCY", None),
+                ("BUZZ_RATE_LIMIT_PER_MINUTE", None),
             ],
             || {
                 // Default state: disabled with empty endpoint — must not error.
@@ -2461,5 +2712,106 @@ mod tests {
                 assert_eq!(config.tts_gpu.as_deref(), Some("1"));
             },
         );
+    }
+
+    // ── Buzz config ───────────────────────────────────────────────────────────
+
+    fn buzz_channel(alias: &str, subscribe: bool, send: bool) -> BuzzChannelConfig {
+        BuzzChannelConfig {
+            id: "00000000-0000-0000-0000-000000000001".into(),
+            alias: alias.into(),
+            subscribe,
+            send,
+        }
+    }
+
+    #[test]
+    fn buzz_is_disabled_by_default() {
+        let config = Config::embedded_defaults();
+        assert!(!config.buzz_enabled);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn buzz_send_only_works_without_the_concierge() {
+        let mut config = Config::embedded_defaults();
+        config.buzz_enabled = true;
+        config.buzz_relay_url = "wss://buzz.example.com".into();
+        config.buzz_channels = vec![buzz_channel("releases", false, true)];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn buzz_inbound_requires_allowlist_and_concierge() {
+        let mut config = Config::embedded_defaults();
+        config.buzz_enabled = true;
+        config.buzz_relay_url = "wss://buzz.example.com".into();
+        config.buzz_channels = vec![buzz_channel("general", true, false)];
+
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("BUZZ_ALLOWED_SENDERS"), "{err}");
+
+        config.buzz_allowed_senders =
+            vec!["0000000000000000000000000000000000000000000000000000000000000001".into()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("DEEP_WORKER_ENABLED"), "{err}");
+
+        config.deep_worker_enabled = true;
+        config.deep_worker_url = "http://127.0.0.1:8006".into();
+        config.deep_worker_model = "worker".into();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn buzz_rejects_plain_ws_except_loopback_or_explicit_override() {
+        let mut config = Config::embedded_defaults();
+        config.buzz_enabled = true;
+        config.buzz_channels = vec![buzz_channel("releases", false, true)];
+        config.buzz_relay_url = "ws://buzz.example.com".into();
+        assert!(config.validate().is_err());
+
+        config.buzz_relay_url = "ws://127.0.0.1:3000".into();
+        config.validate().unwrap();
+
+        config.buzz_relay_url = "ws://buzz.example.com".into();
+        config.buzz_allow_insecure_ws = true;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn buzz_rejects_bad_channels_and_duplicate_aliases() {
+        let mut config = Config::embedded_defaults();
+        config.buzz_channels = vec![buzz_channel("general", false, true)];
+        config.buzz_channels[0].id = "not-a-uuid".into();
+        assert!(config.validate().is_err());
+
+        config.buzz_channels = vec![
+            buzz_channel("General", false, true),
+            BuzzChannelConfig {
+                id: "00000000-0000-0000-0000-000000000002".into(),
+                alias: "general".into(),
+                subscribe: false,
+                send: true,
+            },
+        ];
+        assert!(config.validate().is_err());
+
+        config.buzz_channels = vec![buzz_channel("bad alias", false, true)];
+        assert!(config.validate().is_err());
+
+        config.buzz_channels = vec![buzz_channel("inactive", false, false)];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn buzz_channels_env_parses_permissions() {
+        let channels =
+            parse_buzz_channels_env("general=00000000-0000-0000-0000-000000000001:rw, news=00000000-0000-0000-0000-000000000002:w").unwrap();
+        assert_eq!(channels.len(), 2);
+        assert!(channels[0].subscribe && channels[0].send);
+        assert_eq!(channels[1].alias, "news");
+        assert!(!channels[1].subscribe && channels[1].send);
+        assert!(parse_buzz_channels_env("general:rw").is_err());
+        assert!(parse_buzz_channels_env("general=uuid:x").is_err());
     }
 }
