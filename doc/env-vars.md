@@ -154,6 +154,8 @@ See [eot-evaluation.md](eot-evaluation.md).
 | `SEARXNG_URL` | — | SearXNG base URL (enables web_search) |
 | `SEARXNG_SECRET` | — | SearXNG bearer token |
 | `SPEAKER_ENABLED` | `true` | Enable/disable speaker verification at runtime (`0`/`false` = disabled, `1`/`true` = enabled). When disabled, the speaker model is not loaded and the associated 50-200ms latency per utterance is avoided. |
+| `AMBIENT_CLEAR_SECS` | `300` | Seconds of inactivity in Active mode before auto-switching to Ambient. `0` disables the inactivity transition; `SPEAKER_AMBIENT_TRIGGER` and explicit mode changes still apply. |
+| `SPEAKER_AMBIENT_TRIGGER` | `3` | Consecutive non-main-speaker segments before auto-switching Active → Ambient (only with speaker verification enabled). |
 | `WS_PORT` | `9090` | WebSocket server port for remote audio (`--features remote`). Companion mic/TTS path. |
 | `CONTROL_PORT` | — (optional) | HTTP/SSE Control API port (`--features control`). Recommended **9001** for iOS companion dual-channel. Binds `0.0.0.0` by default. See [`IOS_COMPANION.md`](IOS_COMPANION.md). |
 | `CONTROL_HOST` | `0.0.0.0` | Control API bind address. The desktop shell sets `127.0.0.1` for packaged installs; headless/companion defaults are unchanged. |

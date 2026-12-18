@@ -385,13 +385,11 @@ pub async fn fetch_display_name(
                 }
                 if frame.first().and_then(Value::as_str) == Some("EVENT")
                     && frame.get(1).and_then(Value::as_str) == Some(sub_id.as_str())
+                    && let Some(event_json) = frame.get(2)
+                    && let Some(name) = display_name_from_event(event_json, pubkey_hex)
                 {
-                    if let Some(event_json) = frame.get(2) {
-                        if let Some(name) = display_name_from_event(event_json, pubkey_hex) {
-                            let _ = socket.send(json!(["CLOSE", sub_id])).await;
-                            return Ok(Some(name));
-                        }
-                    }
+                    let _ = socket.send(json!(["CLOSE", sub_id])).await;
+                    return Ok(Some(name));
                 }
             }
             Ok(None) | Err(BuzzError::Timeout) => break,

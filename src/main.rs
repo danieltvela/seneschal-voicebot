@@ -217,8 +217,9 @@ async fn shutdown_signal() {
 
 /// Active→Ambient inactivity decay is suppressed while a logical user turn is
 /// being assembled; dispatch/fault clears the flag and decay resumes.
+/// `clear_secs == 0` disables the inactivity path entirely.
 fn should_decay_to_ambient(elapsed_secs: u64, clear_secs: u64, assembling: bool) -> bool {
-    elapsed_secs >= clear_secs && !assembling
+    clear_secs > 0 && elapsed_secs >= clear_secs && !assembling
 }
 
 /// Reload the personal context files before rebuilding the live prompt.
@@ -4089,5 +4090,12 @@ mod tests {
             window.is_assembling()
         ));
         assert!(!super::should_decay_to_ambient(10, 30, false));
+    }
+
+    #[test]
+    fn zero_ambient_clear_secs_disables_inactivity_decay() {
+        assert!(!super::should_decay_to_ambient(0, 0, false));
+        assert!(!super::should_decay_to_ambient(86_400, 0, false));
+        assert!(!super::should_decay_to_ambient(86_400, 0, true));
     }
 }

@@ -262,7 +262,7 @@ speaker_similarity_min = 0.45
 
 # ── Conversation mode ─────────────────────────────────────────────────────────
 wake_word = "seneschal"             # Comma-separated list of wake words (e.g. "seneschal,jardis"); first entry is the bot's name
-ambient_clear_secs = 300
+ambient_clear_secs = 300            # 0 = desactiva el paso automático a ambiente por inactividad
 speaker_ambient_trigger = 3
 
 # ── Ambient context buffer ────────────────────────────────────────────────────

@@ -91,23 +91,19 @@ pub fn parse_inbound_event(
     let mut directed = None;
     for tag in event.tags.iter() {
         match tag.kind() {
-            "p" => {
-                if tag
-                    .content()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(own_pubkey_hex))
-                {
-                    directed = Some(DirectedReason::Mention);
-                    break;
-                }
+            "p" if tag
+                .content()
+                .is_some_and(|p| p.eq_ignore_ascii_case(own_pubkey_hex)) =>
+            {
+                directed = Some(DirectedReason::Mention);
+                break;
             }
-            "e" => {
-                if tag
-                    .content()
-                    .is_some_and(|id| recently_sent_ids.contains(id))
-                {
-                    directed = Some(DirectedReason::Reply);
-                    break;
-                }
+            "e" if tag
+                .content()
+                .is_some_and(|id| recently_sent_ids.contains(id)) =>
+            {
+                directed = Some(DirectedReason::Reply);
+                break;
             }
             _ => {}
         }

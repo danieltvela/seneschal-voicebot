@@ -719,8 +719,9 @@ pub struct Config {
     /// substring against the STT transcript; the first entry is the bot's
     /// primary name, used in the LLM system prompt.
     pub wake_word: String,
-    /// Seconds in Ambient mode with no speech before auto-returning to Active
-    /// (AMBIENT_CLEAR_SECS, default 300).
+    /// Seconds of inactivity in Active mode before auto-switching to Ambient
+    /// (AMBIENT_CLEAR_SECS, default 300). `0` disables the inactivity path;
+    /// the separate non-user-speaker trigger is unaffected.
     pub ambient_clear_secs: u64,
     /// Consecutive non-enrolled-speaker VAD segments before auto-switching to
     /// Ambient mode (SPEAKER_AMBIENT_TRIGGER, default 3). Only applies when

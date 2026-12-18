@@ -11,6 +11,9 @@ Seneschal deja de responder a todo y exige la palabra de activación. Puede
 entrar de dos formas:
 
 - **Ambiente automático**: por inactividad o al detectar una voz secundaria.
+  El paso por inactividad se controla con `AMBIENT_CLEAR_SECS`; ponlo a `0`
+  para desactivarlo sin afectar al disparo por voz secundaria
+  (`SPEAKER_AMBIENT_TRIGGER`).
 - **Ambiente bloqueado**: cuando el usuario lo pide explícitamente («modo
   ambiente», «duerme»).
 
