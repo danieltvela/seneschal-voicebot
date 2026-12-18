@@ -41,13 +41,18 @@ impl BackchannelPlayer {
 
     /// Play `text` asynchronously. Re-entrant calls are ignored while a
     /// previous backchannel is still synthesizing or playing.
-    pub fn play(&self, text: &str) {
+    ///
+    /// Returns `true` when this call started playback, `false` when the signal
+    /// was disabled, muted, empty, or dropped because another backchannel was
+    /// still active. Callers use this to avoid granting a wait for a phrase
+    /// that was never spoken.
+    pub fn play(&self, text: &str) -> bool {
         if !self.enabled || self.muted.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let text = text.trim();
         if text.is_empty() {
-            return;
+            return false;
         }
 
         // A backchannel is best-effort: do not queue six of them while the
@@ -55,7 +60,7 @@ impl BackchannelPlayer {
         static ACTIVE: AtomicBool = AtomicBool::new(false);
         if ACTIVE.swap(true, Ordering::SeqCst) {
             debug!(target: "voice", "Backchannel already active; skipping");
-            return;
+            return false;
         }
 
         let tts = Arc::clone(&self.tts);
@@ -70,6 +75,7 @@ impl BackchannelPlayer {
             }
             ACTIVE.store(false, Ordering::SeqCst);
         });
+        true
     }
 }
 

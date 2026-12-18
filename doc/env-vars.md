@@ -39,15 +39,15 @@ Read from `.env` (dotenvy loads automatically):
 | `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final uses the full max hold. |
 | `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to the timing-only policy. Requires the `eot-smart-turn` build feature. |
 | `EOT_MODEL_SHA256` | installer/desktop pinned SHA | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. The installer and model manager supply it automatically. |
-| `TURN_BACKCHANNEL_MS` | `1500` | Soft listener signal (`Mmm.`) while a turn is held longer than this. `0` disables it. |
-| `BACKCHANNEL_ENABLED` | `true` | Master switch for the backchannel phrase. |
+| `TURN_BACKCHANNEL_MS` | `1500` | Soft listener signal (`Mmm.`) during a real max-hold turn (low EOT, incomplete tail, explicit wait) longer than this. Confident short-grace holds do not emit it. `0` disables it. |
+| `BACKCHANNEL_ENABLED` | `true` | Master switch for the listener signals (`Mmm.` and re-engage). |
 | `BACKCHANNEL_PHRASE` | `Mmm.` | Text synthesized for the listener signal. |
-| `TURN_REENGAGE_ENABLED` | `true` | At the max hold, play one re-engage phrase before committing. |
-| `TURN_REENGAGE_HOLD_MS` | `5000` | Extra wait granted after the re-engage phrase. |
+| `TURN_REENGAGE_ENABLED` | `true` | At a real max hold, play one re-engage phrase before committing. |
+| `TURN_REENGAGE_HOLD_MS` | `5000` | Extra wait granted only when the re-engage phrase actually started playing. |
 | `REENGAGE_PHRASE` | `¿Quieres continuar?` | Text synthesized for re-engagement. |
 | `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset (historical); `adaptive` waits briefly for a transcript and ignores short affirmatives. |
 | `INTERRUPTION_MIN_MS` | `600` | Adaptive-interruption timeout before cancelling when no transcript is available. |
-| `TURN_ADAPTIVE_ENABLED` | `true` | Learn the user's continuation pauses in-session. |
+| `TURN_ADAPTIVE_ENABLED` | `true` | Learn the user's natural continuation pauses in-session. Onsets after a backchannel/re-engage signal are ignored. |
 | `TURN_ADAPTIVE_ALPHA` | `0.3` | EMA coefficient for the learned pause (`0.05`–`0.95`). |
 | `TURN_ADAPTIVE_MARGIN_MS` | `200` | Safety margin added to the learned pause before using it as the commit grace. |
 | `TURN_OVERLAP_ASR_GRACE` | `false` | Opt-in overlap of slow ASR with the short high-confidence commit grace. Only high-EOT complete/direct turns qualify; low/mid/incomplete/explicit/max-hold behavior is unchanged. Restart-tier, non-secret. |

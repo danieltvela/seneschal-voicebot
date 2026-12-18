@@ -95,14 +95,22 @@ single-verification semantics while hiding the embedding cost inside the hold.
 
 ### Backchannel and re-engage
 
-While a turn is held longer than `TURN_BACKCHANNEL_MS` and before its commit
-deadline, the controller plays a short listener signal (`Mmm.`) through
-`voice::backchannel::BackchannelPlayer`. It is best-effort, one per logical
-turn, and does not allocate an LLM turn or touch the FSM.
+While a turn is held in a **real max hold** (low EOT, incomplete tail, explicit
+wait) longer than `TURN_BACKCHANNEL_MS` and before its commit deadline, the
+controller plays a short listener signal (`Mmm.`) through
+`voice::backchannel::BackchannelPlayer`. Confident short-grace holds do not
+emit it. It is best-effort, one per logical turn, and does not allocate an LLM
+turn or touch the FSM.
 
-If the max hold expires and the profile is `conversation`/`dictation`, the
-controller plays `REENGAGE_PHRASE` and grants `TURN_REENGAGE_HOLD_MS` more.
-Only after that second wait does it commit the buffered turn. `command` and
+`deadline_is_max` is a classification of *why* a turn waits, not the numeric
+equation `delay >= max_hold`: an adaptive grace that has grown to the max hold
+must not turn a high-EOT complete final into a max-hold/re-engage wait.
+
+If a real max hold expires and the profile is `conversation`/`dictation`, the
+controller plays `REENGAGE_PHRASE` and grants `TURN_REENGAGE_HOLD_MS` more
+**only when the phrase actually started playing**. If playback is skipped
+(disabled, muted, or another backchannel is still active), the turn commits
+at the max hold instead of granting a silent extra wait. `command` and
 `legacy` never re-engage.
 
 ### Adaptive interruption
@@ -134,11 +142,17 @@ restore the phase: `tts_task` owns the final `Idle`.
 
 ### Adaptive grace
 
-With `TURN_ADAPTIVE_ENABLED`, every continuation onset contributes the observed
-pause (`last_final → next onset`) to an EMA. After three samples, the
+With `TURN_ADAPTIVE_ENABLED`, a natural continuation onset contributes the
+observed pause (`last_final → next onset`) to an EMA. After three samples, the
 conversational grace becomes `EMA + TURN_ADAPTIVE_MARGIN_MS`, clamped to the
 configured `[grace, max_hold]`. The adjustment is session-local: no model and no
 recorded corpus.
+
+Onsets that arrive after a backchannel or re-engage signal are excluded: that
+gap includes playback time and the granted extra hold, so counting it would
+teach the controller a spurious long pause. Even if the learned grace reaches
+the max hold, high-EOT complete finals keep their short-grace semantics and do
+not trigger re-engage.
 
 ### Explicit wait
 

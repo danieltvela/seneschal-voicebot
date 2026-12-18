@@ -1002,29 +1002,37 @@ impl VoiceController {
             if self.turn_policy.is_pending()
                 && !self.announcement_window.lock().unwrap().is_user_speaking()
                 && !self.backchannel_sent
+                && self.play_backchannel()
             {
-                self.play_backchannel();
                 self.backchannel_sent = true;
             }
         }
 
         if self.turn_deadline.is_some_and(|deadline| deadline <= now) {
             if self.should_reengage() {
-                self.play_reengage();
-                self.reengaged = true;
                 self.backchannel_deadline = None;
-                let action = self
-                    .turn_policy
-                    .extend(now, self.config.turn_reengage_hold_ms);
-                self.turn_deadline = match action {
-                    TurnAction::Wait { deadline } => Some(deadline),
-                    _ => self.turn_policy.deadline(),
-                };
-                info!(
-                    target: "voice",
-                    hold_ms = self.config.turn_reengage_hold_ms,
-                    "Max hold reached — re-engaged the user before committing"
-                );
+                if self.play_reengage() {
+                    self.reengaged = true;
+                    let action = self
+                        .turn_policy
+                        .extend(now, self.config.turn_reengage_hold_ms);
+                    self.turn_deadline = match action {
+                        TurnAction::Wait { deadline } => Some(deadline),
+                        _ => self.turn_policy.deadline(),
+                    };
+                    info!(
+                        target: "voice",
+                        hold_ms = self.config.turn_reengage_hold_ms,
+                        "Max hold reached — re-engaged the user before committing"
+                    );
+                } else {
+                    debug!(
+                        target: "voice",
+                        hold_ms = self.config.turn_reengage_hold_ms,
+                        "Re-engage phrase could not be played; committing at max hold"
+                    );
+                    self.tick_turn_policy().await;
+                }
             } else {
                 self.tick_turn_policy().await;
             }
@@ -1047,11 +1055,25 @@ impl VoiceController {
 
     /// Observe how long the user waited after a final before continuing. The
     /// EMA drives the conversational grace within the configured bounds.
+    ///
+    /// Only natural continuations count. A new onset after a backchannel or
+    /// re-engage prompt includes playback time and the granted extra wait; it
+    /// must not teach the controller that the user naturally pauses that long.
     fn observe_continuation_pause(&mut self, now: Instant) {
         let Some(last_final) = self.last_final_at.take() else {
             return;
         };
         let gap_ms = now.saturating_duration_since(last_final).as_millis() as f64;
+        if self.reengaged || self.backchannel_sent {
+            debug!(
+                target: "voice",
+                gap_ms,
+                reengaged = self.reengaged,
+                backchannel_sent = self.backchannel_sent,
+                "Skipping adaptive grace sample after a system wait signal"
+            );
+            return;
+        }
         let configured_alpha = self.config.turn_adaptive_alpha;
         let alpha = if configured_alpha.is_finite() {
             configured_alpha.clamp(0.05, 0.95)
@@ -1085,6 +1107,7 @@ impl VoiceController {
         if !self.config.backchannel_enabled
             || self.config.turn_backchannel_ms == 0
             || self.backchannel_sent
+            || !self.turn_policy.deadline_is_max()
         {
             self.backchannel_deadline = None;
             return;
@@ -1093,18 +1116,24 @@ impl VoiceController {
         self.backchannel_deadline = (at < commit_deadline).then_some(at);
     }
 
-    fn play_backchannel(&self) {
+    fn play_backchannel(&self) -> bool {
         if !self.config.backchannel_enabled || self.config.turn_backchannel_ms == 0 {
-            return;
+            return false;
         }
-        if let Some(player) = &self.backchannel {
-            player.play(&self.config.backchannel_phrase);
+        match &self.backchannel {
+            Some(player) => player.play(&self.config.backchannel_phrase),
+            // Headless harnesses have no audio playback; keep the logical
+            // signal contract so controller tests exercise the same timers.
+            None => true,
         }
     }
 
-    fn play_reengage(&self) {
-        if let Some(player) = &self.backchannel {
-            player.play(&self.config.reengage_phrase);
+    fn play_reengage(&self) -> bool {
+        match &self.backchannel {
+            Some(player) => player.play(&self.config.reengage_phrase),
+            // Headless harnesses have no audio playback; keep the logical
+            // re-engage contract so controller tests exercise the extension.
+            None => true,
         }
     }
 
@@ -1536,9 +1565,13 @@ pub fn mode_gate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::backchannel::BackchannelPlayer;
     use seneschal_common::tools::ConversationModeHandle;
+    use seneschal_core::audio::output::AudioOutput;
     use seneschal_core::stt::TranscriptionQuality;
+    use seneschal_core::tts::{TtsEngine, mock_tts::MockTts};
     use std::time::Duration;
+    use tokio::sync::RwLock;
     use tokio::sync::broadcast;
 
     struct Fixture {
@@ -1570,6 +1603,13 @@ mod tests {
     }
 
     fn fixture_with_config(config: Config) -> Fixture {
+        fixture_with_config_and_backchannel(config, None)
+    }
+
+    fn fixture_with_config_and_backchannel(
+        config: Config,
+        backchannel: Option<Arc<BackchannelPlayer>>,
+    ) -> Fixture {
         let (transcript_tx, transcript_rx) = mpsc::channel(16);
         let events = Arc::new(PipelineEvents::new());
         let barge_rx = events.barge_in_tx.subscribe();
@@ -1598,7 +1638,7 @@ mod tests {
             no_speech_gate: NoSpeechGate::default(),
             identity_analyzer: None,
             filler_controller: None,
-            backchannel: None,
+            backchannel,
             config,
             hot_settings,
             t_vad_end: Arc::new(Mutex::new(None)),
@@ -2281,6 +2321,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adaptive_grace_ignores_continuation_after_reengage() {
+        let mut f = fixture_with_config(reengage_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("estoy con"),
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(210)).await;
+        f.controller.handle_timer().await;
+        assert!(f.controller.reengaged);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+
+        assert_eq!(
+            f.controller.pause_samples, 0,
+            "a continuation after a re-engage prompt must not train the EMA"
+        );
+        assert!(f.controller.pause_ema_ms.is_none());
+        assert_eq!(f.controller.turn_policy.commit_grace_ms(), 50);
+    }
+
+    #[tokio::test]
+    async fn adaptive_grace_ignores_continuation_after_backchannel() {
+        let mut f = fixture_with_config(backchannel_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("estoy con"),
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.handle_timer().await;
+        assert!(f.controller.backchannel_sent);
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+
+        assert_eq!(
+            f.controller.pause_samples, 0,
+            "a continuation after the Mmm signal must not train the EMA"
+        );
+        assert!(f.controller.pause_ema_ms.is_none());
+        assert_eq!(f.controller.turn_policy.commit_grace_ms(), 50);
+    }
+
+    #[tokio::test]
     async fn conversation_policy_schedules_a_backchannel_before_the_max_hold() {
         let mut f = fixture_with_config(backchannel_config());
         f.controller
@@ -2312,6 +2424,40 @@ mod tests {
         fn score(&self, _samples: &[f32]) -> Result<f32, String> {
             Ok(self.0)
         }
+    }
+
+    #[tokio::test]
+    async fn backchannel_is_not_scheduled_for_high_confidence_short_hold() {
+        let mut config = conversation_config();
+        config.turn_commit_grace_ms = 120;
+        config.turn_max_hold_ms = 500;
+        config.turn_backchannel_ms = 50;
+        config.backchannel_enabled = true;
+        config.turn_adaptive_enabled = false;
+        let mut f = fixture_with_config(config);
+        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("hola"),
+            })
+            .await;
+
+        assert!(!f.controller.turn_policy.deadline_is_max());
+        assert!(
+            f.controller.backchannel_deadline.is_none(),
+            "a confident short grace must not emit Mmm just because it exceeds the threshold"
+        );
     }
 
     #[tokio::test]
@@ -2473,6 +2619,55 @@ mod tests {
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("estoy con")
+        );
+    }
+
+    #[tokio::test]
+    async fn reengage_without_playback_commits_without_extra_wait() {
+        let mut config = reengage_config();
+        config.turn_reengage_hold_ms = 5_000;
+        config.turn_adaptive_enabled = false;
+        let (mock_tts, captured) = MockTts::new();
+        let tts = Arc::new(RwLock::new(TtsEngine::Mock(mock_tts)));
+        let output = Arc::new(AudioOutput::null());
+        let play_cancel = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(false));
+        let player = Arc::new(BackchannelPlayer::new(
+            tts,
+            output,
+            play_cancel,
+            muted,
+            false,
+        ));
+        let mut f = fixture_with_config_and_backchannel(config, Some(player));
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("estoy con"),
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(210)).await;
+        f.controller.handle_timer().await;
+
+        assert!(!f.controller.reengaged);
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("estoy con"),
+            "a re-engage that was not played must not grant the 5 s extra hold"
+        );
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "disabled player must not synthesize the re-engage phrase"
         );
     }
 

@@ -62,6 +62,15 @@ detenerla se usa `deep_task_control` con `status` o `cancel`.
 
 ## Señales de espera
 
-Mientras un turno sigue abierto, Seneschal puede emitir una señal breve
-(`Mmm.`) o una frase de reenganche (`¿Quieres continuar?`). Se configuran con
+Mientras un turno sigue abierto por una espera larga real (EOT bajo, cola
+incompleta o petición explícita de tiempo), Seneschal puede emitir una señal
+breve (`Mmm.`) o, al agotarse la espera máxima, una frase de reenganche
+(`¿Quieres continuar?`). Los turnos completos con confianza alta se despachan
+tras la gracia corta y no emiten esas señales por el mero hecho de superar
+`TURN_BACKCHANNEL_MS`.
+
+La gracia adaptativa aprende sólo pausas naturales: no cuenta el tiempo en el
+que el usuario responde después de una señal del sistema. Si la frase de
+reenganche no llega a reproducirse, Seneschal no concede los 5 s extra y
+despacha el turno al agotarse la espera máxima. Se configura con
 `BACKCHANNEL_*` y `TURN_REENGAGE_*`.

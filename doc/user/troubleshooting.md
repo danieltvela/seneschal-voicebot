@@ -67,6 +67,10 @@ mensajes nuevos.
 
 - Usa el perfil `command` para órdenes o mantén `conversation` y revisa la
   espera configurada.
+- Si oyes `Mmm.` o «¿Quieres continuar?» demasiado a menudo, revisa
+  `TURN_ADAPTIVE_ENABLED`, `TURN_BACKCHANNEL_MS` y `TURN_REENGAGE_ENABLED`: esas
+  señales sólo se emiten en esperas máximas reales y la gracia adaptativa ya no
+  aprende de las respuestas posteriores a una señal.
 - Con Smart Turn, prueba `TURN_OVERLAP_ASR_GRACE=1` en un entorno de prueba: sólo
   solapa ASR con la gracia corta de alta confianza.
 - Revisa en los logs `performance` el cierre VAD, final ASR, commit, primer token

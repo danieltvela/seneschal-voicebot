@@ -187,8 +187,9 @@ pub struct TurnPolicy {
     config: TurnPolicyConfig,
     pending: Option<PendingTurn>,
     deadline: Option<Instant>,
-    /// True when the current deadline is the profile's max hold (the point at
-    /// which a re-engage is allowed), not the short commit grace.
+    /// True when the current deadline is a real max hold (low EOT, incomplete
+    /// tail, or explicit wait), the point at which a re-engage is allowed —
+    /// not merely when an adaptive grace numerically equals the max hold.
     deadline_is_max: bool,
     /// True when the current deadline uses the command bounds, including a
     /// direct request under the conversational profile.
@@ -329,7 +330,6 @@ impl TurnPolicy {
         timing: TurnFinalTiming,
     ) -> TurnAction {
         let profile = self.config.profile;
-        let explicit_wait_ms = self.config.explicit_wait_ms;
 
         {
             let turn = self.ensure_pending(seq);
@@ -374,17 +374,14 @@ impl TurnPolicy {
             .unwrap_or_else(|| (String::new(), None, None, timing.final_at));
         let explicit = is_explicit_wait(&latest_text);
         let incomplete = is_incomplete_tail(&latest_text);
-        let delay = if explicit {
-            explicit_wait_ms
-        } else {
-            self.delay_ms(&latest_text, effective_eot, incomplete)
-        };
+        let (delay, deadline_is_max) =
+            self.delay_decision(&latest_text, explicit, effective_eot, incomplete);
         if let Some(turn) = self.pending.as_mut() {
             turn.explicit_wait = explicit;
         }
         let command_bounds = self.bounds_use_command_timing(&latest_text);
         let max_hold = self.bounds(&latest_text).1;
-        self.deadline_is_max = delay >= max_hold;
+        self.deadline_is_max = deadline_is_max;
         self.deadline_uses_command_bounds = command_bounds;
 
         // Only move the short, high-confidence grace to the acoustic close.
@@ -543,37 +540,21 @@ impl TurnPolicy {
     }
 
     fn rearm_pending(&mut self, now: Instant) -> Option<Instant> {
-        let (delay, max_hold, command_bounds) = {
+        let (delay, deadline_is_max, command_bounds) = {
             let turn = self.pending.as_ref()?;
             let text = turn
                 .segments
                 .last()
                 .map(|segment| segment.text.as_str())
                 .unwrap_or("");
-            (
-                self.rearm_delay(turn),
-                self.bounds(text).1,
-                self.bounds_use_command_timing(text),
-            )
+            let (delay, is_max) =
+                self.delay_decision(text, turn.explicit_wait, None, is_incomplete_tail(text));
+            (delay, is_max, self.bounds_use_command_timing(text))
         };
-        self.deadline = Some(now + delay);
-        self.deadline_is_max = delay.as_millis() as u64 >= max_hold;
+        self.deadline = Some(now + std::time::Duration::from_millis(delay));
+        self.deadline_is_max = deadline_is_max;
         self.deadline_uses_command_bounds = command_bounds;
         self.deadline
-    }
-
-    fn rearm_delay(&self, turn: &PendingTurn) -> std::time::Duration {
-        let text = turn
-            .segments
-            .last()
-            .map(|segment| segment.text.as_str())
-            .unwrap_or("");
-        let delay = if turn.explicit_wait {
-            self.config.explicit_wait_ms
-        } else {
-            self.delay_ms(text, None, is_incomplete_tail(text))
-        };
-        std::time::Duration::from_millis(delay)
     }
 
     fn bounds(&self, text: &str) -> (u64, u64) {
@@ -604,20 +585,36 @@ impl TurnPolicy {
         }
     }
 
-    fn delay_ms(&self, text: &str, eot_p: Option<f32>, incomplete: bool) -> u64 {
+    /// Return `(delay_ms, is_real_max_hold)` for the turn tail.
+    ///
+    /// `is_real_max_hold` is a classification of *why* the turn waits — low
+    /// EOT, an incomplete tail, or an explicit request for time — not a
+    /// numeric coincidence. An adaptive grace that has grown to the max hold
+    /// must not turn a high-confidence complete final into a re-engage wait.
+    fn delay_decision(
+        &self,
+        text: &str,
+        explicit: bool,
+        eot_p: Option<f32>,
+        incomplete: bool,
+    ) -> (u64, bool) {
         let (grace, max_hold) = self.bounds(text);
+        if explicit {
+            let delay = self.config.explicit_wait_ms;
+            return (delay, delay >= max_hold);
+        }
         if incomplete {
             // A trailing conjunction/preposition/article is stronger evidence
             // than an acoustic "finished" score: do not cut a clause short.
-            return max_hold;
+            return (max_hold, true);
         }
-        let delay = match eot_p {
-            Some(p) if p >= self.config.eot_p_high => grace,
-            Some(p) if p <= self.config.eot_p_low => max_hold,
-            Some(_) => grace + (max_hold.saturating_sub(grace) / 2),
-            None => grace,
+        let (delay, is_max) = match eot_p {
+            Some(p) if p >= self.config.eot_p_high => (grace, false),
+            Some(p) if p <= self.config.eot_p_low => (max_hold, true),
+            Some(_) => (grace + (max_hold.saturating_sub(grace) / 2), false),
+            None => (grace, false),
         };
-        delay.min(max_hold).max(grace)
+        (delay.min(max_hold).max(grace), is_max)
     }
 }
 
@@ -1225,6 +1222,50 @@ mod tests {
         let _ = final_for(&mut policy, 1, "quiero contarte", Some(0.1), now);
         assert!(policy.deadline_is_max());
         assert!(!policy.deadline_uses_command_bounds());
+    }
+
+    #[test]
+    fn adaptive_grace_equal_to_max_hold_is_not_a_reengage_wait_for_high_eot() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.set_commit_grace_ms(3_000);
+        policy.on_start(1, now);
+        match final_for(&mut policy, 1, "quiero contarte", Some(0.99), now) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, now + Duration::from_millis(3_000));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(
+            !policy.deadline_is_max(),
+            "a high-EOT final must not become a max hold just because grace == max_hold"
+        );
+    }
+
+    #[test]
+    fn adaptive_grace_equal_to_max_hold_still_marks_low_eot_and_incomplete_as_max() {
+        let now = Instant::now();
+        let mut low = TurnPolicy::new(config(TurnProfile::Conversation));
+        low.set_commit_grace_ms(3_000);
+        low.on_start(1, now);
+        let _ = final_for(&mut low, 1, "quiero contarte", Some(0.1), now);
+        assert!(low.deadline_is_max());
+
+        let mut incomplete = TurnPolicy::new(config(TurnProfile::Conversation));
+        incomplete.set_commit_grace_ms(3_000);
+        incomplete.on_start(1, now);
+        let _ = final_for(&mut incomplete, 1, "quiero contarte con", Some(0.99), now);
+        assert!(incomplete.deadline_is_max());
+    }
+
+    #[test]
+    fn mid_confidence_hold_is_not_marked_as_max_when_grace_reaches_the_cap() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.set_commit_grace_ms(3_000);
+        policy.on_start(1, now);
+        let _ = final_for(&mut policy, 1, "quiero contarte", Some(0.5), now);
+        assert!(!policy.deadline_is_max());
     }
 
     #[test]
