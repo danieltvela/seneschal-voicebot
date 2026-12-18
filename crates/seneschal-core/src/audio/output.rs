@@ -707,7 +707,7 @@ impl StreamSession {
 }
 
 /// How long to keep the stream alive after the ring empties, to flush the
-/// device buffer (AUDIO_DRAIN_MS, default 150 ms).
+/// device buffer (AUDIO_DRAIN_MS, default 0 ms).
 fn drain_after_empty() -> Duration {
     let ms = std::env::var("AUDIO_DRAIN_MS")
         .ok()
