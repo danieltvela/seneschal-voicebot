@@ -14,6 +14,8 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  # Required to poll the run's artifacts before deploying.
+  actions: read
 
 # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
 # However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
@@ -22,11 +24,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Single deploy job since we're just deploying
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Build and upload the artifact in its own job. deploy-pages queries the
+  # artifacts API, which is eventually consistent and can return an empty
+  # listing when it runs immediately after upload-pages-artifact in the same
+  # job (actions/deploy-pages#451).
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -37,9 +39,43 @@ jobs:
           # enable Pages (build via Actions) if the repo hasn't got it yet
           enablement: true
       - name: Upload site artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: './site'
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      # The artifact API can lag behind a successful upload by more than the
+      # gap between jobs. Wait until this run actually lists the artifact,
+      # otherwise deploy-pages fails with "Found 0 artifact(s)" even though the
+      # upload succeeded.
+      - name: Wait for Pages artifact visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 12); do
+            count=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "github-pages")] | length' || echo 0)
+            case "$count" in
+              ''|*[!0-9]*) count=0 ;;
+            esac
+            if [ "$count" -ge 1 ]; then
+              echo "github-pages artifact is visible (attempt ${attempt})"
+              exit 0
+            fi
+            if [ "$attempt" -lt 12 ]; then
+              echo "github-pages artifact not visible yet (attempt ${attempt}/12); retrying in 5s"
+              sleep 5
+            fi
+          done
+          echo "::error::github-pages artifact was not visible after 12 attempts" >&2
+          exit 1
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
