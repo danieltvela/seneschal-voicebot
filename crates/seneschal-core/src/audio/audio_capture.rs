@@ -1,11 +1,19 @@
 use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{
+    Device, FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
+    SupportedStreamConfigRange,
+};
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info, trace, warn};
+
+/// Capture contract for VAD/STT: 16 kHz mono. Devices that support this format
+/// are configured for it even when their default is 44.1/48 kHz stereo.
+const PREFERRED_INPUT_RATE: u32 = 16_000;
+const PREFERRED_INPUT_CHANNELS: u16 = 1;
 
 /// Raw audio data from the microphone
 #[derive(Debug, Clone)]
@@ -26,7 +34,9 @@ pub struct AudioDeviceInfo {
     pub name: String,
     pub selector: String,
     pub is_default: bool,
-    /// `None` means CPAL enumerated the device but its default config failed.
+    /// Effective capture config for inputs: preferred 16 kHz mono when
+    /// supported, otherwise the device default. `None` means CPAL enumerated
+    /// the device but no usable config was available.
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub sample_format: Option<String>,
@@ -93,17 +103,31 @@ impl AudioCapture {
         let actual_device_name = device.description()?;
         info!(target: "audio", "Using input device: {}", actual_device_name);
 
-        let supported_config = device
-            .default_input_config()
-            .context("Failed to get default input config")?;
+        let (supported_config, preferred) = Self::select_input_config(&device)?;
 
         info!(
             target: "audio",
-            "Default input config: {:?} Hz, {:?} channels, format: {:?}",
+            "Input config: {} Hz, {} channels, format: {:?}{}",
             supported_config.sample_rate(),
             supported_config.channels(),
-            supported_config.sample_format()
+            supported_config.sample_format(),
+            if preferred {
+                " (16 kHz mono preferred)"
+            } else {
+                " (device default; will be resampled)"
+            }
         );
+
+        if !preferred {
+            warn!(
+                target: "audio",
+                "Device '{}' does not support a 16 kHz mono input config; using {} Hz, {} ch. \
+                 The capture will be resampled. Check the device list and the device profile.",
+                actual_device_name,
+                supported_config.sample_rate(),
+                supported_config.channels(),
+            );
+        }
 
         let sample_format = supported_config.sample_format();
         // ALSA's default period here is 5 ms — see robust_buffer_size().
@@ -120,6 +144,25 @@ impl AudioCapture {
             config,
             sample_format,
         })
+    }
+
+    /// Choose a supported 16 kHz mono configuration when the device offers one.
+    ///
+    /// CPAL's ALSA `pulse` plugin reports a 44.1 kHz stereo default even when
+    /// the underlying PipeWire source is 16 kHz mono; requesting the supported
+    /// 16 kHz mono config directly avoids the up/down resampling round-trip.
+    /// Returns `(config, preferred)`; `preferred == false` means the device
+    /// default config is the fallback and the caller must resample.
+    fn select_input_config(device: &Device) -> Result<(SupportedStreamConfig, bool)> {
+        if let Ok(ranges) = device.supported_input_configs()
+            && let Some(config) = preferred_input_config_from_ranges(ranges)
+        {
+            return Ok((config, true));
+        }
+        let config = device
+            .default_input_config()
+            .context("Failed to get input config")?;
+        Ok((config, false))
     }
 
     /// Like `new()` but returns `None` instead of an error when no input device
@@ -142,9 +185,10 @@ impl AudioCapture {
     ///
     /// When multiple devices share the same name (e.g. USB and Bluetooth variants of the
     /// same headset), appending `#N` selects the Nth match (0-based). Without an index
-    /// suffix, a **16 kHz mono** candidate is preferred (the Bluetooth HFP microphone);
-    /// otherwise the first candidate whose `default_input_config()` succeeds is used,
-    /// which skips entries that advertise a config but fail on stream open.
+    /// suffix, a candidate that can deliver **16 kHz mono** is preferred (the
+    /// Bluetooth HFP microphone or an ALSA plugin exposing a 16 kHz PipeWire
+    /// source); otherwise the first candidate with a usable default config is
+    /// used, which skips entries that advertise a config but fail on stream open.
     fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<Device> {
         let (name_filter, index) = Self::parse_device_name(name);
         let name_lower = name_filter.to_lowercase();
@@ -180,21 +224,21 @@ impl AudioCapture {
             });
         }
 
-        // No index — prefer the 16 kHz mono HFP microphone. A Bluetooth dongle
-        // enumerates several 44.1/48 kHz stereo plugin endpoints with the same
-        // name; those are not the headset microphone and would be nearest-
-        // resampled (aliased) downstream.
-        let mut fallback: Option<(Device, String, u32, u16)> = None;
+        // No index — prefer a device that can deliver 16 kHz mono. An ALSA
+        // plugin or Bluetooth dongle may enumerate several endpoints with the
+        // same name; the first with a supported 16 kHz mono config wins, else
+        // keep the first candidate with a usable default config as fallback.
+        let mut fallback: Option<Device> = None;
         for device in candidates {
             let desc = device
                 .description()
                 .map(|d| d.name().to_string())
                 .unwrap_or_default();
-            match device.default_input_config() {
-                Ok(cfg) => {
+            match Self::select_input_config(&device) {
+                Ok((cfg, preferred)) => {
                     let rate = cfg.sample_rate();
                     let channels = cfg.channels();
-                    if rate == 16_000 && channels == 1 {
+                    if preferred {
                         info!(
                             target: "audio",
                             "Selected input device: {} ({} Hz, {} ch)",
@@ -205,10 +249,10 @@ impl AudioCapture {
                     if fallback.is_none() {
                         info!(
                             target: "audio",
-                            "Candidate input device: {} ({} Hz, {} ch) — not 16 kHz mono",
+                            "Candidate input device: {} ({} Hz, {} ch) — no 16 kHz mono config, keeping as fallback",
                             desc, rate, channels
                         );
-                        fallback = Some((device, desc, rate, channels));
+                        fallback = Some(device);
                     }
                 }
                 Err(e) => {
@@ -217,14 +261,7 @@ impl AudioCapture {
             }
         }
 
-        if let Some((device, desc, rate, channels)) = fallback {
-            warn!(
-                target: "audio",
-                "No 16 kHz mono input found for '{}'; using {} ({} Hz, {} ch). \
-                 The Bluetooth headset may be off or in A2DP mode; the capture \
-                 will be resampled. Check the device list and the headset profile.",
-                name_filter, desc, rate, channels
-            );
+        if let Some(device) = fallback {
             return Ok(device);
         }
 
@@ -285,7 +322,9 @@ impl AudioCapture {
             *count += 1;
 
             let config = if direction == "input" {
-                device.default_input_config().ok()
+                Self::select_input_config(&device)
+                    .ok()
+                    .map(|(config, _)| config)
             } else {
                 device.default_output_config().ok()
             };
@@ -501,6 +540,59 @@ impl AudioCapture {
     }
 }
 
+/// Formats the generic capture stream converter supports (see `start_capture`).
+fn is_supported_capture_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::I8
+            | SampleFormat::I16
+            | SampleFormat::I24
+            | SampleFormat::I32
+            | SampleFormat::I64
+            | SampleFormat::U8
+            | SampleFormat::U16
+            | SampleFormat::U24
+            | SampleFormat::U32
+            | SampleFormat::U64
+            | SampleFormat::F32
+            | SampleFormat::F64
+    )
+}
+
+/// Lower rank wins when several 16 kHz mono sample formats are available.
+/// f32 avoids a conversion, i16 is the CPAL default heuristic.
+fn input_format_rank(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::F32 => 0,
+        SampleFormat::I16 => 1,
+        SampleFormat::U16 => 2,
+        SampleFormat::I32 => 3,
+        SampleFormat::U32 => 4,
+        SampleFormat::F64 => 5,
+        _ => 9,
+    }
+}
+
+/// Pick the best 16 kHz mono `SupportedStreamConfig` from the device's
+/// advertised ranges, or `None` when none supports that format.
+fn preferred_input_config_from_ranges(
+    ranges: impl IntoIterator<Item = SupportedStreamConfigRange>,
+) -> Option<SupportedStreamConfig> {
+    let mut candidates: Vec<SupportedStreamConfigRange> = ranges
+        .into_iter()
+        .filter(|range| {
+            range.channels() == PREFERRED_INPUT_CHANNELS
+                && range.min_sample_rate() <= PREFERRED_INPUT_RATE
+                && range.max_sample_rate() >= PREFERRED_INPUT_RATE
+                && is_supported_capture_format(range.sample_format())
+        })
+        .collect();
+    candidates.sort_by_key(|range| input_format_rank(range.sample_format()));
+    candidates
+        .into_iter()
+        .find_map(|range| range.try_with_sample_rate(PREFERRED_INPUT_RATE))
+}
+
 fn describe_device(device: &AudioDeviceInfo) -> String {
     match (device.sample_rate, device.channels, &device.sample_format) {
         (Some(rate), Some(channels), Some(format)) => format!("{rate} Hz, {channels} ch, {format}"),
@@ -539,5 +631,58 @@ mod tests {
             }
         );
         assert!(AudioLevels::compute(&[0.0; 160]).is_silent(0.01));
+    }
+
+    fn range(
+        channels: u16,
+        min_sample_rate: u32,
+        max_sample_rate: u32,
+        sample_format: SampleFormat,
+    ) -> SupportedStreamConfigRange {
+        SupportedStreamConfigRange::new(
+            channels,
+            min_sample_rate,
+            max_sample_rate,
+            cpal::SupportedBufferSize::Unknown,
+            sample_format,
+        )
+    }
+
+    #[test]
+    fn preferred_input_config_chooses_16k_mono_f32_over_stereo_default() {
+        let ranges = vec![
+            range(2, 1, 384_000, SampleFormat::F32),
+            range(1, 1, 384_000, SampleFormat::I16),
+            range(1, 1, 384_000, SampleFormat::F32),
+            range(1, 8_000, 48_000, SampleFormat::I16),
+        ];
+        let config = preferred_input_config_from_ranges(ranges).unwrap();
+        assert_eq!(config.sample_rate(), 16_000);
+        assert_eq!(config.channels(), 1);
+        assert_eq!(config.sample_format(), SampleFormat::F32);
+    }
+
+    #[test]
+    fn preferred_input_config_accepts_16k_inside_a_range() {
+        let ranges = vec![range(1, 8_000, 48_000, SampleFormat::I16)];
+        let config = preferred_input_config_from_ranges(ranges).unwrap();
+        assert_eq!(config.sample_rate(), 16_000);
+        assert_eq!(config.channels(), 1);
+        assert_eq!(config.sample_format(), SampleFormat::I16);
+    }
+
+    #[test]
+    fn preferred_input_config_rejects_ranges_without_16k_mono() {
+        let stereo_only = vec![range(2, 8_000, 48_000, SampleFormat::F32)];
+        assert!(preferred_input_config_from_ranges(stereo_only).is_none());
+
+        let rate_too_low = vec![range(1, 8_000, 12_000, SampleFormat::I16)];
+        assert!(preferred_input_config_from_ranges(rate_too_low).is_none());
+
+        let rate_too_high = vec![range(1, 20_000, 48_000, SampleFormat::I16)];
+        assert!(preferred_input_config_from_ranges(rate_too_high).is_none());
+
+        let unsupported_format = vec![range(1, 8_000, 48_000, SampleFormat::DsdU8)];
+        assert!(preferred_input_config_from_ranges(unsupported_format).is_none());
     }
 }

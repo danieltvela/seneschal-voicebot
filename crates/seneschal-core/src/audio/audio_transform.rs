@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rubato::{FftFixedIn, Resampler};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::audio::audio_capture::AudioChunk;
 use seneschal_common::config::Config;
@@ -204,6 +204,10 @@ impl AudioTransformer {
 }
 
 /// Lightweight nearest-neighbour resampling to 16 kHz for STT/VAD input.
+///
+/// Kept for offline/test fixtures. The live capture path uses
+/// [`StreamingResampler`] when a device cannot be opened at 16 kHz mono, so
+/// real-time audio is not aliased by point-sampling.
 pub fn resample_nearest(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if from_rate == to_rate {
         return samples.to_vec();
@@ -216,4 +220,145 @@ pub fn resample_nearest(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f3
             samples[src.min(samples.len().saturating_sub(1))]
         })
         .collect()
+}
+
+const STREAM_RESAMPLE_CHUNK: usize = 1024;
+
+/// Stateful mono resampler for the live capture loop.
+///
+/// The preferred capture path asks the device for 16 kHz mono directly; this
+/// streaming fallback is for devices that only expose another rate (e.g.
+/// 44.1/48 kHz stereo). `FftFixedIn` keeps filter state across arbitrary input
+/// chunks, avoiding the aliasing and boundary clicks of nearest-neighbour
+/// per-chunk resampling.
+pub struct StreamingResampler {
+    from_rate: u32,
+    to_rate: u32,
+    resampler: Option<FftFixedIn<f32>>,
+    buffer: Vec<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        let resampler = if from_rate == to_rate {
+            None
+        } else {
+            match FftFixedIn::<f32>::new(
+                from_rate as usize,
+                to_rate as usize,
+                STREAM_RESAMPLE_CHUNK,
+                2,
+                1,
+            ) {
+                Ok(resampler) => Some(resampler),
+                Err(error) => {
+                    warn!(
+                        target: "audio",
+                        "Failed to create resampler {} Hz -> {} Hz ({error}); falling back to nearest-neighbour",
+                        from_rate,
+                        to_rate
+                    );
+                    None
+                }
+            }
+        };
+        Self {
+            from_rate,
+            to_rate,
+            resampler,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Resample a mono chunk, reconfiguring the stream if the capture rate
+    /// changes (device reconnect).
+    pub fn process(&mut self, samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+        if from_rate != self.from_rate || to_rate != self.to_rate {
+            *self = Self::new(from_rate, to_rate);
+        }
+        if self.from_rate == self.to_rate {
+            return samples.to_vec();
+        }
+        if self.resampler.is_none() {
+            return resample_nearest(samples, from_rate, to_rate);
+        }
+        self.buffer.extend_from_slice(samples);
+        self.pump()
+    }
+
+    fn pump(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        if let Some(resampler) = self.resampler.as_mut() {
+            while self.buffer.len() >= STREAM_RESAMPLE_CHUNK {
+                let block: Vec<f32> = self.buffer.drain(..STREAM_RESAMPLE_CHUNK).collect();
+                if let Ok(resampled) = resampler.process(&[block], None) {
+                    out.extend_from_slice(&resampled[0]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush the residual buffered tail at end of stream (zero-padded).
+    pub fn flush(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        if self.resampler.is_none() || self.buffer.is_empty() {
+            return out;
+        }
+        let mut tail = std::mem::take(&mut self.buffer);
+        tail.resize(STREAM_RESAMPLE_CHUNK, 0.0);
+        if let Some(resampler) = self.resampler.as_mut()
+            && let Ok(resampled) = resampler.process(&[tail], None)
+        {
+            out.extend_from_slice(&resampled[0]);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(freq: f32, rate: u32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn streaming_resampler_is_passthrough_when_rates_match() {
+        let input = sine(440.0, 16_000, 1_600);
+        let mut resampler = StreamingResampler::new(16_000, 16_000);
+        let output = resampler.process(&input, 16_000, 16_000);
+        assert_eq!(output, input);
+        assert!(resampler.flush().is_empty());
+    }
+
+    #[test]
+    fn streaming_resampler_resamples_44k_to_16k_across_chunks() {
+        let input = sine(440.0, 44_100, 44_100);
+        let mut resampler = StreamingResampler::new(44_100, 16_000);
+        let mut output = Vec::new();
+        for chunk in input.chunks(1_600) {
+            output.extend(resampler.process(chunk, 44_100, 16_000));
+        }
+        let without_flush = output.len();
+        output.extend(resampler.flush());
+
+        assert!(without_flush > 15_000, "too short: {without_flush}");
+        assert!(without_flush < 16_300, "too long: {without_flush}");
+        assert!(output.len() > without_flush);
+        let middle = &output[output.len() / 4..output.len() * 3 / 4];
+        let rms = (middle.iter().map(|v| v * v).sum::<f32>() / middle.len() as f32).sqrt();
+        assert!((rms - 0.35).abs() < 0.06, "rms={rms}");
+    }
+
+    #[test]
+    fn streaming_resampler_reconfigures_on_rate_change() {
+        let input = sine(440.0, 16_000, 1_600);
+        let mut resampler = StreamingResampler::new(44_100, 16_000);
+        let output = resampler.process(&input, 16_000, 16_000);
+        assert_eq!(output, input);
+    }
 }

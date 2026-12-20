@@ -3,8 +3,12 @@
 ## Entrada de audio
 
 Seneschal captura con CPAL en el dispositivo configurado. Si no se especifica
-uno, elige el dispositivo por defecto y prefiere un candidato de 16 kHz mono
-para micrófonos Bluetooth HFP.
+uno, elige el dispositivo por defecto. Siempre que el dispositivo lo soporte,
+pide directamente una configuración de **16 kHz mono** (por ejemplo, aunque el
+plugin `pulse` de ALSA anuncie 44,1 kHz estéreo por defecto, puede abrir la
+fuente de PipeWire a 16 kHz mono). Si el dispositivo no lo permite, usa su
+configuración por defecto, avisa en el log y remuestrea de forma continua con
+rubato.
 
 `AUDIO_INPUT_DEVICE` acepta coincidencia parcial sin distinguir mayúsculas.
 Añade `#N` para elegir la N-ésima coincidencia. En Linux/ALSA usa el nombre de

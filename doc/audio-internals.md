@@ -44,7 +44,8 @@ impl AudioCapture {
 }
 ```
 
-- Opens CPAL input stream at 16 kHz mono `f32`.
+- Opens a CPAL input stream, preferring a supported **16 kHz mono** configuration even when the device's default config is 44.1/48 kHz stereo (for example CPAL's ALSA `pulse` plugin wrapping a 16 kHz PipeWire source). The sample format prefers `f32`, then `i16`.
+- If no 16 kHz mono config is supported, falls back to the device default config, logs a warning, and the main loop resamples.
 - Pushes raw `AudioChunk` structs into a bounded `async_channel` (200 slots).
 - The `cancel` token stops capture cleanly.
 
@@ -97,13 +98,25 @@ TransformedAudio { data: Vec<u8>, sample_rate, channels, bit_depth }
 - **Resampling:** Uses `rubato::FftFixedIn<f32>` with 2 sub-chunks. Handles deinterleaving/reinterleaving.
 - **PCM encoding:** 16-bit signed LE (default), 24-bit (3 bytes), or 32-bit float LE depending on `bit_depth`.
 
-### Lightweight helper
+### Streaming capture resampler
+
+```rust
+pub struct StreamingResampler { /* rubato::FftFixedIn<f32> + carry buffer */ }
+
+impl StreamingResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self;
+    pub fn process(&mut self, samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32>;
+    pub fn flush(&mut self) -> Vec<f32>;
+}
+```
+
+The main capture loop uses this only as a fallback when the device cannot be opened at 16 kHz mono. It keeps filter state across arbitrary input chunks (and reconfigures on capture rate changes), so there are no boundary clicks or nearest-neighbour aliasing.
 
 ```rust
 pub fn resample_nearest(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32>;
 ```
 
-Nearest-neighbour resampling for STT/VAD input. No interpolation — just picks the nearest source index for each output index.
+Legacy/test helper for offline fixtures, and last-resort fallback if rubato cannot be initialized. The live path no longer uses point-sampling when a 44.1/48 kHz device must be resampled.
 
 ## Ring Buffer (Speech Buffer)
 
@@ -122,7 +135,7 @@ that exact buffer for speaker verification (see below).
 The observable behavior is specified in [`doc/stt-contract.md`](stt-contract.md).
 
 ```
-Mic (CPAL, 100 ms chunks) → resample 16 kHz mono
+Mic (CPAL, 16 kHz mono preferred; streaming resample only as fallback)
   → NemotronRuntimeProvider::process_audio (non-blocking hand-off)
       → local VadSegmenter (Silero probes, 200 ms; quiet captures normalized;
         confirm N-of-window; real-audio pre-roll; closed only by silence)

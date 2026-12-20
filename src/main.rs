@@ -60,7 +60,7 @@ use seneschal_common::tools::{ConversationMode, ConversationModeHandle, ToolRegi
 use seneschal_common::{ContextFiles, PermissionGate, find_allow_option_id};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::audio_capture::{AudioCapture, AudioChunk, AudioLevels};
-use seneschal_core::audio::audio_transform::resample_nearest;
+use seneschal_core::audio::audio_transform::StreamingResampler;
 use seneschal_core::audio::output::AudioOutput;
 use seneschal_core::audio::speaker::SpeakerVerifier;
 use seneschal_core::llm::LlmSession;
@@ -288,6 +288,48 @@ async fn current_base_prompt(
     }
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "1" || value == "true"
+        })
+        .unwrap_or(false)
+}
+
+/// Entry points that only print/enumerate and exit must not open the live
+/// session log: `File::create` used to truncate `seneschal.<env>.log` on
+/// every `--list-devices` probe.
+fn is_cli_only_args<I, S>(args: I, list_devices_env: bool, list_voices_env: bool) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cli_flag = args.into_iter().any(|arg| {
+        matches!(
+            arg.as_ref(),
+            "--list-devices"
+                | "list-devices"
+                | "--list-voices"
+                | "list-voices"
+                | "--approve-management"
+                | "--approve-plugin"
+                | "--approve-mcp"
+                | "--approve-skill"
+                | "--dream"
+        )
+    });
+    cli_flag || list_devices_env || list_voices_env
+}
+
+fn is_cli_only_invocation() -> bool {
+    is_cli_only_args(
+        std::env::args(),
+        env_flag_enabled("LIST_AUDIO_DEVICES"),
+        env_flag_enabled("LIST_VOICES"),
+    )
+}
+
 async fn async_main() -> Result<()> {
     dotenvy::dotenv().ok();
 
@@ -295,16 +337,30 @@ async fn async_main() -> Result<()> {
 
     #[cfg(feature = "tui")]
     {
-        let log_path = Config::log_file_path();
-        let log_file = std::fs::File::create(&log_path)
-            .unwrap_or_else(|e| panic!("failed to create {}: {e}", log_path));
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-            )
-            .with_writer(std::sync::Mutex::new(log_file))
-            .with_ansi(false)
-            .init();
+        let env_filter =
+            || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        if is_cli_only_invocation() {
+            // CLI probes log to stderr and never touch the persistent session log.
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter())
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+        } else {
+            let log_path = Config::log_file_path();
+            // Append instead of `File::create`: restarts and unexpected exits
+            // must not destroy previous diagnostic history.
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap_or_else(|e| panic!("failed to open {}: {e}", log_path));
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter())
+                .with_writer(std::sync::Mutex::new(log_file))
+                .with_ansi(false)
+                .init();
+        }
     }
     #[cfg(not(feature = "tui"))]
     tracing_subscriber::fmt()
@@ -2789,6 +2845,9 @@ async fn async_main() -> Result<()> {
     #[cfg(not(feature = "control"))]
     type AudioTestState = ();
     let mut active_audio_test: Option<AudioTestState> = None;
+    // Only engages when the capture device cannot provide 16 kHz mono; the
+    // preferred path avoids resampling entirely.
+    let mut input_resampler = StreamingResampler::new(config.sample_rate, config.sample_rate);
     // Passive EOT corpus tap (issue #42). Default-off; an enabled but
     // incomplete/consent-less configuration is a hard startup error.
     let mut eot_capture =
@@ -3499,7 +3558,8 @@ async fn async_main() -> Result<()> {
                     } else {
                         chunk.samples
                     };
-                    let mono = resample_nearest(&mono, chunk.sample_rate, config.sample_rate);
+                    let mono =
+                        input_resampler.process(&mono, chunk.sample_rate, config.sample_rate);
 
                     // Passive EOT tap: exactly the signal STT consumes,
                     // before any diagnostic/gate branch (issue #42).
@@ -3988,7 +4048,32 @@ mod tests {
 
     use seneschal_core::llm::LlmProvider;
 
-    use super::{ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt};
+    use super::{
+        ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt, is_cli_only_args,
+    };
+
+    #[test]
+    fn cli_only_flags_and_env_do_not_touch_the_session_log() {
+        assert!(is_cli_only_args(
+            ["seneschal", "--list-devices"],
+            false,
+            false
+        ));
+        assert!(is_cli_only_args(
+            ["seneschal", "--approve-management", "chg-1"],
+            false,
+            false
+        ));
+        assert!(is_cli_only_args(["seneschal", "--dream"], false, false));
+        assert!(is_cli_only_args(["seneschal"], true, false));
+        assert!(is_cli_only_args(["seneschal"], false, true));
+        assert!(!is_cli_only_args(["seneschal"], false, false));
+        assert!(!is_cli_only_args(
+            ["seneschal", "--list-devices-extra"],
+            false,
+            false
+        ));
+    }
 
     /// Integration test for summarization using a real LLM server.
     ///

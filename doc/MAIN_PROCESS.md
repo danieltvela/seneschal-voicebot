@@ -9,7 +9,8 @@ This document describes the full lifecycle of `async_main()`: how the process st
 ```
 async_main()
   │
-  ├─ Init tracing (to seneschal.log if TUI enabled)
+  ├─ Init tracing (append to seneschal.<env>.log if TUI enabled; CLI-only
+  │   flags log to stderr and never open/truncate the session log)
   ├─ Load .env (dotenvy)
   ├─ Load config (Config::from_env)
   ├─ Device/voice listing shortcuts (--list-devices, --list-voices)
@@ -99,13 +100,13 @@ Communication primitives:
 
 ## Main Audio Loop
 
-The audio loop runs in `async_main()` inside a `tokio::select!`. CPAL delivers audio chunks to a bounded `async_channel` (200 slots). `main.rs` downmixes/resamples and hands the chunk to the selected STT provider.
+The audio loop runs in `async_main()` inside a `tokio::select!`. CPAL delivers audio chunks to a bounded `async_channel` (200 slots). Capture prefers a supported 16 kHz mono config; only on devices that cannot provide it does `main.rs` stream-resample the downmixed signal with rubato before handing it to the selected STT provider.
 
 ```
-AudioCapture (CPAL)
+AudioCapture (CPAL; 16 kHz mono config preferred)
   └─ bounded async_channel (200 slots) — AudioChunk (arbitrary sample rate, i16 → f32)
        └─ main loop: recv AudioChunk
-            └─ downmix + resample to 16 kHz
+            └─ downmix; streaming resample to 16 kHz only if needed
             └─ stt_provider.process_audio(&mono, &stt_tx)
             └─ forward every SpeechEvent to VoicePipeline::input_tx
                  ├─ SpeechStart      → controller: barge-in + Listening
