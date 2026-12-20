@@ -272,6 +272,8 @@ impl E2eHarness {
             tokio::sync::mpsc::channel::<seneschal_core::pipeline::PipelineFrame>(256);
         let (transcript_tx, transcript_rx) =
             tokio::sync::mpsc::channel::<seneschal_core::pipeline::PipelineFrame>(16);
+        let (feedback_tx, feedback_rx) =
+            tokio::sync::mpsc::unbounded_channel::<seneschal_core::pipeline::PlaybackFeedback>();
 
         let events = Arc::clone(&self.events);
         let cancel = Arc::clone(&self.play_cancel);
@@ -302,6 +304,7 @@ impl E2eHarness {
                     sent_tx_c,
                     llm_tx_c,
                     transcript_rx,
+                    feedback_rx,
                     t_llm_post_send_c,
                     session_c,
                     client_c,
@@ -361,6 +364,7 @@ impl E2eHarness {
                     )),
                     // No remote companion in e2e — local CPAL only.
                     Arc::new(tokio::sync::Mutex::new(None)),
+                    feedback_tx,
                 )
                 .await
             })
@@ -758,6 +762,8 @@ impl RunningPipeline {
         let sentence_capacity = sentences_tx.max_capacity();
         let (llm_tx, llm_rx) = mpsc::channel::<PipelineFrame>(256);
         let (transcript_tx, transcript_rx) = mpsc::channel::<PipelineFrame>(16);
+        let (feedback_tx, feedback_rx) =
+            mpsc::unbounded_channel::<seneschal_core::pipeline::PlaybackFeedback>();
         let control = ControlBroadcast::new(256);
         let control_rx = control.subscribe();
         let control_for_llm = control.clone();
@@ -791,6 +797,7 @@ impl RunningPipeline {
                     sent_tx_c,
                     llm_tx_c,
                     transcript_rx,
+                    feedback_rx,
                     t_llm_post_send_c,
                     session_c,
                     client_c,
@@ -844,6 +851,7 @@ impl RunningPipeline {
                         seneschal_core::pipeline::AnnouncementWindow::new(),
                     )),
                     Arc::new(tokio::sync::Mutex::new(None)),
+                    feedback_tx,
                 )
                 .await
             })

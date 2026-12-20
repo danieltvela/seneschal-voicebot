@@ -48,6 +48,14 @@ cannot answer while newer speech is open and that multiple results dispatch in
 acoustic order. Partial diagnostics remain tested for the legacy providers and
 Control wire schema; Nemotron no longer emits them.
 
+Playback-confirmed history is locked by
+`voice::tests::barge_in_commits_only_completed_sentences_to_history`: with a
+TTS that fully plays sentence 1 and holds sentence 2, a barge-in commits only
+sentence 1 to `LlmSession` and SQLite, and the following LLM request omits the
+interrupted sentence and the still-split third sentence. Unit tests in
+`tts_task` assert that an interrupted synthesis emits `TurnSettled` without any
+`SentencePlayed`.
+
 Playback cancellation is locked by
 `seneschal_core::audio::output::tests::barge_in_interrupts_audio_even_when_output_ring_is_full`
 (the producer's blocking enqueue returns once the speech path sets the flag,

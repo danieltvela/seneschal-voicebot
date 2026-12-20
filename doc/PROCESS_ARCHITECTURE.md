@@ -36,7 +36,7 @@ sen_task → SentenceSplitter
   emits sentences (PipelineFrame::SentenceReady)
   ↓
 tts_task → TtsEngine.synthesize() → AudioOutput
-  emits (PipelineFrame::PlaybackDone)
+  emits PlaybackFeedback (sentence confirmed / turn settled) → llm_task
 ```
 
 Each actor sits in a `tokio::select!` loop listening for frames on an
@@ -56,7 +56,18 @@ log correlation and latency tracking:
 | `LLMToken` | llm_task → sen_task | One streamed LLM token |
 | `LLMResponseDone` | llm_task → sen_task | LLM stream finished |
 | `SentenceReady` | sen_task → tts_task | Complete sentence for TTS |
-| `PlaybackDone` | tts_task → pipeline | Last sentence for a turn finished |
+
+`PlaybackFeedback` is a separate channel from `tts_task` to `llm_task`:
+`SentencePlayed` confirms a sentence whose playback completed without
+cancellation, and `TurnSettled` closes the turn after normal completion or
+barge-in. `llm_task` commits session/SQLite history only after settlement, so
+generated-but-unheard text never enters the next prompt. (`PipelineFrame::
+PlaybackDone` remains as a legacy variant but is not emitted.)
+
+In `llm_task`, each turn waits for TTS settlement before mutating `LlmSession`
+or writing the assistant row. Tool-call exchanges keep their protocol shape,
+but their narration is stored once as the single Assistant row and only for
+confirmed sentences.
 
 ## FSM: PipelineState
 
@@ -141,9 +152,15 @@ may already be in the queue.
 - Forwards audio packets to remote WebSocket clients if `remote` feature is
   enabled.
 - Broadcasts TTS state to control API if `control` feature is enabled.
-- Sends `PipelineFrame::PlaybackDone` for the last sentence, which causes
-  the pipeline to transition to `Idle`.
+- Emits `PlaybackFeedback::SentencePlayed` only after local playback drains
+  without cancellation; interrupted, muted, queued and failed sentences are
+  never confirmed.
+- Emits `PlaybackFeedback::TurnSettled` after the end-of-turn frame or after a
+  barge-in cleanup, which releases the LLM actor's history commit and returns
+  the pipeline to `Idle` on a normal end.
 - Cancels active playback on barge-in.
+- Remote and headless sinks keep their historical "delivered" confirmation
+  semantics because they cannot observe acoustic playback.
 - Kokoro/AVSpeech synthesis and CPAL playback are blocking. They run through
   `seneschal_core::tts::blocking` (`block_in_place`), never inline on a runtime
   worker: otherwise the TUI/Control event loops stay frozen for the whole

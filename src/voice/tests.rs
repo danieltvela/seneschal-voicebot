@@ -41,6 +41,7 @@ enum Script {
 struct MockLlm {
     scripts: Mutex<VecDeque<Script>>,
     stream_calls: AtomicUsize,
+    requests: Mutex<Vec<Vec<serde_json::Value>>>,
 }
 
 impl MockLlm {
@@ -48,6 +49,7 @@ impl MockLlm {
         Self {
             scripts: Mutex::new(scripts.into()),
             stream_calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -69,10 +71,11 @@ impl LlmProvider for MockLlm {
 
     async fn stream(
         &self,
-        _messages: &[serde_json::Value],
+        messages: &[serde_json::Value],
         _tools: &[serde_json::Value],
         _options: RequestOptions,
     ) -> anyhow::Result<(mpsc::Receiver<StreamToken>, tokio::task::JoinHandle<()>)> {
+        self.requests.lock().unwrap().push(messages.to_vec());
         let script = self.take_script();
         let (tx, rx) = mpsc::channel::<StreamToken>(16);
         let handle = match script {
@@ -163,6 +166,16 @@ fn rejection_quality(text: &str) -> TranscriptionQuality {
 }
 
 async fn harness(scripts: Vec<Script>, tools: Arc<Mutex<ToolRegistry>>) -> Harness {
+    let (mock_tts, captured) = MockTts::new();
+    harness_with_tts(scripts, tools, mock_tts, captured).await
+}
+
+async fn harness_with_tts(
+    scripts: Vec<Script>,
+    tools: Arc<Mutex<ToolRegistry>>,
+    mock_tts: MockTts,
+    captured: Arc<Mutex<Vec<String>>>,
+) -> Harness {
     let tempdir = TempDir::new().unwrap();
     let db = Database::new(tempdir.path().join("voice.db").to_str().unwrap())
         .await
@@ -187,7 +200,6 @@ async fn harness(scripts: Vec<Script>, tools: Arc<Mutex<ToolRegistry>>) -> Harne
     let tts_muted = Arc::new(AtomicBool::new(false));
     let tts_rate = 22_050;
     let output = Arc::new(AudioOutput::null());
-    let (mock_tts, captured) = MockTts::new();
     let tts = Arc::new(RwLock::new(TtsEngine::Mock(mock_tts)));
     let filler = Arc::new(FillerController::new(Arc::clone(&output), tts_rate));
     let hot_settings = Arc::new(Mutex::new(HotSettings {
@@ -542,6 +554,97 @@ async fn empty_final_never_calls_the_llm() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(h.llm.stream_calls.load(Ordering::SeqCst), 0);
     assert!(matches!(*h.state_rx.borrow(), PipelineState::Idle));
+}
+
+/// A barge-in must commit only sentences whose playback completed. The second
+/// sentence is held before playback, so "Primera." is audible and "Segunda."
+/// is not; the next LLM request must contain the former and omit the latter
+/// and the still-buffered "Tercera.".
+struct GateRelease(Arc<AtomicBool>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn barge_in_commits_only_completed_sentences_to_history() {
+    let (mock_tts, captured, gate) = MockTts::gated_after(1);
+    let _gate_release = GateRelease(Arc::clone(&gate));
+    let h = harness_with_tts(
+        vec![
+            Script::Tokens(vec![StreamToken::Content(
+                "Primera. Segunda. Tercera. ".into(),
+            )]),
+            Script::Tokens(vec![StreamToken::Content("Otra respuesta.".into())]),
+        ],
+        empty_tools(),
+        mock_tts,
+        captured,
+    )
+    .await;
+
+    h.send_utterance(1, "primera pregunta").await;
+    h.wait_until("first sentence played and second held", |h| {
+        let captured = h.captured.lock().unwrap();
+        captured.iter().any(|s| s == "Primera.") && captured.iter().any(|s| s == "Segunda.")
+    })
+    .await
+    .unwrap();
+
+    h.events.barge_in_tx.send(0).ok();
+    gate.store(true, Ordering::SeqCst);
+
+    h.wait_until("audible assistant prefix committed", |h| {
+        h.messages().iter().any(|m| m["role"] == "assistant")
+    })
+    .await
+    .unwrap();
+
+    let assistants: Vec<_> = h
+        .messages()
+        .into_iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["content"], "Primera.");
+
+    let (_, history) = h.db.get_session_context(h.session_id, 20).await.unwrap();
+    let db_assistants: Vec<_> = history
+        .iter()
+        .filter(|(role, _)| role == "Assistant")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(db_assistants, vec!["Primera."]);
+
+    // The next prompt snapshots the session after the settled commit, so the
+    // model only sees what the user actually heard.
+    h.send_utterance(2, "segunda pregunta").await;
+    h.wait_until("second LLM request", |h| {
+        h.llm.requests.lock().unwrap().len() >= 2
+    })
+    .await
+    .unwrap();
+    let second_request = h.llm.requests.lock().unwrap()[1].clone();
+    let body = serde_json::to_string(&second_request).unwrap();
+    assert!(body.contains("Primera."), "audible text missing: {body}");
+    assert!(
+        !body.contains("Segunda."),
+        "interrupted sentence leaked into prompt: {body}"
+    );
+    assert!(
+        !body.contains("Tercera."),
+        "queued sentence leaked into prompt: {body}"
+    );
+
+    h.wait_until("second answer committed", |h| {
+        h.messages()
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"].as_str() == Some("Otra respuesta."))
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

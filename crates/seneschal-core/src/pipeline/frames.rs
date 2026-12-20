@@ -77,6 +77,9 @@ pub enum PipelineFrame {
     SentenceReady { utterance_id: u64, sentence: String },
 
     /// TTS playback of the last sentence for an utterance has finished.
+    ///
+    /// Kept for wire compatibility with legacy callers; the live history
+    /// contract uses [`PlaybackFeedback`] on a dedicated channel.
     PlaybackDone { utterance_id: u64 },
 
     /// System or background notification injected into the LLM as a system turn.
@@ -91,4 +94,17 @@ pub enum PipelineFrame {
 
     /// Text typed via TUI — treated as a user turn (no voice path).
     TextInput { text: String },
+}
+
+/// Feedback from the TTS actor to the LLM actor's session-history writer.
+///
+/// `SentencePlayed` is emitted only after local playback completed without
+/// cancellation. Remote and headless paths retain their historical
+/// "delivered" semantics because neither can prove acoustic playback.
+/// `TurnSettled` is emitted when the TTS actor finishes draining a turn,
+/// normally or through barge-in, and releases the LLM actor's history commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybackFeedback {
+    SentencePlayed { utterance_id: u64, sentence: String },
+    TurnSettled { utterance_id: u64 },
 }

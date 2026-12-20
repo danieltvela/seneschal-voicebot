@@ -683,18 +683,22 @@ impl StreamSession {
 
     /// Block until playback finishes (audio drained to the device) or `cancel`.
     ///
+    /// Returns `true` only when the stream drained naturally, `false` when it
+    /// was cancelled. The history writer uses this distinction so a sentence
+    /// interrupted while waiting cannot be recorded as fully spoken.
+    ///
     /// After the ring empties, the stream is kept alive for
     /// [`drain_after_empty`] so the device buffer flushes instead of truncating
     /// the final samples.
-    pub fn wait(&self) {
+    pub fn wait_outcome(&self) -> bool {
         if !self.has_device {
-            return;
+            return !self.cancel.load(Ordering::Relaxed);
         }
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap();
         loop {
             if st.cancelled || self.cancel.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             if playback_complete(&st) {
                 let drain = drain_after_empty();
@@ -702,13 +706,18 @@ impl StreamSession {
                     None => {
                         st.drain_started = Some(Instant::now());
                     }
-                    Some(t) if t.elapsed() >= drain => return,
+                    Some(t) if t.elapsed() >= drain => return true,
                     Some(_) => {}
                 }
             }
             let (st2, _) = cvar.wait_timeout(st, Duration::from_millis(20)).unwrap();
             st = st2;
         }
+    }
+
+    /// Block until playback finishes or is cancelled, discarding the outcome.
+    pub fn wait(&self) {
+        let _ = self.wait_outcome();
     }
 
     /// Returns `true` once the device callback has emitted its first sample.

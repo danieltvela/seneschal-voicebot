@@ -65,12 +65,18 @@ barra puede mostrar `LISTENING` mientras el asistente sigue hablando con el
 volumen atenuado; si el onset resulta ser ruido o un relleno neutro («mmm»), el
 volumen vuelve y la barra muestra `THINKING` o `SPEAKING` automáticamente.
 
-La respuesta del asistente aparece en el historial de la conversación según se
-genera, con un cursor `▌` mientras sigue recibiendo tokens. El historial es
-desplazable, así que puedes leer la respuesta completa durante la locución. Al
-terminar el turno el cursor desaparece; una tarea en segundo plano cierra su
-narración como un mensaje propio y el resultado llega después como un turno
-nuevo.
+La respuesta del asistente aparece en la pantalla según se genera, con un
+cursor `▌` mientras sigue recibiendo tokens. Al terminar el turno el cursor
+desaparece; una tarea en segundo plano cierra su narración como un mensaje
+propio y el resultado llega después como un turno nuevo.
+
+El historial conversacional que se envía al modelo es más estricto: solo
+incluye frases cuya reproducción local ha terminado. Si interrumpes con
+barge-in, la frase que estaba sonando se omite completa, junto con las frases
+pendientes; el asistente no cree que hayas oído texto que nunca llegó a sonar.
+La pantalla puede seguir mostrando la respuesta completa generada. La salida
+de voz remota y el modo sin altavoz no pueden confirmar reproducción acústica
+y conservan la semántica de audio entregado.
 
 ## Diagnóstico de audio
 

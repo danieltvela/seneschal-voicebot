@@ -5,7 +5,7 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
-use super::frames::{DispatchOrigin, PipelineFrame};
+use super::frames::{DispatchOrigin, PipelineFrame, PlaybackFeedback};
 use super::fsm::PipelineState;
 use super::state::PipelineEvents;
 use crate::llm::{LlmProvider, LlmSession, RequestOptions, StreamToken};
@@ -187,6 +187,108 @@ fn transcript_source(is_text_input: bool) -> Option<String> {
     Some(if is_text_input { "text" } else { "voice" }.to_string())
 }
 
+/// Wait for the TTS actor to settle `turn_id`, collecting only sentences whose
+/// playback completed before the turn ended (normally or through barge-in).
+/// Cancellations observed here belong to other queued turns and are preserved.
+async fn collect_spoken_until_settled(
+    playback_rx: &mut mpsc::UnboundedReceiver<PlaybackFeedback>,
+    cancel_rx: &mut broadcast::Receiver<u64>,
+    pending_cancels: &mut VecDeque<u64>,
+    turn_id: u64,
+) -> Vec<String> {
+    let mut spoken = Vec::new();
+    loop {
+        while let Ok(feedback) = playback_rx.try_recv() {
+            match feedback {
+                PlaybackFeedback::SentencePlayed {
+                    utterance_id,
+                    sentence,
+                } if utterance_id == turn_id => spoken.push(sentence),
+                PlaybackFeedback::TurnSettled { utterance_id } if utterance_id == turn_id => {
+                    return spoken;
+                }
+                _ => {}
+            }
+        }
+
+        tokio::select! {
+            feedback = playback_rx.recv() => match feedback {
+                Some(PlaybackFeedback::SentencePlayed { utterance_id, sentence })
+                    if utterance_id == turn_id => spoken.push(sentence),
+                Some(PlaybackFeedback::TurnSettled { utterance_id })
+                    if utterance_id == turn_id => return spoken,
+                Some(_) => {}
+                None => return spoken,
+            },
+            cancel = cancel_rx.recv() => {
+                if let Ok(id) = cancel
+                    && id != 0
+                    && id != turn_id
+                    && id != u64::MAX
+                {
+                    pending_cancels.push_back(id);
+                    while pending_cancels.len() > 64 {
+                        pending_cancels.pop_front();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Persist a completed turn after playback has settled.
+///
+/// The assistant row contains only sentences confirmed by TTS. Tool-call rows
+/// retain their protocol shape but intentionally carry `content: null`: their
+/// narration is represented once, in the assistant row, and only if spoken.
+async fn commit_turn_history(
+    db: &Database,
+    session_id: uuid::Uuid,
+    session: &Arc<Mutex<LlmSession>>,
+    spoken: Vec<String>,
+    exchanges: Vec<serde_json::Value>,
+    pending_user_original: Option<&str>,
+) {
+    let assistant = spoken.join(" ");
+    let reconcile = {
+        let mut s = session.lock().unwrap();
+        if !exchanges.is_empty() {
+            s.add_tool_exchange(exchanges.clone());
+        }
+        if !assistant.is_empty() {
+            s.add_assistant_turn(&assistant);
+        }
+        pending_user_original.and_then(|original| {
+            let new_content = s
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+                .and_then(|m| m["content"].as_str())
+                .map(str::to_string)?;
+            (new_content != original).then(|| (original.to_string(), new_content))
+        })
+    };
+
+    if !exchanges.is_empty()
+        && let Err(e) = db.save_tool_exchanges(session_id, &exchanges).await
+    {
+        warn!(target: "db", "Failed to save tool exchanges: {}", e);
+    }
+    if !assistant.is_empty()
+        && let Err(e) = db.save_message(session_id, "Assistant", &assistant).await
+    {
+        warn!(target: "db", "Failed to save assistant message: {}", e);
+    }
+    if let Some((original, new_text)) = reconcile
+        && let Err(e) = db
+            .update_user_message_content(session_id, &original, &new_text)
+            .await
+    {
+        warn!(target: "db", "Failed to reconcile user message on commit: {}", e);
+    }
+}
+
 /// LLM task: receives transcript frames, runs the LLM+tools pipeline, fires events.
 #[allow(clippy::too_many_arguments)]
 pub async fn llm_task(
@@ -196,6 +298,7 @@ pub async fn llm_task(
     sentences_tx: mpsc::Sender<PipelineFrame>,
     llm_tx: mpsc::Sender<PipelineFrame>,
     mut transcript_rx: mpsc::Receiver<PipelineFrame>,
+    mut playback_rx: mpsc::UnboundedReceiver<PlaybackFeedback>,
     t_llm_post_send: Arc<Mutex<Option<Instant>>>,
     llm_session: Arc<Mutex<LlmSession>>,
     llm_client: Arc<dyn LlmProvider>,
@@ -420,8 +523,9 @@ pub async fn llm_task(
                 .collect::<Vec<_>>()
         );
         let mut messages = llm_session.lock().unwrap().all_messages_api();
-        let base_msg_len = messages.len();
         let mut final_response = String::new();
+        // Sanitized tool-call exchanges committed only after playback settles.
+        let mut history_exchanges: Vec<serde_json::Value> = Vec::new();
         // Every content token streamed during this turn, across tool iterations.
         // The UI shows one assistant row per turn, so its `done` frame must
         // carry the whole text, not just the last iteration.
@@ -608,26 +712,10 @@ pub async fn llm_task(
                 }
 
                 if cancelled {
-                    if !llm_text.is_empty() {
-                        let db_c = db.clone();
-                        let resp_c = llm_text.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) =
-                                db_c.save_message(session_id, "Assistant", &resp_c).await
-                            {
-                                warn!(target: "db", "Failed to save partial assistant message: {}", e);
-                            }
-                        });
-                        llm_session.lock().unwrap().add_assistant_turn(&llm_text);
-                        info!(
-                            target: "pipeline",
-                            "[pipe={}] Cancelled — partial response saved: {} chars",
-                            pipeline_id, llm_text.len()
-                        );
-                    }
-                    // The user interrupted: whatever was streamed so far is a
-                    // complete assistant row for the UI, not a pending turn
-                    // that would merge into the next answer.
+                    // Streaming was interrupted before the TTS frame closed
+                    // this turn. Do not persist `llm_text`: the playback
+                    // feedback collector below records only sentences that
+                    // completed before the barge-in.
                     close_turn_ui(
                         &mut ui_closed,
                         tui_tx.as_ref(),
@@ -742,9 +830,13 @@ pub async fn llm_task(
                             // to preserve the call pattern without the
                             // contamination.
                             let persisted_args = abbreviate_tool_args(&args, 120);
+                            // The ack is added later as an Assistant row only if
+                            // the TTS confirms it was actually spoken. Keeping
+                            // tool-call content null prevents the unspoken ack
+                            // from leaking back through ToolExchanges.
                             let tool_call_msg = serde_json::json!({
                                 "role": "assistant",
-                                "content": ack_text.clone(),
+                                "content": serde_json::Value::Null,
                                 "tool_calls": [{
                                     "id": tc_id,
                                     "type": "function",
@@ -756,27 +848,7 @@ pub async fn llm_task(
                                 "tool_call_id": tc_id,
                                 "content": placeholder
                             });
-                            let exchanges = vec![tool_call_msg, tool_result_msg];
-                            {
-                                let mut s = llm_session.lock().unwrap();
-                                s.add_tool_exchange(exchanges.clone());
-                            }
-                            {
-                                let db_c = db.clone();
-                                let ex = exchanges.clone();
-                                let ack_db = ack_text.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = db_c.save_tool_exchanges(session_id, &ex).await
-                                    {
-                                        warn!(target: "db", "Failed to save tool_call exchange: {}", e);
-                                    }
-                                    if let Err(e) =
-                                        db_c.save_message(session_id, "Assistant", &ack_db).await
-                                    {
-                                        warn!(target: "db", "Failed to save bg ack message: {}", e);
-                                    }
-                                });
-                            }
+                            history_exchanges.extend([tool_call_msg, tool_result_msg]);
                             turn_commit_counter.fetch_add(1, Ordering::SeqCst);
 
                             // Track subtask + notify main loop (stops filler, updates TUI).
@@ -807,6 +879,8 @@ pub async fn llm_task(
                             // this narration row now so it cannot be merged
                             // with the future answer. Include tokens from
                             // earlier foreground iterations when present.
+                            // Session/DB persistence is deferred until playback
+                            // settles below.
                             let ui_text = if had_narration {
                                 turn_text.clone()
                             } else {
@@ -947,6 +1021,23 @@ pub async fn llm_task(
                             "tool_call_id": tool_call_id,
                             "content": result
                         }));
+                        // Persist the protocol exchange without the generated
+                        // narration; spoken text is committed once as the
+                        // Assistant row after TTS settlement.
+                        history_exchanges.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": serde_json::Value::Null,
+                            "tool_calls": [{
+                                "id": tool_call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            }]
+                        }));
+                        history_exchanges.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": result
+                        }));
 
                         if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
                             cancelled = true;
@@ -966,61 +1057,10 @@ pub async fn llm_task(
 
             info!(
                 target: "pipeline",
-                "[pipe={}] Assistant: {}",
-                pipeline_id, final_response
+                "[pipe={}] Assistant generated ({} chars); awaiting playback before history commit",
+                pipeline_id, final_response.len()
             );
-
-            {
-                let db_c = db.clone();
-                let resp_c = final_response.clone();
-                let tool_exchanges_c = messages[base_msg_len..].to_vec();
-                tokio::spawn(async move {
-                    if !tool_exchanges_c.is_empty()
-                        && let Err(e) = db_c
-                            .save_tool_exchanges(session_id, &tool_exchanges_c)
-                            .await
-                    {
-                        warn!(target: "db", "Failed to save tool exchanges: {}", e);
-                    }
-                    if let Err(e) = db_c.save_message(session_id, "Assistant", &resp_c).await {
-                        warn!(target: "db", "Failed to save assistant message: {}", e);
-                    }
-                });
-            }
-            {
-                let mut s = llm_session.lock().unwrap();
-                let tool_exchanges = messages[base_msg_len..].to_vec();
-                if !tool_exchanges.is_empty() {
-                    s.add_tool_exchange(tool_exchanges);
-                }
-                // Reconcile SQLite user row if a pending user turn was extended by barge-in.
-                if let Some(original) = pending_user_original.as_deref() {
-                    let new_content = s
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m["role"].as_str() == Some("user"))
-                        .and_then(|m| m["content"].as_str())
-                        .map(str::to_string);
-                    if let Some(new_text) = new_content
-                        && new_text != original
-                    {
-                        let db_c = db.clone();
-                        let original_c = original.to_string();
-                        tokio::spawn(async move {
-                            if let Err(e) = db_c
-                                .update_user_message_content(session_id, &original_c, &new_text)
-                                .await
-                            {
-                                warn!(target: "db", "Failed to reconcile user message on commit: {}", e);
-                            }
-                        });
-                    }
-                }
-                s.add_assistant_turn(&final_response);
-            }
             committed = true;
-            pending_user_original = None;
         }
 
         // Every turn closes its assistant row exactly once. Paths that already
@@ -1035,18 +1075,36 @@ pub async fn llm_task(
             &turn_text,
         );
 
-        // Cancelled path (above, ~lines 264–282) intentionally does not
-        // reconcile the SQLite user row: the next user transcript will
-        // either append (in-memory only) or start a new turn, and the
-        // final reconcile fires on the next successful assistant-commit.
-
+        // The TTS actor owns the truth about what was heard. Wait until it
+        // settles this turn (normal end or barge-in), then persist only the
+        // sentences it confirmed. This barrier also guarantees the next LLM
+        // request sees the previous turn's exact audible history.
+        let spoken = collect_spoken_until_settled(
+            &mut playback_rx,
+            &mut cancel_rx,
+            &mut pending_cancels,
+            pipeline_id,
+        )
+        .await;
+        if !spoken.is_empty() || !history_exchanges.is_empty() {
+            commit_turn_history(
+                &db,
+                session_id,
+                &llm_session,
+                spoken,
+                history_exchanges,
+                pending_user_original.as_deref(),
+            )
+            .await;
+        }
         if !committed && cancelled {
             info!(
                 target: "pipeline",
-                "[pipe={}] Cancelled — user message kept in session",
+                "[pipe={}] Cancelled — only sentences completed before interruption were kept",
                 pipeline_id
             );
         }
+        pending_user_original = None;
 
         // Preserve cancellations that belong to turns still queued behind this
         // one instead of draining them.
@@ -1193,6 +1251,8 @@ mod tests {
         let (sentences_tx, _sentences_rx) = mpsc::channel(16);
         let (llm_tx, _llm_rx) = mpsc::channel(16);
         let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let (playback_tx, playback_rx) = mpsc::unbounded_channel();
+        drop(playback_tx);
         let control = ControlBroadcast::new(64);
         let mut control_rx = control.subscribe();
         let events = Arc::new(PipelineEvents::new());
@@ -1205,6 +1265,7 @@ mod tests {
             sentences_tx,
             llm_tx,
             transcript_rx,
+            playback_rx,
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(LlmSession::new("test"))),
             Arc::new(SingleTokenLlm),

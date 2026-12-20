@@ -8,7 +8,7 @@ use tracing::error;
 use super::fsm::PipelineState;
 use super::state::PipelineEvents;
 use crate::audio::output::AudioOutput;
-use crate::pipeline::frames::PipelineFrame;
+use crate::pipeline::frames::{PipelineFrame, PlaybackFeedback};
 use crate::tts::TtsEngine;
 use seneschal_common::TtsAudioPacket;
 use seneschal_common::tui_events::{TuiEvent, TuiEventTx};
@@ -53,10 +53,16 @@ pub async fn tts_task(
     // When Some(sender) is installed (remote client connected), TTS is routed there
     // instead of the local speaker. Always present so core does not need a `remote` feature.
     remote_tts_tx: RemoteTtsTx,
+    // Confirms completed sentences and turn settlement to the LLM history writer.
+    feedback_tx: mpsc::UnboundedSender<PlaybackFeedback>,
 ) {
     let mut cancel_rx = events.barge_in_tx.subscribe();
     let mut first_sentence = true;
     let mut last_utterance_id: Option<u64> = None;
+    // Turn currently owned by playback (last SentenceReady accepted),
+    // independent of the FSM so a wildcard barge-in settles the right turn
+    // even if the controller already returned the state to Idle.
+    let mut active_turn: Option<u64> = None;
     // Frames preserved from a cancelled turn's queue (newer turns must still
     // play). They are processed before reading the channel again.
     let mut deferred_frames: VecDeque<PipelineFrame> = VecDeque::new();
@@ -105,6 +111,8 @@ pub async fn tts_task(
                 &tui_tx,
                 &announcement_window,
                 cancel_id,
+                &mut active_turn,
+                Some(&feedback_tx),
             )
             .await;
             continue;
@@ -146,6 +154,8 @@ pub async fn tts_task(
                         &tui_tx,
                         &announcement_window,
                         cancel_id,
+                        &mut active_turn,
+                        Some(&feedback_tx),
                     ).await;
                     continue;
                 }
@@ -158,6 +168,7 @@ pub async fn tts_task(
                 sentence,
                 utterance_id,
             }) => {
+                active_turn = Some(utterance_id);
                 if tts_muted.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -203,6 +214,7 @@ pub async fn tts_task(
                     SentenceOutcome::Completed { first_sample_at } => *first_sample_at,
                     _ => None,
                 };
+                let sentence_completed = matches!(&outcome, SentenceOutcome::Completed { .. });
 
                 if let SentenceOutcome::Error(e) = &outcome {
                     error!(target: "tts", "TTS synthesis error: {}", e);
@@ -226,6 +238,8 @@ pub async fn tts_task(
                         &tui_tx,
                         &announcement_window,
                         Some(cancel_id),
+                        &mut active_turn,
+                        Some(&feedback_tx),
                     )
                     .await;
                     continue;
@@ -249,9 +263,20 @@ pub async fn tts_task(
                     }
                 }
 
+                if sentence_completed {
+                    let _ = feedback_tx.send(PlaybackFeedback::SentencePlayed {
+                        utterance_id,
+                        sentence,
+                    });
+                }
+
                 announcement_window.lock().unwrap().finish_playback();
             }
-            Some(PipelineFrame::LLMResponseDone { end_of_turn, .. }) => {
+            Some(PipelineFrame::LLMResponseDone {
+                utterance_id,
+                end_of_turn,
+                ..
+            }) => {
                 // Frames are FIFO and playback is serialised in this loop, so an
                 // end-of-turn frame is always observed after every `SentenceReady`
                 // for that turn has finished playing. Only a real end-of-turn may
@@ -261,6 +286,10 @@ pub async fn tts_task(
                 if end_of_turn {
                     try_set_idle(&pipeline_state_tx, &tui_tx, &announcement_window);
                     first_sentence = true;
+                    let _ = feedback_tx.send(PlaybackFeedback::TurnSettled { utterance_id });
+                    if active_turn == Some(utterance_id) {
+                        active_turn = None;
+                    }
                 }
             }
             Some(_) => continue,
@@ -432,7 +461,13 @@ async fn exec_sentence(
 
     let first_sample_at = session.first_sample_at();
     session.finish();
-    crate::tts::blocking(|| session.wait());
+    let drained = crate::tts::blocking(|| session.wait_outcome());
+    if !drained || args.cancel.load(Ordering::Relaxed) {
+        // The stream may have been cancelled while `wait_outcome` was already
+        // blocked inside the playback layer. Never report this sentence as
+        // fully spoken: the history writer must omit it.
+        return SentenceOutcome::Cancelled(args.utterance_id);
+    }
     SentenceOutcome::Completed { first_sample_at }
 }
 
@@ -500,6 +535,12 @@ fn should_apply_cancel(
     if id == 0 {
         return true;
     }
+    // Broadcast when an onset found no active turn. It must never be applied
+    // to a turn that starts afterwards, even if this actor observes it while
+    // the FSM is only `Listening`.
+    if id == u64::MAX {
+        return false;
+    }
     match *pipeline_state_tx.borrow() {
         PipelineState::Thinking { utterance_id } | PipelineState::Speaking { utterance_id } => {
             utterance_id == id
@@ -545,6 +586,8 @@ async fn handle_barge_in(
     tui_tx: &Option<TuiEventTx>,
     announcement_window: &Arc<Mutex<crate::pipeline::announcement_window::AnnouncementWindow>>,
     cancel_id: Option<u64>,
+    active_turn: &mut Option<u64>,
+    feedback_tx: Option<&mpsc::UnboundedSender<PlaybackFeedback>>,
 ) {
     // The speech-event path may already have requested cancellation directly
     // (`AudioEvents` sets the flag so a producer blocked inside
@@ -605,7 +648,23 @@ async fn handle_barge_in(
     *first_sentence = true;
     play_cancel.store(false, Ordering::SeqCst);
 
+    // Resolve the interrupted turn before `try_set_idle_for` discards the active
+    // state. The LLM actor waits for this settlement before writing history, so
+    // no audio from this turn can be committed after a newer prompt starts.
+    let settled_turn = match cancel_id {
+        Some(id) if id != 0 && id != u64::MAX => Some(id),
+        Some(0) => active_turn.or_else(|| pipeline_state_tx.borrow().utterance_id()),
+        _ => None,
+    };
     try_set_idle_for(pipeline_state_tx, tui_tx, announcement_window, cancel_id);
+    if let Some(utterance_id) = settled_turn {
+        if let Some(feedback_tx) = feedback_tx {
+            let _ = feedback_tx.send(PlaybackFeedback::TurnSettled { utterance_id });
+        }
+        if *active_turn == Some(utterance_id) {
+            *active_turn = None;
+        }
+    }
 }
 
 /// Return to Idle only when this barge-in still refers to the active turn.
@@ -667,6 +726,12 @@ mod state_tests {
         Arc<Mutex<AnnouncementWindow>>,
     );
 
+    fn dummy_feedback() -> mpsc::UnboundedSender<PlaybackFeedback> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        tx
+    }
+
     /// Spawn a `tts_task` on a null audio output but with the `has_audio_device`
     /// gate enabled, so the FSM actually exercises `Speaking` (the real device
     /// check is irrelevant for state-machine coverage).
@@ -693,6 +758,7 @@ mod state_tests {
             None,
             Arc::clone(&announcement_window),
             Arc::new(tokio::sync::Mutex::new(None)),
+            dummy_feedback(),
         ));
         (tx, state_rx, handle, announcement_window)
     }
@@ -890,6 +956,7 @@ mod state_tests {
             None,
             Arc::clone(&announcement_window),
             Arc::new(tokio::sync::Mutex::new(None)),
+            dummy_feedback(),
         ));
 
         tx.send(PipelineFrame::SentenceReady {
@@ -942,15 +1009,59 @@ mod state_tests {
     #[test]
     fn should_apply_cancel_keeps_cleanup_while_listening() {
         let (tx, _rx) = watch::channel(PipelineState::Listening { utterance_id: 9 });
+        let listening = Arc::new(tx);
         assert!(
-            should_apply_cancel(Some(1), &Arc::new(tx)),
+            should_apply_cancel(Some(1), &listening),
             "a listening state does not prove the broadcast is stale"
+        );
+        assert!(
+            !should_apply_cancel(Some(u64::MAX), &listening),
+            "a no-active-turn onset must never cancel a turn that starts later"
         );
 
         let (tx, _rx) = watch::channel(PipelineState::Thinking { utterance_id: 2 });
         let tx = Arc::new(tx);
         assert!(should_apply_cancel(Some(2), &tx));
         assert!(!should_apply_cancel(Some(1), &tx));
+        assert!(!should_apply_cancel(Some(u64::MAX), &tx));
+    }
+
+    #[tokio::test]
+    async fn wildcard_barge_in_settles_tracked_turn_even_after_fsm_idles() {
+        let events = Arc::new(PipelineEvents::new());
+        let mut cancel_rx = events.barge_in_tx.subscribe();
+        let (frame_tx, mut frame_rx) = mpsc::channel::<PipelineFrame>(16);
+        drop(frame_tx);
+        let (state_tx, _state_rx) = watch::channel(PipelineState::Idle);
+        let aw = Arc::new(Mutex::new(AnnouncementWindow::new()));
+        let play_cancel = Arc::new(AtomicBool::new(false));
+        let mut first_sentence = true;
+        let mut deferred = VecDeque::new();
+        let mut deferred_cancels = VecDeque::new();
+        let mut active_turn = Some(42);
+        let (feedback_tx, mut feedback_rx) = mpsc::unbounded_channel();
+
+        handle_barge_in(
+            &play_cancel,
+            &Arc::new(state_tx),
+            &mut frame_rx,
+            &mut deferred,
+            &mut deferred_cancels,
+            &mut cancel_rx,
+            &mut first_sentence,
+            &None,
+            &aw,
+            Some(0),
+            &mut active_turn,
+            Some(&feedback_tx),
+        )
+        .await;
+
+        assert_eq!(
+            feedback_rx.try_recv().unwrap(),
+            PlaybackFeedback::TurnSettled { utterance_id: 42 }
+        );
+        assert_eq!(active_turn, None, "settled turn must be cleared");
     }
 
     #[tokio::test]
@@ -990,6 +1101,8 @@ mod state_tests {
             &None,
             &aw,
             Some(1),
+            &mut None,
+            None,
         )
         .await;
 
@@ -1034,6 +1147,8 @@ mod state_tests {
             &None,
             &aw,
             Some(1),
+            &mut None,
+            None,
         )
         .await;
 
@@ -1115,6 +1230,7 @@ mod state_tests {
         let (tx, rx) = mpsc::channel::<PipelineFrame>(16);
         let (mock, captured, gate) = MockTts::gated();
         let announcement_window = Arc::new(Mutex::new(AnnouncementWindow::new()));
+        let (feedback_tx, mut feedback_rx) = mpsc::unbounded_channel::<PlaybackFeedback>();
 
         let handle = tokio::spawn(tts_task(
             Arc::clone(&events),
@@ -1130,6 +1246,7 @@ mod state_tests {
             None,
             Arc::clone(&announcement_window),
             Arc::new(tokio::sync::Mutex::new(None)),
+            feedback_tx,
         ));
 
         send(
@@ -1170,6 +1287,33 @@ mod state_tests {
             *captured.lock().unwrap(),
             vec!["Primera.".to_string()],
             "the queued second sentence must be dropped on barge-in"
+        );
+
+        let feedback = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut events = Vec::new();
+            loop {
+                match feedback_rx.recv().await {
+                    Some(event @ PlaybackFeedback::TurnSettled { .. }) => {
+                        events.push(event);
+                        break;
+                    }
+                    Some(event) => events.push(event),
+                    None => break,
+                }
+            }
+            events
+        })
+        .await
+        .expect("cancelled turn must settle playback feedback");
+        assert!(
+            feedback
+                .iter()
+                .all(|event| !matches!(event, PlaybackFeedback::SentencePlayed { .. })),
+            "an interrupted synthesis must never confirm the sentence: {feedback:?}"
+        );
+        assert_eq!(
+            feedback,
+            vec![PlaybackFeedback::TurnSettled { utterance_id: 1 }]
         );
 
         handle.abort();

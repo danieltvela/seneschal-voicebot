@@ -178,8 +178,18 @@ The new pipeline keeps the proven `llm_task` actor, which already provides:
 - `LlmSession` mutation and SQLite persistence;
 - streaming SSE and TUI/Control token events;
 - foreground and background tool calls;
-- partial-assistant persistence on barge-in;
+- playback-confirmed assistant history (only fully played sentences);
 - proactive agent results and filler control.
+
+`tts_task` reports `SentencePlayed` and `TurnSettled` over a dedicated
+`PlaybackFeedback` channel. `llm_task` keeps generated text out of
+`LlmSession` until the turn settles, then writes one Assistant row containing
+only confirmed sentences. On barge-in the interrupted sentence and all queued
+or still-split text are omitted; the next LLM request waits for that commit, so
+the model never sees text the user did not hear. Tool-call exchanges preserve
+their protocol structure with null narration content, and the spoken narration
+is represented once in the Assistant row. Remote and headless outputs retain
+delivery-based confirmation because they have no playback acknowledgement.
 
 This is the safest way to preserve tools and session history while the
 orchestration is replaced. A later, separate task may extract the tool loop
@@ -192,6 +202,9 @@ into a reusable per-turn function; it is not required for this refactor.
 - receives `SentenceReady` / `LLMResponseDone` frames;
 - synthesises and plays one sentence at a time, streaming PCM;
 - owns `PipelineState::Speaking` and `Idle`;
+- confirms local playback in `StreamSession::wait_outcome`, rejecting a
+  sentence if cancellation raced with draining;
+- emits `PlaybackFeedback::SentencePlayed` and `TurnSettled`;
 - cancels playback and drains queued sentences on barge-in;
 - updates the announcement window's audio accounting.
 

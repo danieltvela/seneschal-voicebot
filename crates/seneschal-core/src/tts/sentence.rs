@@ -30,10 +30,27 @@ impl SentenceSplitter {
         }
     }
 
-    /// Push a new token. Returns a complete sentence if one is ready.
+    /// Push a new token. Returns the next complete sentence, if one is ready.
     pub fn push(&mut self, token: &str) -> Option<String> {
         self.buffer.push_str(token);
+        self.next_ready()
+    }
 
+    /// Push a token and drain every complete sentence it made available.
+    ///
+    /// A single SSE delta may contain more than one sentence; returning only
+    /// the first would leave the rest buffered until the final flush and merge
+    /// them into one TTS utterance (and one history unit).
+    pub fn push_all(&mut self, token: &str) -> Vec<String> {
+        self.buffer.push_str(token);
+        let mut sentences = Vec::new();
+        while let Some(sentence) = self.next_ready() {
+            sentences.push(sentence);
+        }
+        sentences
+    }
+
+    fn next_ready(&mut self) -> Option<String> {
         let re = sentence_end_re();
         if let Some(m) = re.find(&self.buffer) {
             let end = m.end();
@@ -151,5 +168,16 @@ mod tests {
         let long_text = "Esta es una respuesta muy larga que no tiene ninguna coma ni punto y sigue y sigue sin parar hasta que sea muy larga y aún no termina";
         assert!(s.push(long_text).is_none());
         assert_eq!(s.flush().as_deref(), Some(long_text));
+    }
+
+    #[test]
+    fn push_all_drains_every_sentence_in_one_token() {
+        let mut s = SentenceSplitter::new();
+        assert_eq!(
+            s.push_all("Primera. Segunda? Tercera"),
+            vec!["Primera.", "Segunda?"]
+        );
+        assert!(s.push_all(" parte.").is_empty());
+        assert_eq!(s.flush().as_deref(), Some("Tercera parte."));
     }
 }

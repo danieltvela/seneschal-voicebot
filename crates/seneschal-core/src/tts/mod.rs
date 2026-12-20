@@ -286,6 +286,9 @@ pub mod mock_tts {
         /// multi-thread runtime to hold synthesis open while a barge-in is
         /// delivered.
         gate: Option<Arc<AtomicBool>>,
+        /// With a gate installed, allow this many initial sentences through
+        /// without blocking. `None` blocks from the first synthesis.
+        first_unblocked: Option<usize>,
     }
 
     impl MockTts {
@@ -297,6 +300,7 @@ pub mod mock_tts {
                 Self {
                     captured: Arc::clone(&cap),
                     gate: None,
+                    first_unblocked: None,
                 },
                 cap,
             )
@@ -311,6 +315,26 @@ pub mod mock_tts {
                 Self {
                     captured: Arc::clone(&cap),
                     gate: Some(Arc::clone(&gate)),
+                    first_unblocked: None,
+                },
+                cap,
+                gate,
+            )
+        }
+
+        /// Like [`MockTts::gated`], but the first `first_unblocked` sentences
+        /// synthesize and complete normally; later ones are held until the gate
+        /// opens. Lets a test complete sentence 1 before interrupting sentence 2.
+        pub fn gated_after(
+            first_unblocked: usize,
+        ) -> (Self, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+            let cap = Arc::new(Mutex::new(Vec::new()));
+            let gate = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    captured: Arc::clone(&cap),
+                    gate: Some(Arc::clone(&gate)),
+                    first_unblocked: Some(first_unblocked),
                 },
                 cap,
                 gate,
@@ -318,8 +342,14 @@ pub mod mock_tts {
         }
 
         pub fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>> {
-            self.captured.lock().unwrap().push(text.to_string());
-            if let Some(gate) = &self.gate {
+            let count = {
+                let mut captured = self.captured.lock().unwrap();
+                captured.push(text.to_string());
+                captured.len()
+            };
+            if let Some(gate) = &self.gate
+                && self.first_unblocked.is_none_or(|allowed| count > allowed)
+            {
                 while !gate.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }

@@ -109,6 +109,8 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
     let (sentences_tx, sentences_rx) = mpsc::channel::<PipelineFrame>(64);
     let (llm_tx, llm_rx) = mpsc::channel::<PipelineFrame>(256);
     let (transcript_tx, transcript_rx) = mpsc::channel::<PipelineFrame>(16);
+    let (playback_feedback_tx, playback_feedback_rx) =
+        mpsc::unbounded_channel::<seneschal_core::pipeline::PlaybackFeedback>();
     let (voice_tx, voice_rx) = mpsc::channel::<VoiceInput>(64);
 
     let tts_has_device = deps.audio_output.has_device();
@@ -142,6 +144,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
                 sentences,
                 llm_out,
                 transcript_rx,
+                playback_feedback_rx,
                 t_llm_post_send,
                 session,
                 client,
@@ -183,6 +186,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
         let announcement = Arc::clone(&deps.announcement_window);
         let remote = Arc::clone(&deps.remote_tts_tx);
         let sample_rate = deps.tts_sample_rate;
+        let feedback_tx = playback_feedback_tx;
         tokio::spawn(async move {
             tts_task(
                 events,
@@ -198,6 +202,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
                 tui_for_tts,
                 announcement,
                 remote,
+                feedback_tx,
             )
             .await;
         });

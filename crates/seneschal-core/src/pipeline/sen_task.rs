@@ -98,7 +98,7 @@ pub async fn sen_task(
                         info!(target: "performance", "[+{}ms] first token → sentence splitter", ms);
                     }
                 }
-                if let Some(sentence) = splitter.push(&token) {
+                for sentence in splitter.push_all(&token) {
                     if !first_sentence_logged {
                         first_sentence_logged = true;
                         if let Some(t0) = t_vad_end.lock().unwrap().as_ref() {
