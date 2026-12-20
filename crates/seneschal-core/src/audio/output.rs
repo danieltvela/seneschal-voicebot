@@ -57,6 +57,8 @@ struct AudioOutputState {
     active_streams: AtomicUsize,
     /// Master playback volume as f32 bits (issue #33).
     volume: Arc<AtomicU32>,
+    /// Attenuate current playback while the user speaks (adaptive ducking).
+    duck: Arc<AtomicBool>,
     /// Signalled whenever `active_streams` drops, so waiters can proceed.
     idle: Condvar,
     idle_lock: Mutex<()>,
@@ -152,6 +154,7 @@ impl AudioOutput {
                 }),
                 active_streams: AtomicUsize::new(0),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+                duck: Arc::new(AtomicBool::new(false)),
                 idle: Condvar::new(),
                 idle_lock: Mutex::new(()),
             }),
@@ -349,6 +352,7 @@ impl AudioOutput {
                 }),
                 active_streams: AtomicUsize::new(0),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+                duck: Arc::new(AtomicBool::new(false)),
                 idle: Condvar::new(),
                 idle_lock: Mutex::new(()),
             }),
@@ -372,6 +376,17 @@ impl AudioOutput {
 
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.state.volume.load(Ordering::SeqCst))
+    }
+
+    /// Shared flag read by active output callbacks. When set, current
+    /// playback is attenuated immediately without cancelling or dropping it.
+    pub fn duck_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.duck)
+    }
+
+    /// Enable/disable real-time ducking of active playback.
+    pub fn set_duck(&self, duck: bool) {
+        self.state.duck.store(duck, Ordering::SeqCst);
     }
 
     /// Resample mono `samples` from `source_rate` to `target_rate`, then
@@ -491,6 +506,8 @@ pub struct StreamSession {
     cancel: Arc<AtomicBool>,
     /// Shared master volume snapshot handle (issue #33).
     volume: Arc<AtomicU32>,
+    /// Shared ducking flag controlled by the voice controller.
+    duck: Arc<AtomicBool>,
     fill_thread: Option<std::thread::JoinHandle<()>>,
     /// Kept alive so CPAL keeps calling the callback until the session drops.
     _stream: Option<cpal::Stream>,
@@ -524,6 +541,7 @@ impl StreamSession {
         let finished = Arc::new(AtomicBool::new(false));
         let fill_gen = Arc::new(Mutex::new(BlockResampler::new(source_rate, snapshot.rate)));
         let volume = Arc::clone(&output.volume);
+        let duck = Arc::clone(&output.duck);
 
         let mut session = StreamSession {
             source_rate,
@@ -533,6 +551,7 @@ impl StreamSession {
             finished,
             cancel,
             volume,
+            duck,
             fill_thread: None,
             _stream: None,
             snapshot,
@@ -568,6 +587,7 @@ impl StreamSession {
         let config = snapshot.config.clone();
         let cb_shared = Arc::clone(&shared);
         let cb_cancel = Arc::clone(&session.cancel);
+        let cb_duck = Arc::clone(&session.duck);
 
         macro_rules! build {
             ($t:ty) => {
@@ -576,6 +596,7 @@ impl StreamSession {
                     &config,
                     Arc::clone(&cb_shared),
                     Arc::clone(&cb_cancel),
+                    Arc::clone(&cb_duck),
                 )?
             };
         }
@@ -882,15 +903,24 @@ fn interleave(mono: &[f32], channels: u16) -> Vec<f32> {
 
 /// Callback body: pop samples into `data`, mark start, wake the producer.
 /// Returns the number of samples written.
-fn drain_callback<T>(shared: &Arc<(Mutex<PlaybackState>, Condvar)>, data: &mut [T]) -> usize
+fn drain_callback<T>(
+    shared: &Arc<(Mutex<PlaybackState>, Condvar)>,
+    data: &mut [T],
+    duck: &AtomicBool,
+) -> usize
 where
     T: Sample + FromSample<f32>,
 {
     let (lock, cvar) = &**shared;
     let mut st = lock.lock().unwrap();
     let n = data.len().min(st.ring.len());
+    let gain = if duck.load(Ordering::Relaxed) {
+        0.2f32
+    } else {
+        1.0f32
+    };
     for (dst, src) in data.iter_mut().take(n).zip(st.ring.drain(..n)) {
-        *dst = T::from_sample(src);
+        *dst = T::from_sample(src * gain);
     }
     // CPAL does NOT zero the render buffer on CoreAudio — the buffer memory is
     // reused between callbacks, so frames past the ring repeat the previous
@@ -914,6 +944,7 @@ fn build_output_stream<T>(
     config: &StreamConfig,
     shared: Arc<(Mutex<PlaybackState>, Condvar)>,
     cancel: Arc<AtomicBool>,
+    duck: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -929,7 +960,7 @@ where
                     cancel_playback(&shared);
                     return;
                 }
-                drain_callback(&shared, data);
+                drain_callback(&shared, data, &duck);
             },
             crate::audio::log_stream_error,
             None,
@@ -1077,7 +1108,8 @@ mod tests {
         // Pre-fill with a sentinel: frames past the ring must be silenced,
         // never left carrying stale audio (CoreAudio reuses the buffer).
         let mut out = [9.9f32; 8];
-        let n = drain_callback(&shared, &mut out);
+        let duck = AtomicBool::new(false);
+        let n = drain_callback(&shared, &mut out, &duck);
         assert_eq!(n, 3);
         assert_eq!(&out[..3], &[0.25, 0.5, 0.75]);
         assert!(out[3..].iter().all(|s| *s == 0.0));
@@ -1086,12 +1118,25 @@ mod tests {
         assert!(first_sample.is_some());
         assert!(shared.0.lock().unwrap().ring.is_empty());
         let mut later = [0.0f32; 8];
-        assert_eq!(drain_callback(&shared, &mut later), 0);
+        assert_eq!(drain_callback(&shared, &mut later, &duck), 0);
         assert_eq!(
             shared.0.lock().unwrap().first_sample_at,
             first_sample,
             "later callbacks must not move the first-audio timestamp"
         );
+    }
+
+    #[test]
+    fn ducking_attenuates_already_buffered_playback() {
+        let shared = Arc::new((Mutex::new(state()), Condvar::new()));
+        shared.0.lock().unwrap().ring.extend([1.0f32, 0.5, -0.5]);
+        let duck = AtomicBool::new(true);
+        let mut out = [0.0f32; 4];
+        assert_eq!(drain_callback(&shared, &mut out, &duck), 3);
+        let attenuated = 0.2f32;
+        assert!((out[0] - 1.0 * attenuated).abs() < 1e-6);
+        assert!((out[1] - 0.5 * attenuated).abs() < 1e-6);
+        assert!((out[2] + 0.5 * attenuated).abs() < 1e-6);
     }
 
     #[test]

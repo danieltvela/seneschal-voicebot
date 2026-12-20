@@ -21,17 +21,16 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::backchannel::BackchannelPlayer;
 use super::eot::{TurnEotScorer, from_config as load_eot_scorer};
 use super::policy::{
     PendingTurn, TurnAction, TurnFinalTiming, TurnPolicy, TurnPolicyConfig, TurnProfile,
-    is_backchannel,
+    is_listener_filler,
 };
 use crate::config::Config;
 use seneschal_common::settings::HotSettings;
@@ -89,9 +88,8 @@ pub struct VoiceControllerDeps {
     pub no_speech_gate: NoSpeechGate,
     pub identity_analyzer: Option<Arc<Mutex<IdentityAnalyzer>>>,
     pub filler_controller: Option<Arc<FillerController>>,
-    /// Short listener signals ("Mmm.", "¿Quieres continuar?"). `None` in tests
-    /// and headless harnesses that do not exercise audio playback.
-    pub backchannel: Option<Arc<BackchannelPlayer>>,
+    /// Real-time ducking flag read by the output callbacks.
+    pub playback_duck: Arc<AtomicBool>,
     pub config: Config,
     pub hot_settings: Arc<Mutex<HotSettings>>,
     pub t_vad_end: Arc<Mutex<Option<Instant>>>,
@@ -152,6 +150,8 @@ pub struct VoiceController {
     utterance_audio: BTreeMap<u64, Arc<Vec<f32>>>,
     /// Acoustic close timestamp for every closed utterance.
     utterance_closed_at: BTreeMap<u64, Instant>,
+    /// Estimated last-spoken-sample instant for every closed utterance.
+    utterance_speech_end_at: BTreeMap<u64, Instant>,
     /// In-flight early EOT scan, started at the acoustic close.
     eot_tasks: BTreeMap<u64, JoinHandle<Option<f32>>>,
     /// In-flight speaker verification started after an accepted final is
@@ -175,26 +175,11 @@ pub struct VoiceController {
     turn_deadline: Option<Instant>,
     /// Optional audio EOT scorer (Smart Turn). `None` = timing-only fallback.
     eot_scorer: Option<Arc<dyn TurnEotScorer>>,
-    /// Short listener signals during a hold.
-    backchannel: Option<Arc<BackchannelPlayer>>,
-    /// Next soft listener signal, if the turn is held long enough.
-    backchannel_deadline: Option<Instant>,
-    backchannel_sent: bool,
-    /// Re-engage phrase already played for the current hold.
-    reengaged: bool,
-    /// Adaptive interruption waiting for its transcript/timeout.
-    pending_interruption: Option<u64>,
-    interruption_deadline: Option<Instant>,
-    /// The adaptive timer already cancelled the assistant; a late backchannel
-    /// transcript must not become a new user turn.
-    interruption_cancelled: bool,
-    /// Timestamp of the last authoritative final in the held turn, used to
-    /// learn the user's continuation-pause distribution.
-    last_final_at: Option<Instant>,
-    /// EMA of observed continuation pauses (ms).
-    pause_ema_ms: Option<f64>,
-    /// Number of continuation pauses observed this session.
-    pause_samples: u32,
+    /// Real-time ducking flag for active assistant playback.
+    playback_duck: Arc<AtomicBool>,
+    /// Interruption probes that started while the assistant was active.
+    /// Value is `true` once the assistant has already been cancelled.
+    pending_interruptions: BTreeMap<u64, bool>,
 }
 
 impl VoiceController {
@@ -213,6 +198,7 @@ impl VoiceController {
             grace_ms = deps.config.turn_commit_grace_ms,
             max_hold_ms = deps.config.turn_max_hold_ms,
             eot_scorer = eot_scorer.is_some(),
+            interruption_mode = %deps.config.interruption_mode,
             "Conversational turn policy configured"
         );
         Self {
@@ -242,6 +228,7 @@ impl VoiceController {
             legacy_audio: Vec::new(),
             utterance_audio: BTreeMap::new(),
             utterance_closed_at: BTreeMap::new(),
+            utterance_speech_end_at: BTreeMap::new(),
             eot_tasks: BTreeMap::new(),
             speaker_tasks: BTreeMap::new(),
             pending_finals: VecDeque::new(),
@@ -250,16 +237,8 @@ impl VoiceController {
             turn_policy,
             turn_deadline: None,
             eot_scorer,
-            backchannel: deps.backchannel,
-            backchannel_deadline: None,
-            backchannel_sent: false,
-            reengaged: false,
-            pending_interruption: None,
-            interruption_deadline: None,
-            interruption_cancelled: false,
-            last_final_at: None,
-            pause_ema_ms: None,
-            pause_samples: 0,
+            playback_duck: deps.playback_duck,
+            pending_interruptions: BTreeMap::new(),
         }
     }
 
@@ -378,9 +357,6 @@ impl VoiceController {
                 // A renewed onset continues the held logical turn and cancels
                 // any pending commit deadline: the user is speaking again.
                 let onset = Instant::now();
-                if self.config.turn_adaptive_enabled && self.turn_policy.is_pending() {
-                    self.observe_continuation_pause(onset);
-                }
                 self.turn_deadline = None;
                 self.turn_policy.on_start(segment_seq, onset);
                 // Seed the dedicated legacy segment with real audio pre-roll.
@@ -395,14 +371,6 @@ impl VoiceController {
                     .lock()
                     .unwrap()
                     .set_user_speaking(true);
-
-                // A new onset supersedes any older soft-signal or interruption
-                // deadline. The logical turn itself stays open.
-                self.backchannel_deadline = None;
-                self.reengaged = false;
-                self.pending_interruption = None;
-                self.interruption_deadline = None;
-                self.interruption_cancelled = false;
 
                 if let Some(filler) = &self.filler_controller {
                     filler.stop();
@@ -421,17 +389,13 @@ impl VoiceController {
                     && self.turn_policy.profile() != TurnProfile::Legacy;
 
                 if adaptive && assistant_active {
-                    // Wait briefly for the transcript. A short affirmative
-                    // ("sí", "mm-hm") is a backchannel and must not kill the
-                    // assistant's speech. A real interruption is canceled on
-                    // its transcript or when this timer expires.
-                    self.pending_interruption = Some(segment_seq);
-                    self.interruption_deadline = Some(
-                        Instant::now()
-                            + std::time::Duration::from_millis(self.config.interruption_min_ms),
-                    );
-                    // Keep Thinking/Speaking in the FSM: the assistant is
-                    // still speaking. Only the TUI shows Listening.
+                    // Duck playback immediately, but wait for Parakeet partials
+                    // (or the final) before cancelling. A non-lexical filler
+                    // leaves the assistant running; real content cancels it.
+                    self.pending_interruptions.insert(segment_seq, false);
+                    self.set_duck(true);
+                    // Keep Thinking/Speaking in the FSM while the assistant is
+                    // only ducked. The TUI acknowledges the onset immediately.
                     self.send_tui(TuiEvent::StateChange(TuiPipelineState::Listening));
                 } else {
                     // Historical behavior: barge-in at the acoustic onset,
@@ -458,6 +422,8 @@ impl VoiceController {
             SpeechEvent::UtteranceReady { segment_seq, audio } => {
                 let closed_at = Instant::now();
                 self.utterance_closed_at.insert(segment_seq, closed_at);
+                let speech_end = estimate_speech_end(&audio, self.source_sample_rate, closed_at);
+                self.utterance_speech_end_at.insert(segment_seq, speech_end);
                 self.utterance_audio.insert(segment_seq, Arc::clone(&audio));
                 if segment_seq == self.active_segment_seq {
                     self.send_tui(TuiEvent::StateChange(TuiPipelineState::Transcribing));
@@ -483,8 +449,13 @@ impl VoiceController {
                 self.utterance_closed_at
                     .entry(segment_seq)
                     .or_insert_with(Instant::now);
+                let now = Instant::now();
+                let speech_end = estimate_speech_end(&audio, self.source_sample_rate, now);
+                self.utterance_speech_end_at
+                    .entry(segment_seq)
+                    .or_insert(speech_end);
                 if segment_seq == self.active_segment_seq {
-                    *self.t_vad_end.lock().unwrap() = Some(Instant::now());
+                    *self.t_vad_end.lock().unwrap() = Some(now);
                 }
                 self.start_early_eot(segment_seq, &audio);
             }
@@ -496,6 +467,7 @@ impl VoiceController {
                 let is_active = segment_seq == self.active_segment_seq;
                 let audio = self.take_segment_audio(segment_seq, is_active);
                 let closed_at = self.utterance_closed_at.remove(&segment_seq);
+                let speech_end_at = self.utterance_speech_end_at.remove(&segment_seq);
                 let text = quality.text.trim().to_string();
 
                 if is_active {
@@ -524,58 +496,42 @@ impl VoiceController {
                         .set_user_speaking(false);
                 }
 
-                // Adaptive interruption: a transcript arrived before/after
-                // the timer. Short affirmatives are backchannels; an empty
-                // transcript is noise. Neither may become a user turn.
-                let interrupted = if self.pending_interruption == Some(segment_seq) {
-                    let cancelled = self.interruption_cancelled;
-                    self.pending_interruption = None;
-                    self.interruption_deadline = None;
-                    self.interruption_cancelled = false;
-                    Some(cancelled)
-                } else {
-                    None
-                };
-                if let Some(was_cancelled) = interrupted {
-                    if text.is_empty() || is_backchannel(&text) {
+                // Adaptive interruption: Parakeet partials may already have
+                // cancelled the assistant. On the final, non-lexical fillers
+                // and noise are discarded without cancelling, while real
+                // content (including "sí" and "no") always becomes a turn.
+                if let Some(was_cancelled) = self.pending_interruptions.remove(&segment_seq) {
+                    if text.is_empty() || is_listener_filler(&text) {
                         debug!(
                             target: "voice",
                             seq = segment_seq,
                             text = %text,
                             cancelled = was_cancelled,
-                            "Adaptive interruption treated as backchannel/noise"
+                            "Adaptive interruption treated as filler/noise"
                         );
                         self.eot_tasks.remove(&segment_seq);
                         self.speaker_tasks.remove(&segment_seq);
                         let _ = self.turn_policy.on_empty_final(segment_seq, Instant::now());
                         self.turn_deadline = self.turn_policy.deadline();
-                        self.backchannel_deadline = None;
                         if !self.turn_policy.is_pending() {
-                            self.backchannel_sent = false;
-                            self.reengaged = false;
-                            self.last_final_at = None;
                             self.announcement_window
                                 .lock()
                                 .unwrap()
                                 .set_assembling(false);
-                            self.idle_if_no_turn();
                         }
                         if !was_cancelled {
-                            match self.state_rx.borrow().clone() {
-                                PipelineState::Thinking { .. } => {
-                                    self.send_tui(TuiEvent::StateChange(TuiPipelineState::Thinking))
-                                }
-                                PipelineState::Speaking { .. } => {
-                                    self.send_tui(TuiEvent::StateChange(TuiPipelineState::Speaking))
-                                }
-                                _ => {}
-                            }
+                            self.restore_tui_from_fsm();
+                        }
+                        self.clear_duck_if_idle();
+                        if is_active && !self.turn_policy.is_pending() {
+                            self.idle_if_no_turn();
                         }
                         return;
                     }
                     if !was_cancelled {
                         self.request_barge_in(false);
                     }
+                    self.set_duck(false);
                     debug!(
                         target: "voice",
                         seq = segment_seq,
@@ -584,6 +540,7 @@ impl VoiceController {
                         "Adaptive interruption is a real user turn"
                     );
                 }
+                self.clear_duck_if_idle();
 
                 // The policy owns segments of the held logical turn. A final
                 // for an owned segment is accepted once; a late/duplicate
@@ -619,10 +576,6 @@ impl VoiceController {
                     let _ = self.turn_policy.on_empty_final(segment_seq, Instant::now());
                     self.turn_deadline = self.turn_policy.deadline();
                     if !self.turn_policy.is_pending() {
-                        self.backchannel_deadline = None;
-                        self.backchannel_sent = false;
-                        self.reengaged = false;
-                        self.last_final_at = None;
                         self.announcement_window
                             .lock()
                             .unwrap()
@@ -633,10 +586,6 @@ impl VoiceController {
                     }
                     return;
                 }
-
-                // Remember when the authoritative final landed so the next
-                // onset can contribute a pause sample for the adaptive grace.
-                self.last_final_at = Some(Instant::now());
 
                 // Start speaker verification now, while the turn policy holds
                 // the final. The result stays read-only until dispatch, and the
@@ -679,6 +628,7 @@ impl VoiceController {
                     eot_p,
                     TurnFinalTiming {
                         closed_at,
+                        speech_end_at,
                         final_at,
                     },
                 );
@@ -687,10 +637,6 @@ impl VoiceController {
                 match action {
                     TurnAction::Dispatch(turn) => {
                         self.enqueue_turn(turn);
-                        self.backchannel_deadline = None;
-                        self.backchannel_sent = false;
-                        self.reengaged = false;
-                        self.last_final_at = None;
                         self.announcement_window
                             .lock()
                             .unwrap()
@@ -704,7 +650,6 @@ impl VoiceController {
                             .lock()
                             .unwrap()
                             .set_assembling(true);
-                        self.schedule_backchannel(deadline, Instant::now());
                         info!(
                             target: "voice",
                             seq = segment_seq,
@@ -718,10 +663,6 @@ impl VoiceController {
                     }
                     TurnAction::None => {
                         if !self.turn_policy.is_pending() {
-                            self.backchannel_deadline = None;
-                            self.backchannel_sent = false;
-                            self.reengaged = false;
-                            self.last_final_at = None;
                             self.announcement_window
                                 .lock()
                                 .unwrap()
@@ -729,6 +670,12 @@ impl VoiceController {
                             if is_active {
                                 self.idle_if_no_turn();
                             }
+                        } else {
+                            // Explicit wait: hold silently with no timer.
+                            self.announcement_window
+                                .lock()
+                                .unwrap()
+                                .set_assembling(true);
                         }
                     }
                 }
@@ -743,10 +690,10 @@ impl VoiceController {
                 // not leave the TUI bar on Listening while the assistant keeps
                 // Thinking/Speaking. If the probe already cancelled the
                 // assistant, the TTS actor owns the return to Idle.
-                let was_interruption_probe = self.pending_interruption == Some(segment_seq);
-                let probe_cancelled = self.interruption_cancelled;
+                let probe = self.pending_interruptions.remove(&segment_seq);
                 self.utterance_audio.remove(&segment_seq);
                 self.utterance_closed_at.remove(&segment_seq);
+                self.utterance_speech_end_at.remove(&segment_seq);
                 self.eot_tasks.remove(&segment_seq);
                 self.speaker_tasks.remove(&segment_seq);
                 if is_active {
@@ -764,18 +711,9 @@ impl VoiceController {
                     ?reason,
                     "Utterance aborted without a final"
                 );
-                if was_interruption_probe {
-                    self.pending_interruption = None;
-                    self.interruption_deadline = None;
-                    self.interruption_cancelled = false;
-                }
                 let _ = self.turn_policy.on_abort(segment_seq, Instant::now());
                 self.turn_deadline = self.turn_policy.deadline();
                 if !self.turn_policy.is_pending() {
-                    self.backchannel_deadline = None;
-                    self.backchannel_sent = false;
-                    self.reengaged = false;
-                    self.last_final_at = None;
                     self.announcement_window
                         .lock()
                         .unwrap()
@@ -783,22 +721,62 @@ impl VoiceController {
                 }
                 if is_active {
                     self.idle_if_no_turn();
-                    // The adaptive onset showed Listening while the assistant
-                    // kept its FSM phase. Restore the bar once the probe is
-                    // proven to be noise/silence (unless it already cancelled
-                    // the response, which the TTS actor turns into Idle).
-                    if was_interruption_probe && !probe_cancelled {
+                    // Restore the assistant phase if the probe was noise and
+                    // had not cancelled playback.
+                    if let Some(false) = probe {
                         self.restore_tui_from_fsm();
                     }
                 }
+                self.clear_duck_if_idle();
                 if !self.announcement_window.lock().unwrap().is_user_speaking() {
                     self.drain_pending().await;
                 }
             }
 
-            // Partials and shadow reports are diagnostics from the legacy
-            // transports; the new hot path only accepts authoritative finals.
-            SpeechEvent::Speech(_) | SpeechEvent::Shadow(_) => {}
+            // Parakeet/legacy partials are used only to classify an
+            // interruption while the assistant is active. They never become a
+            // turn, never reach the LLM and are not stored as history.
+            SpeechEvent::Speech(partial) => self.handle_partial(&partial),
+            SpeechEvent::Shadow(_) => {}
+        }
+    }
+
+    /// React to a live partial from an acoustic segment opened while the
+    /// assistant was active. Non-lexical fillers keep playback ducked; any real
+    /// content cancels immediately so the user is never talked over.
+    fn handle_partial(&mut self, partial: &seneschal_core::stt::PartialTranscript) {
+        let Some(cancelled) = self
+            .pending_interruptions
+            .get(&partial.segment_seq)
+            .copied()
+        else {
+            return;
+        };
+        let text = partial.text.trim();
+        if text.is_empty() || is_listener_filler(text) {
+            return;
+        }
+        if !cancelled {
+            debug!(
+                target: "voice",
+                seq = partial.segment_seq,
+                text = %text,
+                "Adaptive interruption partial is a real user turn"
+            );
+            self.request_barge_in(false);
+            self.pending_interruptions.insert(partial.segment_seq, true);
+        }
+    }
+
+    fn set_duck(&self, duck: bool) {
+        self.playback_duck.store(duck, Ordering::SeqCst);
+    }
+
+    fn clear_duck_if_idle(&self) {
+        if self.pending_interruptions.is_empty()
+            && !self.announcement_window.lock().unwrap().is_user_speaking()
+        {
+            self.set_duck(false);
         }
     }
 
@@ -931,10 +909,6 @@ impl VoiceController {
             }
             TurnAction::Dispatch(turn) => {
                 self.enqueue_turn(turn);
-                self.backchannel_deadline = None;
-                self.backchannel_sent = false;
-                self.reengaged = false;
-                self.last_final_at = None;
                 self.announcement_window
                     .lock()
                     .unwrap()
@@ -945,10 +919,6 @@ impl VoiceController {
             }
             TurnAction::None => {
                 if !self.turn_policy.is_pending() {
-                    self.backchannel_deadline = None;
-                    self.backchannel_sent = false;
-                    self.reengaged = false;
-                    self.last_final_at = None;
                     self.announcement_window
                         .lock()
                         .unwrap()
@@ -959,181 +929,19 @@ impl VoiceController {
         }
     }
 
-    /// Earliest of the three controller timers (commit, backchannel,
-    /// interruption). A single `tokio::select!` branch services all of them.
+    /// The only controller timer is the turn commit deadline.
     fn next_timer_deadline(&self) -> Option<Instant> {
-        [
-            self.turn_deadline,
-            self.backchannel_deadline,
-            self.interruption_deadline,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        self.turn_deadline
     }
 
-    /// Service whichever timer is due. Called from the `run` select loop and
-    /// directly by the timer tests.
+    /// Service the commit timer. Called from the `run` select loop and directly
+    /// by the timer tests.
     pub async fn handle_timer(&mut self) {
-        let now = Instant::now();
-
         if self
-            .interruption_deadline
-            .is_some_and(|deadline| deadline <= now)
+            .turn_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
         {
-            self.interruption_deadline = None;
-            if self.pending_interruption.is_some()
-                && self.announcement_window.lock().unwrap().is_user_speaking()
-            {
-                info!(
-                    target: "voice",
-                    "Adaptive interruption timeout — canceling assistant"
-                );
-                self.request_barge_in(false);
-                self.interruption_cancelled = true;
-            }
-        }
-
-        if self
-            .backchannel_deadline
-            .is_some_and(|deadline| deadline <= now)
-        {
-            self.backchannel_deadline = None;
-            if self.turn_policy.is_pending()
-                && !self.announcement_window.lock().unwrap().is_user_speaking()
-                && !self.backchannel_sent
-                && self.play_backchannel()
-            {
-                self.backchannel_sent = true;
-            }
-        }
-
-        if self.turn_deadline.is_some_and(|deadline| deadline <= now) {
-            if self.should_reengage() {
-                self.backchannel_deadline = None;
-                if self.play_reengage() {
-                    self.reengaged = true;
-                    let action = self
-                        .turn_policy
-                        .extend(now, self.config.turn_reengage_hold_ms);
-                    self.turn_deadline = match action {
-                        TurnAction::Wait { deadline } => Some(deadline),
-                        _ => self.turn_policy.deadline(),
-                    };
-                    info!(
-                        target: "voice",
-                        hold_ms = self.config.turn_reengage_hold_ms,
-                        "Max hold reached — re-engaged the user before committing"
-                    );
-                } else {
-                    debug!(
-                        target: "voice",
-                        hold_ms = self.config.turn_reengage_hold_ms,
-                        "Re-engage phrase could not be played; committing at max hold"
-                    );
-                    self.tick_turn_policy().await;
-                }
-            } else {
-                self.tick_turn_policy().await;
-            }
-        }
-    }
-
-    /// A paused conversation gets one soft re-engage before its buffered turn
-    /// is committed. Command/legacy profiles never do this.
-    fn should_reengage(&self) -> bool {
-        self.config.turn_reengage_enabled
-            && !self.reengaged
-            && self.turn_policy.deadline_is_max()
-            && !self.turn_policy.deadline_uses_command_bounds()
-            && matches!(
-                self.turn_policy.profile(),
-                TurnProfile::Conversation | TurnProfile::Dictation
-            )
-            && self.turn_policy.is_pending()
-    }
-
-    /// Observe how long the user waited after a final before continuing. The
-    /// EMA drives the conversational grace within the configured bounds.
-    ///
-    /// Only natural continuations count. A new onset after a backchannel or
-    /// re-engage prompt includes playback time and the granted extra wait; it
-    /// must not teach the controller that the user naturally pauses that long.
-    fn observe_continuation_pause(&mut self, now: Instant) {
-        let Some(last_final) = self.last_final_at.take() else {
-            return;
-        };
-        let gap_ms = now.saturating_duration_since(last_final).as_millis() as f64;
-        if self.reengaged || self.backchannel_sent {
-            debug!(
-                target: "voice",
-                gap_ms,
-                reengaged = self.reengaged,
-                backchannel_sent = self.backchannel_sent,
-                "Skipping adaptive grace sample after a system wait signal"
-            );
-            return;
-        }
-        let configured_alpha = self.config.turn_adaptive_alpha;
-        let alpha = if configured_alpha.is_finite() {
-            configured_alpha.clamp(0.05, 0.95)
-        } else {
-            0.3
-        } as f64;
-        let ema = match self.pause_ema_ms {
-            Some(previous) => alpha * previous + (1.0 - alpha) * gap_ms,
-            None => gap_ms,
-        };
-        self.pause_ema_ms = Some(ema);
-        self.pause_samples = self.pause_samples.saturating_add(1);
-
-        if self.pause_samples >= 3 {
-            let target = (ema + self.config.turn_adaptive_margin_ms as f64).round() as u64;
-            let min = self.config.turn_commit_grace_ms;
-            let max = self.config.turn_max_hold_ms.max(min);
-            let target = target.clamp(min, max);
-            self.turn_policy.set_commit_grace_ms(target);
-            debug!(
-                target: "voice",
-                pause_ema_ms = ema,
-                samples = self.pause_samples,
-                commit_grace_ms = target,
-                "Adapted the conversational commit grace"
-            );
-        }
-    }
-
-    fn schedule_backchannel(&mut self, commit_deadline: Instant, now: Instant) {
-        if !self.config.backchannel_enabled
-            || self.config.turn_backchannel_ms == 0
-            || self.backchannel_sent
-            || !self.turn_policy.deadline_is_max()
-        {
-            self.backchannel_deadline = None;
-            return;
-        }
-        let at = now + std::time::Duration::from_millis(self.config.turn_backchannel_ms);
-        self.backchannel_deadline = (at < commit_deadline).then_some(at);
-    }
-
-    fn play_backchannel(&self) -> bool {
-        if !self.config.backchannel_enabled || self.config.turn_backchannel_ms == 0 {
-            return false;
-        }
-        match &self.backchannel {
-            Some(player) => player.play(&self.config.backchannel_phrase),
-            // Headless harnesses have no audio playback; keep the logical
-            // signal contract so controller tests exercise the same timers.
-            None => true,
-        }
-    }
-
-    fn play_reengage(&self) -> bool {
-        match &self.backchannel {
-            Some(player) => player.play(&self.config.reengage_phrase),
-            // Headless harnesses have no audio playback; keep the logical
-            // re-engage contract so controller tests exercise the extension.
-            None => true,
+            self.tick_turn_policy().await;
         }
     }
 
@@ -1157,6 +965,7 @@ impl VoiceController {
                     self.eot_tasks.remove(seq);
                     self.speaker_tasks.remove(seq);
                     self.utterance_closed_at.remove(seq);
+                    self.utterance_speech_end_at.remove(seq);
                 }
                 continue;
             }
@@ -1174,6 +983,7 @@ impl VoiceController {
                 self.eot_tasks.remove(seq);
                 self.speaker_tasks.remove(seq);
                 self.utterance_closed_at.remove(seq);
+                self.utterance_speech_end_at.remove(seq);
             }
             if delivered {
                 self.max_delivered = self.max_delivered.max(pending.last_segment_seq);
@@ -1447,6 +1257,7 @@ impl VoiceController {
             self.play_cancel.store(true, Ordering::SeqCst);
         }
         self.events.barge_in_tx.send(cancel_id).ok();
+        self.set_duck(false);
         let mut window = self.announcement_window.lock().unwrap();
         window.interrupt();
         if target.is_some() || has_active_audio {
@@ -1494,9 +1305,8 @@ impl VoiceController {
     ///
     /// Adaptive interruptions deliberately keep the FSM in `Thinking`/
     /// `Speaking` while the TUI shows `Listening` to acknowledge the onset. If
-    /// that onset turns out to be noise, a backchannel or an aborted probe, the
-    /// bar must return to the phase the assistant is actually in; otherwise it
-    /// stays on `Listening` for the rest of the response.
+    /// that onset turns out to be noise, a neutral filler or an aborted probe,
+    /// the bar must return to the phase the assistant is actually in.
     fn restore_tui_from_fsm(&self) {
         let phase = match &*self.state_rx.borrow() {
             PipelineState::Thinking { .. } => TuiPipelineState::Thinking,
@@ -1513,6 +1323,31 @@ impl VoiceController {
             tx.send(event).ok();
         }
     }
+}
+
+/// Estimate when the last spoken sample occurred from the segment tail.
+/// The VAD close can trail the actual speech by its silence window and
+/// post-roll; anchoring the commit budget at this instant prevents adding
+/// that latency a second time after ASR.
+fn estimate_speech_end(audio: &[f32], sample_rate: u32, arrived_at: Instant) -> Instant {
+    if audio.is_empty() || sample_rate == 0 {
+        return arrived_at;
+    }
+    let max_abs = audio
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if max_abs <= 1e-5 {
+        return arrived_at;
+    }
+    let threshold = (max_abs * 0.05).max(1e-4);
+    let Some(last_index) = audio.iter().rposition(|sample| sample.abs() > threshold) else {
+        return arrived_at;
+    };
+    let trailing_samples = audio.len().saturating_sub(last_index + 1);
+    let trailing_ms = trailing_samples as u64 * 1000 / sample_rate as u64;
+    arrived_at
+        .checked_sub(Duration::from_millis(trailing_ms))
+        .unwrap_or(arrived_at)
 }
 
 fn fallback_identity() -> IdentityResult {
@@ -1565,13 +1400,9 @@ pub fn mode_gate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voice::backchannel::BackchannelPlayer;
     use seneschal_common::tools::ConversationModeHandle;
-    use seneschal_core::audio::output::AudioOutput;
     use seneschal_core::stt::TranscriptionQuality;
-    use seneschal_core::tts::{TtsEngine, mock_tts::MockTts};
     use std::time::Duration;
-    use tokio::sync::RwLock;
     use tokio::sync::broadcast;
 
     struct Fixture {
@@ -1582,6 +1413,7 @@ mod tests {
         state_tx: Arc<watch::Sender<PipelineState>>,
         state_rx: watch::Receiver<PipelineState>,
         play_cancel: Arc<AtomicBool>,
+        playback_duck: Arc<AtomicBool>,
         announcement: Arc<Mutex<AnnouncementWindow>>,
         conv_mode: SharedConversationMode,
         ambient: Arc<Mutex<AmbientBuffer>>,
@@ -1603,19 +1435,13 @@ mod tests {
     }
 
     fn fixture_with_config(config: Config) -> Fixture {
-        fixture_with_config_and_backchannel(config, None)
-    }
-
-    fn fixture_with_config_and_backchannel(
-        config: Config,
-        backchannel: Option<Arc<BackchannelPlayer>>,
-    ) -> Fixture {
         let (transcript_tx, transcript_rx) = mpsc::channel(16);
         let events = Arc::new(PipelineEvents::new());
         let barge_rx = events.barge_in_tx.subscribe();
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
         let (tui_tx, tui_rx) = mpsc::unbounded_channel::<TuiEvent>();
         let play_cancel = Arc::new(AtomicBool::new(false));
+        let playback_duck = Arc::new(AtomicBool::new(false));
         let announcement = Arc::new(Mutex::new(AnnouncementWindow::new()));
         let conv_mode: SharedConversationMode =
             Arc::new(ConversationModeHandle::new(ConversationMode::Active));
@@ -1638,7 +1464,7 @@ mod tests {
             no_speech_gate: NoSpeechGate::default(),
             identity_analyzer: None,
             filler_controller: None,
-            backchannel,
+            playback_duck: Arc::clone(&playback_duck),
             config,
             hot_settings,
             t_vad_end: Arc::new(Mutex::new(None)),
@@ -1654,6 +1480,7 @@ mod tests {
             state_tx,
             state_rx,
             play_cancel,
+            playback_duck,
             announcement,
             conv_mode,
             ambient,
@@ -1685,26 +1512,7 @@ mod tests {
         config.turn_policy = "conversation".to_string();
         config.turn_commit_grace_ms = 50;
         config.turn_max_hold_ms = 200;
-        config.turn_explicit_wait_ms = 500;
         config.interruption_mode = "adaptive".to_string();
-        config.interruption_min_ms = 20;
-        config.turn_reengage_enabled = false;
-        config.turn_backchannel_ms = 0;
-        config
-    }
-
-    fn reengage_config() -> Config {
-        let mut config = conversation_config();
-        config.turn_reengage_enabled = true;
-        config.turn_reengage_hold_ms = 50;
-        config.turn_backchannel_ms = 0;
-        config
-    }
-
-    fn backchannel_config() -> Config {
-        let mut config = conversation_config();
-        config.turn_backchannel_ms = 50;
-        config.backchannel_enabled = true;
         config
     }
 
@@ -2276,188 +2084,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn adaptive_grace_learns_continuation_pauses() {
-        let mut f = fixture_with_config(conversation_config());
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("quiero contarte"),
-            })
-            .await;
-
-        for seq in 2..=4 {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            f.controller
-                .handle_speech(SpeechEvent::SpeechStart { segment_seq: seq })
-                .await;
-            f.controller
-                .handle_speech(SpeechEvent::UtteranceReady {
-                    segment_seq: seq,
-                    audio: Arc::new(vec![0.1; 1600]),
-                })
-                .await;
-            f.controller
-                .handle_speech(SpeechEvent::SpeechEnd {
-                    segment_seq: seq,
-                    quality: quality("y otra cosa"),
-                })
-                .await;
-        }
-
-        assert!(
-            f.controller.turn_policy.commit_grace_ms() > 50,
-            "the adaptive grace should grow after repeated continuation pauses"
-        );
-    }
-
-    #[tokio::test]
-    async fn adaptive_grace_ignores_continuation_after_reengage() {
-        let mut f = fixture_with_config(reengage_config());
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("estoy con"),
-            })
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(210)).await;
-        f.controller.handle_timer().await;
-        assert!(f.controller.reengaged);
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
-            .await;
-
-        assert_eq!(
-            f.controller.pause_samples, 0,
-            "a continuation after a re-engage prompt must not train the EMA"
-        );
-        assert!(f.controller.pause_ema_ms.is_none());
-        assert_eq!(f.controller.turn_policy.commit_grace_ms(), 50);
-    }
-
-    #[tokio::test]
-    async fn adaptive_grace_ignores_continuation_after_backchannel() {
-        let mut f = fixture_with_config(backchannel_config());
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("estoy con"),
-            })
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        f.controller.handle_timer().await;
-        assert!(f.controller.backchannel_sent);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
-            .await;
-
-        assert_eq!(
-            f.controller.pause_samples, 0,
-            "a continuation after the Mmm signal must not train the EMA"
-        );
-        assert!(f.controller.pause_ema_ms.is_none());
-        assert_eq!(f.controller.turn_policy.commit_grace_ms(), 50);
-    }
-
-    #[tokio::test]
-    async fn conversation_policy_schedules_a_backchannel_before_the_max_hold() {
-        let mut f = fixture_with_config(backchannel_config());
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("estoy con"),
-            })
-            .await;
-
-        assert!(
-            f.controller.backchannel_deadline.is_some(),
-            "a low-confidence/incomplete final should schedule a listener signal"
-        );
-        assert!(!f.controller.backchannel_sent);
-    }
-
     struct FixedEotScorer(f32);
 
     impl TurnEotScorer for FixedEotScorer {
         fn score(&self, _samples: &[f32]) -> Result<f32, String> {
             Ok(self.0)
         }
-    }
-
-    #[tokio::test]
-    async fn backchannel_is_not_scheduled_for_high_confidence_short_hold() {
-        let mut config = conversation_config();
-        config.turn_commit_grace_ms = 120;
-        config.turn_max_hold_ms = 500;
-        config.turn_backchannel_ms = 50;
-        config.backchannel_enabled = true;
-        config.turn_adaptive_enabled = false;
-        let mut f = fixture_with_config(config);
-        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("hola"),
-            })
-            .await;
-
-        assert!(!f.controller.turn_policy.deadline_is_max());
-        assert!(
-            f.controller.backchannel_deadline.is_none(),
-            "a confident short grace must not emit Mmm just because it exceeds the threshold"
-        );
     }
 
     #[tokio::test]
@@ -2510,11 +2142,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overlap_deadline_dispatches_as_soon_as_a_slow_final_arrives() {
+    async fn high_confidence_slow_final_dispatches_immediately() {
         let mut config = conversation_config();
         config.turn_commit_grace_ms = 100;
         config.turn_max_hold_ms = 500;
-        config.turn_overlap_asr_grace = true;
         let mut f = fixture_with_config(config);
         f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
 
@@ -2527,7 +2158,7 @@ mod tests {
                 audio: Arc::new(vec![0.1; 1600]),
             })
             .await;
-        // Simulate an ASR decode slower than the high-confidence grace.
+        // Simulate a slow ASR decode; the speech-end budget already elapsed.
         tokio::time::sleep(Duration::from_millis(150)).await;
         f.controller
             .handle_speech(SpeechEvent::SpeechEnd {
@@ -2535,172 +2166,11 @@ mod tests {
                 quality: quality("dime la hora"),
             })
             .await;
-        assert!(
-            recv_transcript(&mut f.transcript_rx).await.is_none(),
-            "the policy must not bypass the timer while processing SpeechEnd"
-        );
-        f.controller.handle_timer().await;
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("dime la hora"),
-            "the high-confidence grace had already elapsed at the acoustic close"
+            "high-confidence complete turns commit as soon as the final arrives"
         );
-    }
-
-    #[tokio::test]
-    async fn direct_request_does_not_reengage_at_max_hold() {
-        let mut f = fixture_with_config(reengage_config());
-        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.1)));
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("dime la hora"),
-            })
-            .await;
-        assert!(f.controller.turn_policy.deadline_is_max());
-        assert!(
-            f.controller.turn_policy.deadline_uses_command_bounds(),
-            "a direct request uses command bounds under conversation"
-        );
-
-        tokio::time::sleep(Duration::from_millis(210)).await;
-        f.controller.handle_timer().await;
-        assert!(
-            !f.controller.reengaged,
-            "command-timed turns must never re-engage"
-        );
-        assert_eq!(
-            recv_transcript(&mut f.transcript_rx).await.as_deref(),
-            Some("dime la hora")
-        );
-    }
-
-    #[tokio::test]
-    async fn conversation_policy_reengages_before_the_second_commit() {
-        let mut f = fixture_with_config(reengage_config());
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("estoy con"),
-            })
-            .await;
-
-        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
-
-        tokio::time::sleep(Duration::from_millis(210)).await;
-        f.controller.handle_timer().await;
-        assert!(f.controller.reengaged);
-        assert!(
-            recv_transcript(&mut f.transcript_rx).await.is_none(),
-            "the re-engage must not commit the turn"
-        );
-
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        f.controller.handle_timer().await;
-        assert_eq!(
-            recv_transcript(&mut f.transcript_rx).await.as_deref(),
-            Some("estoy con")
-        );
-    }
-
-    #[tokio::test]
-    async fn reengage_without_playback_commits_without_extra_wait() {
-        let mut config = reengage_config();
-        config.turn_reengage_hold_ms = 5_000;
-        config.turn_adaptive_enabled = false;
-        let (mock_tts, captured) = MockTts::new();
-        let tts = Arc::new(RwLock::new(TtsEngine::Mock(mock_tts)));
-        let output = Arc::new(AudioOutput::null());
-        let play_cancel = Arc::new(AtomicBool::new(false));
-        let muted = Arc::new(AtomicBool::new(false));
-        let player = Arc::new(BackchannelPlayer::new(
-            tts,
-            output,
-            play_cancel,
-            muted,
-            false,
-        ));
-        let mut f = fixture_with_config_and_backchannel(config, Some(player));
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::UtteranceReady {
-                segment_seq: 1,
-                audio: Arc::new(vec![0.1; 1600]),
-            })
-            .await;
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("estoy con"),
-            })
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(210)).await;
-        f.controller.handle_timer().await;
-
-        assert!(!f.controller.reengaged);
-        assert_eq!(
-            recv_transcript(&mut f.transcript_rx).await.as_deref(),
-            Some("estoy con"),
-            "a re-engage that was not played must not grant the 5 s extra hold"
-        );
-        assert!(
-            captured.lock().unwrap().is_empty(),
-            "disabled player must not synthesize the re-engage phrase"
-        );
-    }
-
-    #[tokio::test]
-    async fn adaptive_backchannel_does_not_cancel_the_assistant() {
-        let mut f = fixture_with_config(conversation_config());
-        f.state_tx
-            .send(PipelineState::Speaking { utterance_id: 7 })
-            .unwrap();
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        assert!(!f.play_cancel.load(Ordering::SeqCst));
-        assert!(recv_barge_in(&mut f.barge_rx).await.is_none());
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechEnd {
-                segment_seq: 1,
-                quality: quality("sí"),
-            })
-            .await;
-
-        assert!(
-            recv_transcript(&mut f.transcript_rx).await.is_none(),
-            "a backchannel must not become a user turn"
-        );
-        assert!(!f.play_cancel.load(Ordering::SeqCst));
-        assert!(recv_barge_in(&mut f.barge_rx).await.is_none());
-        assert!(matches!(
-            *f.state_rx.borrow(),
-            PipelineState::Speaking { utterance_id: 7 }
-        ));
     }
 
     #[tokio::test]
@@ -2719,23 +2189,6 @@ mod tests {
                 quality: quality("no, espera"),
             })
             .await;
-
-        assert!(f.play_cancel.load(Ordering::SeqCst));
-        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
-    }
-
-    #[tokio::test]
-    async fn adaptive_timeout_cancels_when_no_transcript_arrives() {
-        let mut f = fixture_with_config(conversation_config());
-        f.state_tx
-            .send(PipelineState::Speaking { utterance_id: 7 })
-            .unwrap();
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        f.controller.handle_timer().await;
 
         assert!(f.play_cancel.load(Ordering::SeqCst));
         assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
@@ -2815,41 +2268,6 @@ mod tests {
         );
     }
 
-    /// When the adaptive timer already cancelled the assistant, the controller
-    /// must not resurrect `Speaking`; the TTS actor owns the return to `Idle`.
-    #[tokio::test]
-    async fn cancelled_adaptive_probe_does_not_restore_speaking_in_tui() {
-        let mut f = fixture_with_config(conversation_config());
-        f.state_tx
-            .send(PipelineState::Speaking { utterance_id: 7 })
-            .unwrap();
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
-            .await;
-        assert_eq!(
-            last_tui_state(&mut f.tui_rx),
-            Some(TuiPipelineState::Listening)
-        );
-
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        f.controller.handle_timer().await;
-        assert!(f.controller.interruption_cancelled);
-
-        f.controller
-            .handle_speech(SpeechEvent::SpeechAborted {
-                segment_seq: 1,
-                reason: seneschal_core::stt::SpeechAbortReason::UnconfirmedOnset,
-            })
-            .await;
-
-        assert_ne!(
-            last_tui_state(&mut f.tui_rx),
-            Some(TuiPipelineState::Speaking),
-            "a real cancellation must wait for the TTS actor to publish Idle"
-        );
-    }
-
     #[tokio::test]
     async fn conversation_policy_empty_final_does_not_break_the_held_turn() {
         let mut f = fixture_with_config(conversation_config());
@@ -2885,6 +2303,167 @@ mod tests {
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("primera parte")
+        );
+    }
+
+    fn partial(segment_seq: u64, revision: u64, text: &str) -> SpeechEvent {
+        SpeechEvent::Speech(seneschal_core::stt::PartialTranscript {
+            segment_seq,
+            revision,
+            text: text.to_string(),
+            legacy_delta: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn adaptive_partial_filler_keeps_duck_and_final_resumes_playback() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert!(f.playback_duck.load(Ordering::SeqCst));
+        assert!(!f.play_cancel.load(Ordering::SeqCst));
+
+        f.controller.handle_speech(partial(1, 1, "mmm")).await;
+        assert!(
+            !f.play_cancel.load(Ordering::SeqCst),
+            "a neutral filler partial must not cancel the assistant"
+        );
+        assert!(f.playback_duck.load(Ordering::SeqCst));
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("mmm"),
+            })
+            .await;
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "a filler-only segment is not a user turn"
+        );
+        assert!(!f.play_cancel.load(Ordering::SeqCst));
+        assert!(!f.playback_duck.load(Ordering::SeqCst));
+        assert!(matches!(
+            *f.state_rx.borrow(),
+            PipelineState::Speaking { utterance_id: 7 }
+        ));
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Speaking)
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_partial_real_content_cancels_before_final() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert!(f.playback_duck.load(Ordering::SeqCst));
+        assert!(!f.play_cancel.load(Ordering::SeqCst));
+
+        f.controller
+            .handle_speech(partial(1, 1, "no, espera"))
+            .await;
+        assert!(f.play_cancel.load(Ordering::SeqCst));
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+        assert!(
+            !f.playback_duck.load(Ordering::SeqCst),
+            "cancellation clears duck instead of leaving a stale gain"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_affirmative_si_is_a_real_turn_not_a_filler() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller.handle_speech(partial(1, 1, "sí")).await;
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("sí"),
+            })
+            .await;
+
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("sí"),
+            "an affirmative answer to a question must never be discarded as a backchannel"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_wait_holds_silently_until_user_resumes() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("déjame pensar"),
+            })
+            .await;
+
+        assert!(f.controller.turn_policy.is_pending());
+        assert_eq!(f.controller.turn_policy.deadline(), None);
+        assert!(
+            recv_transcript(&mut f.transcript_rx).await.is_none(),
+            "explicit thinking time must not dispatch the fragment"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        f.controller.handle_timer().await;
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+
+        f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 2 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 2,
+                audio: Arc::new(vec![0.1; 1600]),
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 2,
+                quality: quality("ya lo tengo"),
+            })
+            .await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("déjame pensar ya lo tengo")
         );
     }
 }

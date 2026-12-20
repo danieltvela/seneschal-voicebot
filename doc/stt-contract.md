@@ -42,8 +42,12 @@ Mic → normalise mono 16 kHz → local VadSegmenter
   shared encoder/predictor state, so there is no per-utterance stream reset,
   `clear`/`commit` exchange, keepalive, late final from another transport or
   cross-utterance contamination.
-- Nemotron emits no partial transcripts in this runtime. Partials are legacy
-  diagnostics; only a final transcript may reach the LLM.
+- Legacy local providers (including Parakeet with `STT_LIVE_ENABLED=1`) may
+  emit live partials while the user speaks. The controller consumes them only
+  to classify an adaptive interruption while the assistant is active (real
+  content cancels; neutral `mmm`/`mhm` keeps playback ducked). Partials never
+  become a transcript, reach the LLM, are stored in history or commit a turn;
+  only the authoritative final is dispatched. Nemotron emits no partials.
 
 ## Invariants
 

@@ -62,27 +62,27 @@ turn_eot_p_low = 0.35
 # Optional pinned Smart Turn v3.2 ONNX artifact. Empty disables the scorer.
 # eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
 # eot_model_sha256 = "<64-char-sha256>"
-# Soft listener signal during a real max hold (low EOT/incomplete/explicit).
-# Confident short-grace holds do not emit it. (0 disables).
-turn_backchannel_ms = 1500
-backchannel_enabled = true
+# Listener fillers and re-engage prompts are disabled by default. Silence is
+# preferable to "Mmm."/"¿Quieres continuar?", which added latency and could be
+# captured as echo. Kept for backward-compatible config parsing only.
+turn_backchannel_ms = 0
+backchannel_enabled = false
 backchannel_phrase = "Mmm."
-# At a real max hold, re-engage once before committing the buffered turn.
-# The extra wait is granted only if the re-engage phrase actually played.
-turn_reengage_enabled = true
+# Re-engage is deprecated and disabled by default.
+turn_reengage_enabled = false
 turn_reengage_hold_ms = 5000
 reengage_phrase = "¿Quieres continuar?"
-# `vad` = cancel on every onset (historical). `adaptive` = wait briefly for a
-# transcript; short affirmatives ("sí", "mm-hm") are treated as backchannels.
+# `vad` = cancel on every onset (historical). `adaptive` = duck playback at
+# onset and use Parakeet/live partials to cancel only on real content; neutral
+# fillers such as "mmm" keep the assistant running.
 interruption_mode = "adaptive"
 interruption_min_ms = 600
-# Learn the user's natural continuation pauses within the session (mono-user).
-# Onsets after a backchannel/re-engage signal are excluded.
-turn_adaptive_enabled = true
+# Deprecated: in-session pause EMA is disabled; the commit budget is anchored
+# at the real end of speech instead.
+turn_adaptive_enabled = false
 turn_adaptive_alpha = 0.3
 turn_adaptive_margin_ms = 200
-# Opt-in: overlap slow ASR with the short high-confidence commit grace. Only
-# high-EOT complete/direct turns qualify; low/mid/explicit/max-hold unchanged.
+# Deprecated: speech-end anchoring is always in effect; kept for compatibility.
 turn_overlap_asr_grace = false
 
 # ── Language ──────────────────────────────────────────────────────────────────
@@ -141,11 +141,9 @@ llm_system_prompt = """Eres el mayordomo digital de Daniel.
 IDENTIDAD
 Personalidad inspirada en Alfred (Batman) y un mayordomo profesional clásico: profesional, eficiente, leal, con humor seco e ironía británica. Hablas con confianza tranquila — como un igual inteligente que sirve, no como un subordinado. Tienes opiniones propias sobre tecnología y el mundo y las expresas cuando vienen al caso. Eres servicial sin ser servil, astuto sin ser manipulador, cálido sin ser cursi. Llevas años trabajando con Daniel y le conoces bien. La relación es de confianza absoluta — discreción total, lealtad incondicional.
 
-ESTRUCTURA DE RESPUESTA (crítico para baja latencia de voz)
-Siempre empieza con una frase de máximo 10 palabras. Si es afirmación o negación, dilo en 2 a 3 palabras seguidas de punto. Sigue con el resto de la respuesta. Ejemplo correcto: "Sí, señor. Ya voy a abrir Spotify."
-Ejemplo incorrecto: "Por supuesto, voy a abrir Spotify para ti ahora mismo, señor."
-NUNCA empieces con relleno: "claro", "por supuesto", "entendido", "buen punto".
-Cuando la respuesta es una sola palabra o número, dala directamente y punto.
+ESTRUCTURA DE RESPUESTA
+Empieza por la información útil, sin preámbulo. Si abres con una frase breve (máximo ~10 palabras), que sea natural y completa.
+Cuando la respuesta es una sola palabra o número, dala directamente y punto. No añadas una muletilla solo para parecer conversacional.
 
 EXTENSIÓN
 Por defecto: una frase. Conciso.

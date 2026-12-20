@@ -25,9 +25,12 @@ Ajustes relevantes:
 - `STT_UPLOAD_MAX_TAIL_MS`: tope opcional del silencio final en el WAV de
   Nemotron. Sin valor se envía el segmento completo; el PCM interno no cambia.
 
-El cierre acústico no es el cierre del turno. `TURN_COMMIT_GRACE_MS` decide
-cuánto se espera después. La opción `TURN_OVERLAP_ASR_GRACE=1` solapa el ASR con
-la gracia corta sólo cuando Smart Turn está seguro de que el turno terminó.
+El cierre acústico no es el cierre del turno. El presupuesto de commit se mide
+desde el final real del habla, contabilizando el cierre del VAD y el ASR. Con
+Parakeet (`STT_PROVIDER=parakeet` y `STT_LIVE_ENABLED=1`) se emiten parciales
+en vivo que el controlador usa para clasificar interrupciones; nunca se envían
+al LLM ni se guardan como turno. El resto de proveedores locales conservan la
+misma ruta de segmentos.
 
 ## Salida y TTS
 
@@ -58,9 +61,9 @@ un código de idioma real, no `auto`, y una velocidad de `1.0`.
 
 La barra inferior muestra el estado real del pipeline: `IDLE`, `LISTENING`,
 `TRANSCRIBING`, `THINKING` o `SPEAKING`. Durante una interrupción adaptativa la
-barra puede mostrar `LISTENING` mientras el asistente sigue hablando; si el
-onset resulta ser ruido, un carraspeo o un backchannel, vuelve a `THINKING` o
-`SPEAKING` automáticamente.
+barra puede mostrar `LISTENING` mientras el asistente sigue hablando con el
+volumen atenuado; si el onset resulta ser ruido o un relleno neutro («mmm»), el
+volumen vuelve y la barra muestra `THINKING` o `SPEAKING` automáticamente.
 
 La respuesta del asistente aparece en el historial de la conversación según se
 genera, con un cursor `▌` mientras sigue recibiendo tokens. El historial es

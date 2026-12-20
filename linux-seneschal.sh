@@ -15,8 +15,9 @@
 #   - TTS: Phonon 40m local (ptts, q8) en CPU por defecto, con 25 voces
 #     españolas; no consume VRAM. Kokoro sigue disponible con
 #     SENECHAL_TTS_PROVIDER=kokoro (magpie-tts no se usa).
-#   - Turn-taking: política conversacional (merge de pausas), backchannel,
-#     re-engage, interrupción adaptativa y EOT Smart Turn v3.2 local.
+#   - Turn-taking: política conversacional con presupuesto desde el fin del
+#     habla, espera silenciosa, interrupción adaptativa con ducking (parciales
+#     de Parakeet) y EOT Smart Turn v3.2 local.
 #
 # Requisitos de build en Debian/Ubuntu (una sola vez):
 #   sudo apt-get install -y pkg-config libssl-dev libasound2-dev libclang-dev cmake build-essential

@@ -260,6 +260,7 @@ pub async fn tts_task(
                 // the follow-up answer does not briefly flash `Idle`.
                 if end_of_turn {
                     try_set_idle(&pipeline_state_tx, &tui_tx, &announcement_window);
+                    first_sentence = true;
                 }
             }
             Some(_) => continue,

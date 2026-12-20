@@ -119,21 +119,17 @@ Ordered roughly by effort. A and B are tunings of the existing mechanism; C–E 
 
 A pragmatic combination supported by the evidence: **B first** (fix the false-cut failure), then **A** (regain latency), with **E** as the structural route to serve fast commands and long explanations under one configuration; **D** covers dictation until E exists.
 
-> **Implementation update (2026-12-07):** the structural part of **E** is now
-> implemented in `src/voice/policy.rs` and wired into `VoiceController`. The
-> policy separates acoustic segments from logical turns, supports
-> `legacy`/`command`/`conversation`/`dictation` profiles, and optionally scores
-> each closed segment with Smart Turn v3.2 (`--features eot-smart-turn` plus a
-> pinned `EOT_MODEL_PATH`/`EOT_MODEL_SHA256`). The same change adds early
-> scoring from `EotCandidate`, soft backchannels, one re-engage before commit,
-> adaptive interruption (`sí`/`no`) and an in-session pause EMA. See
+> **Implementation update (2026-12-19):** the structural part of **E** lives in
+> `src/voice/policy.rs` and `VoiceController`. The commit budget is anchored at
+> the estimated real speech end, so VAD/ASR latency already consumes it; a
+> high-confidence Smart Turn final dispatches immediately and a low-confidence
+> one waits to max hold. Listener signals (`Mmm.`), re-engage prompts, the pause
+> EMA and automatic keyword-based command detection were removed. Adaptive
+> interruption now ducks active playback and uses live partials (Parakeet) to
+> cancel only on real content; neutral fillers are ignored and `sí`/`no` are
+> real turns. See
 > [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
-> Speculative LLM generation remains a follow-up because it needs a
-> provisional-turn protocol across the LLM, DB/session and TTS actors. Smart
-> Turn now starts at the acoustic close for both legacy `EotCandidate` and
-> Nemotron `UtteranceReady`; `TURN_OVERLAP_ASR_GRACE` can similarly overlap a
-> slow ASR final with the high-confidence short grace. Low/mid EOT, incomplete
-> tails, explicit waits and max-hold/re-engage rules are unchanged.
+> Speculative LLM generation remains a follow-up.
 
 ## 8. Open questions
 

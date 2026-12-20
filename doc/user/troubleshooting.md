@@ -66,13 +66,17 @@ mensajes nuevos.
 ## Latencia alta
 
 - Usa el perfil `command` para órdenes o mantén `conversation` y revisa la
-  espera configurada.
-- Si oyes `Mmm.` o «¿Quieres continuar?» demasiado a menudo, revisa
-  `TURN_ADAPTIVE_ENABLED`, `TURN_BACKCHANNEL_MS` y `TURN_REENGAGE_ENABLED`: esas
-  señales sólo se emiten en esperas máximas reales y la gracia adaptativa ya no
-  aprende de las respuestas posteriores a una señal.
-- Con Smart Turn, prueba `TURN_OVERLAP_ASR_GRACE=1` en un entorno de prueba: sólo
-  solapa ASR con la gracia corta de alta confianza.
+  espera configurada. El presupuesto de `TURN_COMMIT_GRACE_MS` ya cuenta el
+  cierre del VAD y el ASR desde el final del habla.
+- Las señales `Mmm.` y «¿Quieres continuar?» y el tono de procesamiento están
+  desactivados por defecto; si aparecen, revisa una configuración antigua o un
+  fichero externo.
+- Con Smart Turn, un EOT alto despacha en cuanto llega el ASR; un EOT bajo
+  espera hasta `TURN_MAX_HOLD_MS`. «Déjame pensar» mantiene el turno en silencio
+  hasta que el usuario continúa.
+- En modo adaptativo, el asistente atenúa su volumen al oír voz y usa los
+  parciales de Parakeet para distinguir rellenos de interrupciones reales. Con
+  Nemotron no hay parciales y la decisión llega con el final.
 - Revisa en los logs `performance` el cierre VAD, final ASR, commit, primer token
   y primer callback de audio por separado.
 - Comprueba la latencia del LLM y del STT por separado.

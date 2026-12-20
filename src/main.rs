@@ -3758,6 +3758,10 @@ fn build_runtime_capabilities(
             endpoint: tts_endpoint,
             auth_configured: false,
         },
+        turn_policy: config.turn_policy.clone(),
+        interruption_mode: config.interruption_mode.clone(),
+        partial_interruption: config.stt_provider != "nemotron" && config.stt_live_enabled,
+        backchannels_enabled: false,
         deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {
             provider: "deep_worker".to_string(),
             model: config.deep_worker_model.clone(),

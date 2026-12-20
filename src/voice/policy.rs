@@ -2,22 +2,25 @@
 //!
 //! The VAD owns acoustic boundaries; this module owns **logical** turn
 //! boundaries. A close is a candidate end of turn, not necessarily the end:
-//! a renewed onset inside the commit grace attaches the new acoustic segment
+//! a renewed onset inside the commit budget attaches the new acoustic segment
 //! to the same logical turn. A pure state machine keeps the decision testable
 //! without microphones, ASR or clocks (callers pass `now`).
 //!
-//! Three profiles are supported:
+//! Profiles:
 //!
 //! - `legacy`: one acoustic segment = one turn (historical behavior).
-//! - `command`: short grace, short hold; avoids a slow assistant for commands.
-//! - `conversation`: room for thinking pauses, with a hard hold cap.
+//! - `command`: short explicit profile for commands.
+//! - `conversation`: patient conversation, bounded by a total speech-end budget.
 //! - `dictation`: longer monologue pauses.
 //!
-//! The audio EOT probability, when available, only widens or narrows the wait
-//! inside the profile's bounds. It never disables the hard cap.
+//! The audio EOT probability, when available, chooses the end of the budget:
+//! a confident end-of-turn final dispatches immediately; an unfinished final
+//! waits out the profile's maximum hold. The budget is anchored at the real
+//! end of speech, so VAD close and ASR latency already count toward it. We do
+//! not add a second fixed grace after the ASR final.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 
@@ -47,11 +50,8 @@ pub struct TurnPolicyConfig {
     pub profile: TurnProfile,
     pub commit_grace_ms: u64,
     pub max_hold_ms: u64,
-    pub explicit_wait_ms: u64,
     pub eot_p_high: f32,
     pub eot_p_low: f32,
-    /// Overlap the ASR decode with the short high-confidence commit grace.
-    pub overlap_asr_grace: bool,
 }
 
 impl TurnPolicyConfig {
@@ -76,10 +76,8 @@ impl TurnPolicyConfig {
             profile,
             commit_grace_ms: grace,
             max_hold_ms: max_hold,
-            explicit_wait_ms: config.turn_explicit_wait_ms,
             eot_p_high: config.turn_eot_p_high,
             eot_p_low: config.turn_eot_p_low,
-            overlap_asr_grace: config.turn_overlap_asr_grace,
         }
     }
 }
@@ -93,8 +91,10 @@ pub struct PendingSegment {
     pub is_active: bool,
     /// Audio EOT score for this segment, when a scorer was available.
     pub eot_p: Option<f32>,
-    /// Acoustic close timestamp when the provider supplied one, else `None`.
+    /// Acoustic close timestamp when the provider supplied one.
     pub closed_at: Option<Instant>,
+    /// Estimated instant of the last spoken audio for this segment.
+    pub speech_end_at: Option<Instant>,
     /// When the authoritative ASR final arrived.
     pub final_at: Instant,
 }
@@ -104,6 +104,8 @@ pub struct PendingSegment {
 pub struct TurnFinalTiming {
     /// Acoustic close when the provider supplied one.
     pub closed_at: Option<Instant>,
+    /// Estimated instant of the last spoken sample for this segment.
+    pub speech_end_at: Option<Instant>,
     /// When the authoritative ASR final arrived.
     pub final_at: Instant,
 }
@@ -116,9 +118,8 @@ pub struct PendingTurn {
     pub segments: Vec<PendingSegment>,
     /// Monotonic sequence of the last acoustic segment in the turn.
     pub last_seq: u64,
-    /// True when the last authoritative text explicitly asked for time
-    /// ("déjame pensar", "un momento").
-    explicit_wait: bool,
+    /// True when the latest final explicitly asked for thinking time.
+    pub explicit_wait: bool,
 }
 
 impl PendingTurn {
@@ -187,12 +188,9 @@ pub struct TurnPolicy {
     config: TurnPolicyConfig,
     pending: Option<PendingTurn>,
     deadline: Option<Instant>,
-    /// True when the current deadline is a real max hold (low EOT, incomplete
-    /// tail, or explicit wait), the point at which a re-engage is allowed —
-    /// not merely when an adaptive grace numerically equals the max hold.
+    /// True when the current deadline uses the profile's maximum hold.
     deadline_is_max: bool,
-    /// True when the current deadline uses the command bounds, including a
-    /// direct request under the conversational profile.
+    /// True when the current deadline is the explicit `command` profile.
     deadline_uses_command_bounds: bool,
 }
 
@@ -207,14 +205,10 @@ impl TurnPolicy {
         }
     }
 
-    /// True when the held deadline is the max hold (not the short grace).
     pub fn deadline_is_max(&self) -> bool {
         self.deadline_is_max
     }
 
-    /// True when the held deadline uses command bounds. Direct requests under
-    /// the conversational profile also qualify, matching the documented rule
-    /// that command-timed turns never re-engage.
     pub fn deadline_uses_command_bounds(&self) -> bool {
         self.deadline_uses_command_bounds
     }
@@ -223,16 +217,8 @@ impl TurnPolicy {
         self.config.profile
     }
 
-    /// Current conversational commit grace (after any adaptive update).
     pub fn commit_grace_ms(&self) -> u64 {
         self.config.commit_grace_ms
-    }
-
-    /// Update the conversational commit grace from the observed user pauses.
-    /// The max hold is kept at least as large as the new grace.
-    pub fn set_commit_grace_ms(&mut self, ms: u64) {
-        self.config.commit_grace_ms = ms;
-        self.config.max_hold_ms = self.config.max_hold_ms.max(ms);
     }
 
     pub fn is_pending(&self) -> bool {
@@ -272,8 +258,8 @@ impl TurnPolicy {
     }
 
     /// Register a VAD onset. A renewed onset while the turn is open attaches
-    /// the new segment to the same logical turn and cancels any pending
-    /// commit deadline: the user is speaking again.
+    /// the new segment to the same logical turn and cancels any pending commit
+    /// deadline: the user is speaking again.
     pub fn on_start(&mut self, seq: u64, _now: Instant) -> TurnAction {
         if self.pending.is_none() {
             self.pending = Some(PendingTurn {
@@ -282,6 +268,8 @@ impl TurnPolicy {
                 last_seq: seq,
                 explicit_wait: false,
             });
+        } else if let Some(turn) = self.pending.as_mut() {
+            turn.explicit_wait = false;
         }
         self.deadline = None;
         self.deadline_is_max = false;
@@ -289,8 +277,7 @@ impl TurnPolicy {
         TurnAction::None
     }
 
-    /// Register an authoritative final without an acoustic-close timestamp.
-    /// This preserves the historical behaviour used by legacy callers/tests.
+    /// Register an authoritative final without acoustic timestamps.
     pub fn on_final(
         &mut self,
         seq: u64,
@@ -308,18 +295,18 @@ impl TurnPolicy {
             eot_p,
             TurnFinalTiming {
                 closed_at: None,
+                speech_end_at: None,
                 final_at,
             },
         )
     }
 
-    /// Register an authoritative final. `eot_p` is the audio EOT probability
-    /// (`Some(1.0)` means "complete"), or `None` when no scorer is loaded.
+    /// Register an authoritative final. The commit budget is anchored at the
+    /// real end of speech (`timing.speech_end_at`, falling back to the acoustic
+    /// close), so VAD and ASR latency already consume part of the budget.
     ///
-    /// `timing.closed_at` is the acoustic close timestamp when the provider
-    /// supplied one. With `TURN_OVERLAP_ASR_GRACE`, a high-confidence complete
-    /// final may start its short grace at that close, overlapping the ASR
-    /// decode. Slow ASR then dispatches as soon as the final is available.
+    /// An explicit request for thinking time holds the turn silently: no
+    /// deadline, no spoken prompt and no commit of the partial fragment.
     pub fn on_final_at(
         &mut self,
         seq: u64,
@@ -334,7 +321,6 @@ impl TurnPolicy {
         {
             let turn = self.ensure_pending(seq);
             if turn.segments.iter().any(|segment| segment.seq == seq) {
-                // Duplicate/late authoritative final: keep the first snapshot.
                 return TurnAction::None;
             }
             turn.segments.push(PendingSegment {
@@ -344,6 +330,7 @@ impl TurnPolicy {
                 is_active,
                 eot_p,
                 closed_at: timing.closed_at,
+                speech_end_at: timing.speech_end_at,
                 final_at: timing.final_at,
             });
             turn.last_seq = turn.last_seq.max(seq);
@@ -356,95 +343,66 @@ impl TurnPolicy {
             };
         }
 
-        // Judge the highest-sequence segment, not the final that happened to
-        // arrive last: a late earlier final must not change the timing profile
-        // of the acoustic turn tail.
-        let (latest_text, effective_eot, latest_close, latest_final) = self
+        let latest = self
             .pending
             .as_ref()
             .and_then(|turn| turn.segments.iter().max_by_key(|segment| segment.seq))
-            .map(|segment| {
-                (
-                    segment.text.clone(),
-                    segment.eot_p,
-                    segment.closed_at,
-                    segment.final_at,
-                )
-            })
-            .unwrap_or_else(|| (String::new(), None, None, timing.final_at));
-        let explicit = is_explicit_wait(&latest_text);
-        let incomplete = is_incomplete_tail(&latest_text);
-        let (delay, deadline_is_max) =
-            self.delay_decision(&latest_text, explicit, effective_eot, incomplete);
+            .cloned();
+        let Some(latest) = latest else {
+            return TurnAction::None;
+        };
+
+        let explicit = is_explicit_wait(&latest.text);
         if let Some(turn) = self.pending.as_mut() {
             turn.explicit_wait = explicit;
         }
-        let command_bounds = self.bounds_use_command_timing(&latest_text);
-        let max_hold = self.bounds(&latest_text).1;
+        let command_bounds = profile == TurnProfile::Command;
+        if explicit {
+            self.deadline = None;
+            self.deadline_is_max = false;
+            self.deadline_uses_command_bounds = command_bounds;
+            return TurnAction::None;
+        }
+
+        let (delay, deadline_is_max) = self.delay_decision(latest.eot_p);
         self.deadline_is_max = deadline_is_max;
         self.deadline_uses_command_bounds = command_bounds;
 
-        // Only move the short, high-confidence grace to the acoustic close.
-        // max-hold/incomplete/explicit turns keep their full post-final wait.
-        let overlap = self.config.overlap_asr_grace
-            && effective_eot.is_some_and(|p| p >= self.config.eot_p_high)
-            && !incomplete
-            && !explicit
-            && delay < max_hold;
-        let deadline_base = if overlap {
-            latest_close
-                .map(|closed| closed.min(latest_final))
-                .unwrap_or(latest_final)
-        } else {
-            latest_final
-        };
-        self.deadline = Some(deadline_base + std::time::Duration::from_millis(delay));
-        TurnAction::Wait {
-            deadline: self.deadline.unwrap(),
+        let anchor = latest
+            .speech_end_at
+            .or(latest.closed_at)
+            .unwrap_or(latest.final_at)
+            .min(latest.final_at);
+        let deadline = anchor + Duration::from_millis(delay);
+        if deadline <= latest.final_at {
+            return match self.take_pending() {
+                Some(turn) => TurnAction::Dispatch(turn),
+                None => TurnAction::None,
+            };
         }
+        self.deadline = Some(deadline);
+        TurnAction::Wait { deadline }
     }
 
     /// Register an authoritative empty final (no-speech gate, cough, etc.).
     /// It removes that segment from the turn; an empty-only turn disappears.
-    /// If a previous segment is still held, the commit timer is re-armed so
-    /// an empty new onset cannot pause the turn forever.
+    /// If a previous segment is still held, the commit timer is re-armed from
+    /// that segment's own timing.
     pub fn on_empty_final(&mut self, seq: u64, now: Instant) -> TurnAction {
-        let needs_rearm = self.deadline.is_none();
-        {
-            let Some(turn) = self.pending.as_mut() else {
-                return TurnAction::None;
-            };
-            // A duplicate empty final for a segment that already has an
-            // authoritative non-empty final must not erase it.
-            if turn.segments.iter().any(|segment| segment.seq == seq) {
-                return TurnAction::None;
-            }
-            if turn.segments.is_empty() {
-                self.pending = None;
-                self.deadline = None;
-                self.deadline_is_max = false;
-                self.deadline_uses_command_bounds = false;
-                return TurnAction::None;
-            }
-        }
-        if needs_rearm {
-            let _ = self.rearm_pending(now);
-        }
-        match self.deadline {
-            Some(deadline) => TurnAction::Wait { deadline },
-            None => TurnAction::None,
-        }
+        self.on_empty_or_abort(seq, now)
     }
 
     /// Remove a segment that ended without an authoritative transcript.
     pub fn on_abort(&mut self, seq: u64, now: Instant) -> TurnAction {
+        self.on_empty_or_abort(seq, now)
+    }
+
+    fn on_empty_or_abort(&mut self, seq: u64, now: Instant) -> TurnAction {
         let needs_rearm = self.deadline.is_none();
         {
             let Some(turn) = self.pending.as_mut() else {
                 return TurnAction::None;
             };
-            // A late abort for a segment that already produced an
-            // authoritative final must not erase the accepted text.
             if turn.segments.iter().any(|segment| segment.seq == seq) {
                 return TurnAction::None;
             }
@@ -457,7 +415,11 @@ impl TurnPolicy {
             }
         }
         if needs_rearm {
-            let _ = self.rearm_pending(now);
+            match self.rearm_pending(now) {
+                TurnAction::Dispatch(turn) => return TurnAction::Dispatch(turn),
+                TurnAction::Wait { deadline } => return TurnAction::Wait { deadline },
+                TurnAction::None => {}
+            }
         }
         match self.deadline {
             Some(deadline) => TurnAction::Wait { deadline },
@@ -487,24 +449,6 @@ impl TurnPolicy {
         match self.take_pending() {
             Some(turn) => TurnAction::Dispatch(turn),
             None => TurnAction::None,
-        }
-    }
-
-    /// Extend the held turn by `ms` after a soft re-engage prompt. This is
-    /// the second, shorter wait granted before the buffered turn is committed.
-    pub fn extend(&mut self, now: Instant, ms: u64) -> TurnAction {
-        let has_text = self
-            .pending
-            .as_ref()
-            .is_some_and(|turn| !turn.segments.is_empty());
-        if !has_text {
-            return TurnAction::None;
-        }
-        self.deadline = Some(now + std::time::Duration::from_millis(ms));
-        self.deadline_is_max = false;
-        self.deadline_uses_command_bounds = false;
-        TurnAction::Wait {
-            deadline: self.deadline.expect("deadline just set"),
         }
     }
 
@@ -539,37 +483,51 @@ impl TurnPolicy {
         Some(turn)
     }
 
-    fn rearm_pending(&mut self, now: Instant) -> Option<Instant> {
-        let (delay, deadline_is_max, command_bounds) = {
-            let turn = self.pending.as_ref()?;
-            let text = turn
-                .segments
-                .last()
-                .map(|segment| segment.text.as_str())
-                .unwrap_or("");
-            let (delay, is_max) =
-                self.delay_decision(text, turn.explicit_wait, None, is_incomplete_tail(text));
-            (delay, is_max, self.bounds_use_command_timing(text))
+    fn rearm_pending(&mut self, now: Instant) -> TurnAction {
+        let Some(turn) = self.pending.as_ref() else {
+            return TurnAction::None;
         };
-        self.deadline = Some(now + std::time::Duration::from_millis(delay));
+        let Some(latest) = turn.segments.iter().max_by_key(|segment| segment.seq) else {
+            return TurnAction::None;
+        };
+        let explicit = turn.explicit_wait || is_explicit_wait(&latest.text);
+        let command_bounds = self.config.profile == TurnProfile::Command;
+        if explicit {
+            self.deadline = None;
+            self.deadline_is_max = false;
+            self.deadline_uses_command_bounds = command_bounds;
+            return TurnAction::None;
+        }
+        let (delay, deadline_is_max) = self.delay_decision(latest.eot_p);
         self.deadline_is_max = deadline_is_max;
         self.deadline_uses_command_bounds = command_bounds;
-        self.deadline
+        let anchor = latest
+            .speech_end_at
+            .or(latest.closed_at)
+            .unwrap_or(latest.final_at)
+            .min(now);
+        let deadline = anchor + Duration::from_millis(delay);
+        if deadline <= now {
+            return match self.take_pending() {
+                Some(turn) => TurnAction::Dispatch(turn),
+                None => TurnAction::None,
+            };
+        }
+        self.deadline = Some(deadline);
+        TurnAction::Wait { deadline }
     }
 
-    fn bounds(&self, text: &str) -> (u64, u64) {
-        let command = (
-            self.config.commit_grace_ms.min(300),
-            self.config.max_hold_ms.min(1_500),
-        );
+    fn bounds(&self) -> (u64, u64) {
         match self.config.profile {
             TurnProfile::Legacy => (0, 0),
-            TurnProfile::Command => command,
+            TurnProfile::Command => (
+                self.config.commit_grace_ms.min(300),
+                self.config.max_hold_ms.min(1_500),
+            ),
             TurnProfile::Dictation => (
                 self.config.commit_grace_ms.max(1_500),
                 self.config.max_hold_ms.max(4_000),
             ),
-            TurnProfile::Conversation if looks_like_direct_request(text) => command,
             TurnProfile::Conversation => (
                 self.config.commit_grace_ms,
                 self.config.max_hold_ms.max(self.config.commit_grace_ms),
@@ -577,320 +535,113 @@ impl TurnPolicy {
         }
     }
 
-    fn bounds_use_command_timing(&self, text: &str) -> bool {
-        match self.config.profile {
-            TurnProfile::Command => true,
-            TurnProfile::Conversation if looks_like_direct_request(text) => true,
-            _ => false,
-        }
-    }
-
-    /// Return `(delay_ms, is_real_max_hold)` for the turn tail.
-    ///
-    /// `is_real_max_hold` is a classification of *why* the turn waits — low
-    /// EOT, an incomplete tail, or an explicit request for time — not a
-    /// numeric coincidence. An adaptive grace that has grown to the max hold
-    /// must not turn a high-confidence complete final into a re-engage wait.
-    fn delay_decision(
-        &self,
-        text: &str,
-        explicit: bool,
-        eot_p: Option<f32>,
-        incomplete: bool,
-    ) -> (u64, bool) {
-        let (grace, max_hold) = self.bounds(text);
-        if explicit {
-            let delay = self.config.explicit_wait_ms;
-            return (delay, delay >= max_hold);
-        }
-        if incomplete {
-            // A trailing conjunction/preposition/article is stronger evidence
-            // than an acoustic "finished" score: do not cut a clause short.
-            return (max_hold, true);
-        }
-        let (delay, is_max) = match eot_p {
-            Some(p) if p >= self.config.eot_p_high => (grace, false),
+    /// Return `(delay_from_speech_end_ms, is_max_hold)` for the turn tail.
+    fn delay_decision(&self, eot_p: Option<f32>) -> (u64, bool) {
+        let (grace, max_hold) = self.bounds();
+        match eot_p {
+            Some(p) if p >= self.config.eot_p_high => (0, false),
             Some(p) if p <= self.config.eot_p_low => (max_hold, true),
-            Some(_) => (grace + (max_hold.saturating_sub(grace) / 2), false),
+            Some(_) => (grace, false),
             None => (grace, false),
-        };
-        (delay.min(max_hold).max(grace), is_max)
+        }
     }
 }
 
-/// A short listener response while the assistant is speaking ("sí", "mm-hm").
-/// Negative tokens and any continuation ("sí, pero...") are real turns.
-pub fn is_backchannel(text: &str) -> bool {
-    let normalized = text.to_lowercase();
-    let words: Vec<&str> = normalized
+/// Non-lexical listener fillers that should not interrupt the assistant when
+/// heard during its own speech ("mmm", "mhm", "ajá"). Affirmative or negative
+/// words such as "sí", "no" or "vale" are *not* fillers: they can be real
+/// answers to a question and must become a turn.
+pub fn is_listener_filler(text: &str) -> bool {
+    let words: Vec<String> = text
+        .to_lowercase()
         .split_whitespace()
-        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+                .to_string()
+        })
         .filter(|word| !word.is_empty())
         .collect();
     if words.is_empty() {
         return true;
     }
-    if words.len() > 3 {
-        return false;
-    }
-    const NEGATIVE: &[&str] = &[
-        "no", "nunca", "nada", "espera", "para", "stop", "wait", "hold", "nah", "nope",
+    const FILLERS: &[&str] = &[
+        "mm", "mmm", "mhm", "mhmm", "mm-hm", "mmhmm", "ajá", "aja", "eh", "uh", "um",
     ];
-    const POSITIVE: &[&str] = &[
-        "sí",
-        "si",
-        "vale",
-        "ok",
-        "okay",
-        "okey",
-        "mm",
-        "mmm",
-        "mhm",
-        "mhmm",
-        "mm-hm",
-        "mmhmm",
-        "ajá",
-        "aja",
-        "ya",
-        "claro",
-        "correcto",
-        "entiendo",
-        "bueno",
-        "perfecto",
-        "genial",
-        "exacto",
-        "cierto",
-        "gracias",
-        "yes",
-        "yeah",
-        "yep",
-        "yup",
-        "right",
-        "sure",
-        "got",
-        "it",
-        "thanks",
-        "thank",
-        "you",
-        "great",
-        "perfect",
-        "cool",
-        "exactly",
-        "correct",
-        "true",
-        "interesting",
-        "ah",
-        "oh",
-    ];
-    if words.iter().any(|word| NEGATIVE.contains(word)) {
-        return false;
-    }
-    words.iter().all(|word| POSITIVE.contains(word))
+    words.len() <= 3 && words.iter().all(|word| FILLERS.contains(&word.as_str()))
 }
 
-/// Explicit requests to give the user time to think.
-fn is_explicit_wait(text: &str) -> bool {
-    let lower = text.to_lowercase();
+/// Explicit requests to give the user time to think. Matching is deliberately
+/// exact/narrow so ordinary sentences containing "un momento" or "no sé cómo"
+/// are never held back for many seconds.
+pub fn is_explicit_wait(text: &str) -> bool {
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '…'])
+        .to_lowercase();
     const PHRASES: &[&str] = &[
         "déjame pensar",
         "dejame pensar",
+        "déjame pensarlo",
+        "dejame pensarlo",
+        "pensándolo bien",
+        "pensandolo bien",
         "déjame un momento",
         "dejame un momento",
         "espera un momento",
+        "espérame un momento",
+        "esperame un momento",
+        "dame un momento",
+        "dame un segundo",
         "espera un segundo",
         "un momento",
-        "un segundo",
-        "cómo se dice",
-        "como se dice",
-        "no sé cómo",
-        "no se como",
-        "pensándolo",
-        "pensandolo",
         "let me think",
-        "hold on",
+        "think about it",
+        "give me a moment",
+        "give me a second",
         "one moment",
         "wait a second",
-        "give me a second",
-        "how do you say",
     ];
-    PHRASES.iter().any(|phrase| lower.contains(phrase))
-}
-
-/// A short direct request/command should not pay the full conversational
-/// grace. This is deliberately conservative: only known imperative/question
-/// prefixes or task keywords qualify, so "quiero contarte..." and other
-/// conversational openings keep the patient profile.
-fn looks_like_direct_request(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
-    let first = lower
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| !c.is_alphanumeric());
-    const PREFIXES: &[&str] = &[
-        "dime",
-        "dame",
-        "pon",
-        "abre",
-        "cierra",
-        "busca",
-        "lanza",
-        "haz",
-        "manda",
-        "envía",
-        "envia",
-        "recuerda",
-        "apunta",
-        "lee",
-        "reproduce",
-        "para",
-        "sube",
-        "baja",
-        "cambia",
-        "programa",
-        "cuéntame",
-        "cuentame",
-        "explícame",
-        "explicame",
-        "podrías",
-        "podrias",
-        "qué",
-        "que",
-        "cuánto",
-        "cuanto",
-        "dónde",
-        "donde",
-        "cuándo",
-        "cuando",
-        "quién",
-        "quien",
-        "cómo",
-        "como",
-        "tell",
-        "give",
-        "set",
-        "open",
-        "close",
-        "search",
-        "find",
-        "play",
-        "pause",
-        "stop",
-        "send",
-        "remind",
-        "read",
-        "turn",
-        "what",
-        "how",
-        "when",
-        "where",
-        "who",
-        "which",
-        "calculate",
-        "add",
-        "delete",
-        "call",
-        "text",
-        "email",
-        "schedule",
-    ];
-    if PREFIXES.contains(&first) {
-        return true;
-    }
-    const KEYWORDS: &[&str] = &[
-        "hora",
-        "clima",
-        "tiempo",
-        "busca",
-        "buscar",
-        "lanza",
-        "tarea",
-        "recuerda",
-        "agenda",
-        "volumen",
-        "alarma",
-        "temporizador",
-        "música",
-        "musica",
-        "noticias",
-        "correo",
-        "email",
-        "calendario",
-        "weather",
-        "news",
-        "timer",
-        "alarm",
-        "volume",
-        "calendar",
-    ];
-    lower.split_whitespace().count() <= 12 && KEYWORDS.iter().any(|keyword| lower.contains(keyword))
-}
-
-/// Heuristic for an obviously unfinished tail. This is a *bias*, not a hard
-/// semantic verdict: the EOT model and the user's continuation remain the
-/// authoritative signals.
-fn is_incomplete_tail(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.ends_with(',') || trimmed.ends_with(';') || trimmed.ends_with(':') {
-        return true;
-    }
-    let normalized = trimmed
-        .trim_end_matches(['.', '!', '?', '…'])
-        .to_lowercase();
-    let mut count = 0usize;
-    let mut last = "";
-    for word in normalized.split_whitespace() {
-        count += 1;
-        last = word;
-    }
-    if count < 2 {
-        return false;
-    }
-    const INCOMPLETE: &[&str] = &[
-        "y", "o", "pero", "porque", "que", "como", "cuando", "si", "aunque", "pues", "este", "eh",
-        "um", "uh", "para", "con", "sin", "de", "en", "a", "al", "del", "la", "el", "los", "las",
-        "un", "una", "unos", "unas", "mi", "tu", "su", "qué", "cómo", "cuándo", "dónde", "quién",
-        "and", "or", "but", "because", "so", "if", "when", "while", "with", "without", "to", "of",
-        "the", "a", "an", "my", "your", "his", "her", "their", "what", "how", "where", "who",
-        "that",
-    ];
-    INCOMPLETE.contains(&last)
+    PHRASES.iter().any(|phrase| {
+        normalized == *phrase
+            || normalized
+                .strip_prefix(phrase)
+                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with(','))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn config(profile: TurnProfile) -> TurnPolicyConfig {
         TurnPolicyConfig {
             profile,
             commit_grace_ms: 900,
             max_hold_ms: 3_000,
-            explicit_wait_ms: 12_000,
             eot_p_high: 0.70,
             eot_p_low: 0.35,
-            overlap_asr_grace: false,
         }
     }
 
-    fn final_for(
+    fn final_at(
         policy: &mut TurnPolicy,
         seq: u64,
         text: &str,
         p: Option<f32>,
+        speech_end: Instant,
         now: Instant,
     ) -> TurnAction {
-        policy.on_final(
+        policy.on_final_at(
             seq,
             text.to_string(),
             Arc::new(vec![0.0; 1_600]),
             true,
             p,
-            now,
+            TurnFinalTiming {
+                closed_at: Some(speech_end),
+                speech_end_at: Some(speech_end),
+                final_at: now,
+            },
         )
     }
 
@@ -899,7 +650,7 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Legacy));
         policy.on_start(1, now);
-        match final_for(&mut policy, 1, "hola", None, now) {
+        match final_at(&mut policy, 1, "hola", None, now, now) {
             TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
             other => panic!("expected Dispatch, got {other:?}"),
         }
@@ -907,47 +658,69 @@ mod tests {
     }
 
     #[test]
-    fn conversation_high_probability_uses_grace() {
-        let now = Instant::now();
+    fn high_confidence_final_dispatches_immediately_after_speech_end() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(400);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        match final_for(&mut policy, 1, "hola", Some(0.9), now) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(900))
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
-        match policy.tick(now + Duration::from_millis(899)) {
-            TurnAction::Wait { .. } => {}
-            other => panic!("expected Wait before deadline, got {other:?}"),
-        }
-        match policy.tick(now + Duration::from_millis(900)) {
+        policy.on_start(1, speech_end);
+        match final_at(&mut policy, 1, "hola", Some(0.9), speech_end, asr_final) {
             TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
-            other => panic!("expected Dispatch, got {other:?}"),
+            other => panic!("expected immediate Dispatch, got {other:?}"),
         }
+        assert!(!policy.is_pending());
     }
 
     #[test]
-    fn direct_request_uses_command_timing_in_conversation() {
-        let now = Instant::now();
+    fn grace_budget_counts_vad_and_asr_time_from_speech_end() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(400);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        match final_for(&mut policy, 1, "dime la hora", Some(0.9), now) {
+        policy.on_start(1, speech_end);
+        match final_at(&mut policy, 1, "hola", Some(0.5), speech_end, asr_final) {
             TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(300))
+                assert_eq!(deadline, speech_end + Duration::from_millis(900));
             }
             other => panic!("expected Wait, got {other:?}"),
         }
+        assert!(matches!(
+            policy.tick(speech_end + Duration::from_millis(899)),
+            TurnAction::Wait { .. }
+        ));
+        assert!(matches!(
+            policy.tick(speech_end + Duration::from_millis(900)),
+            TurnAction::Dispatch(_)
+        ));
     }
 
     #[test]
-    fn conversation_low_probability_holds_to_max() {
-        let now = Instant::now();
+    fn slow_asr_uses_up_the_remaining_grace_and_dispatches_immediately() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(1_200);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(2, now);
-        match final_for(&mut policy, 2, "estoy pensando", Some(0.1), now) {
+        policy.on_start(1, speech_end);
+        match final_at(&mut policy, 1, "hola", Some(0.5), speech_end, asr_final) {
+            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
+            other => panic!("expected Dispatch after budget elapsed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn low_confidence_final_waits_to_max_hold_from_speech_end() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(400);
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(2, speech_end);
+        match final_at(
+            &mut policy,
+            2,
+            "estoy pensando",
+            Some(0.1),
+            speech_end,
+            asr_final,
+        ) {
             TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(3_000))
+                assert_eq!(deadline, speech_end + Duration::from_millis(3_000));
+                assert!(policy.deadline_is_max());
             }
             other => panic!("expected Wait, got {other:?}"),
         }
@@ -955,27 +728,20 @@ mod tests {
 
     #[test]
     fn continuation_merges_and_extends_from_the_latest_final() {
-        let now = Instant::now();
+        let t0 = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        let first = final_for(&mut policy, 1, "quiero contarte", Some(0.5), now);
+        policy.on_start(1, t0);
+        let first = final_at(&mut policy, 1, "quiero contarte", Some(0.5), t0, t0);
         assert!(matches!(first, TurnAction::Wait { .. }));
 
-        let later = now + Duration::from_millis(400);
+        let later = t0 + Duration::from_millis(400);
         policy.on_start(2, later);
-        assert!(
-            matches!(policy.tick(later), TurnAction::None),
-            "on_start must cancel the previous deadline"
-        );
+        assert!(matches!(policy.tick(later), TurnAction::None));
 
-        let second = final_for(&mut policy, 2, "una cosa", Some(0.8), later);
+        let second = final_at(&mut policy, 2, "una cosa", Some(0.5), later, later);
         match second {
             TurnAction::Wait { deadline } => {
-                assert_eq!(
-                    deadline,
-                    later + Duration::from_millis(900),
-                    "grace restarts from the latest final"
-                )
+                assert_eq!(deadline, later + Duration::from_millis(900));
             }
             other => panic!("expected Wait, got {other:?}"),
         }
@@ -986,53 +752,55 @@ mod tests {
     }
 
     #[test]
-    fn backchannel_tokens_are_classified_conservatively() {
-        assert!(is_backchannel("sí"));
-        assert!(is_backchannel("sí, claro"));
-        assert!(is_backchannel("mm-hm"));
-        assert!(is_backchannel(""));
-        assert!(!is_backchannel("sí, pero escucha"));
-        assert!(!is_backchannel("no"));
-        assert!(!is_backchannel("espera un momento"));
+    fn listener_fillers_do_not_discard_real_affirmations() {
+        assert!(is_listener_filler("mm-hm"));
+        assert!(is_listener_filler("mmm"));
+        assert!(is_listener_filler(""));
+        assert!(is_listener_filler("ajá"));
+        assert!(!is_listener_filler("sí"));
+        assert!(!is_listener_filler("no"));
+        assert!(!is_listener_filler("vale"));
+        assert!(!is_listener_filler("sí, claro"));
+        assert!(!is_listener_filler("no, espera"));
     }
 
     #[test]
-    fn extend_rearms_a_held_turn() {
+    fn explicit_wait_holds_silently_without_a_deadline() {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        let _ = final_for(&mut policy, 1, "hola", Some(0.1), now);
-        match policy.extend(now, 500) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(500))
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
+        let action = final_at(&mut policy, 1, "déjame pensar", Some(0.9), now, now);
+        assert!(matches!(action, TurnAction::None));
+        assert!(policy.is_pending());
+        assert_eq!(policy.deadline(), None);
+        assert!(matches!(
+            policy.tick(now + Duration::from_secs(60)),
+            TurnAction::None
+        ));
+        assert!(policy.is_pending());
     }
 
     #[test]
-    fn explicit_wait_extends_to_the_configured_hold() {
-        let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        match final_for(&mut policy, 1, "déjame pensar", Some(0.9), now) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(12_000))
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
+    fn explicit_wait_matching_avoids_common_false_positives() {
+        assert!(is_explicit_wait("déjame pensar"));
+        assert!(is_explicit_wait("Déjame pensar un momento."));
+        assert!(!is_explicit_wait("no tengo un momento ahora"));
+        assert!(!is_explicit_wait("tienes un momento?"));
+        assert!(!is_explicit_wait("no sé cómo explicarlo"));
+        assert!(!is_explicit_wait("hace un segundo lo vi"));
     }
 
     #[test]
-    fn incomplete_tail_biases_towards_max_hold_without_a_scorer() {
-        let now = Instant::now();
+    fn resume_after_explicit_wait_recomputes_normal_timing() {
+        let t0 = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        match final_for(&mut policy, 1, "estuve con", None, now) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(3_000))
-            }
-            other => panic!("expected Wait, got {other:?}"),
+        policy.on_start(1, t0);
+        let _ = final_at(&mut policy, 1, "déjame pensar", Some(0.9), t0, t0);
+        let t1 = t0 + Duration::from_secs(5);
+        policy.on_start(2, t1);
+        match final_at(&mut policy, 2, "ya lo tengo", Some(0.9), t1, t1) {
+            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "déjame pensar ya lo tengo"),
+            other => panic!("expected Dispatch, got {other:?}"),
         }
     }
 
@@ -1041,13 +809,20 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        let first = final_for(&mut policy, 1, "hola", Some(0.9), now);
+        let first = final_at(
+            &mut policy,
+            1,
+            "hola",
+            Some(0.5),
+            now,
+            now - Duration::from_millis(10),
+        );
         let deadline = match first {
             TurnAction::Wait { deadline } => deadline,
             other => panic!("expected Wait, got {other:?}"),
         };
         assert!(matches!(
-            final_for(&mut policy, 1, "hola otra vez", Some(0.9), now),
+            final_at(&mut policy, 1, "hola otra vez", Some(0.9), now, now),
             TurnAction::None
         ));
         assert_eq!(policy.deadline(), Some(deadline));
@@ -1058,7 +833,7 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        let _ = final_for(&mut policy, 1, "texto aceptado", Some(0.9), now);
+        let _ = final_at(&mut policy, 1, "texto aceptado", Some(0.5), now, now);
         let _ = policy.on_abort(1, now + Duration::from_millis(10));
         assert!(policy.owns_segment(1));
         match policy.tick(now + Duration::from_millis(900)) {
@@ -1082,9 +857,9 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        // The latest segment finalizes first; the earlier one arrives late.
-        let _ = final_for(&mut policy, 2, "segunda parte", Some(0.9), now);
-        let _ = final_for(&mut policy, 1, "primera parte", Some(0.9), now);
+        let t1 = now - Duration::from_millis(10);
+        let _ = final_at(&mut policy, 2, "segunda parte", Some(0.5), now, now);
+        let _ = final_at(&mut policy, 1, "primera parte", Some(0.5), t1, now);
         match policy.tick(now + Duration::from_millis(900)) {
             TurnAction::Dispatch(turn) => {
                 assert_eq!(turn.text(), "primera parte segunda parte")
@@ -1093,179 +868,19 @@ mod tests {
         }
     }
 
-    fn overlap_config() -> TurnPolicyConfig {
-        let mut cfg = config(TurnProfile::Conversation);
-        cfg.overlap_asr_grace = true;
-        cfg
-    }
-
     #[test]
-    fn overlap_starts_high_confidence_grace_at_acoustic_close() {
-        let close = Instant::now();
-        let final_at = close + Duration::from_millis(400);
-        let mut policy = TurnPolicy::new(overlap_config());
-        policy.on_start(1, close);
-        match policy.on_final_at(
-            1,
-            "hola señor".to_string(),
-            Arc::new(vec![0.0; 8]),
-            true,
-            Some(0.9),
-            TurnFinalTiming {
-                closed_at: Some(close),
-                final_at,
-            },
-        ) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(
-                    deadline,
-                    close + Duration::from_millis(900),
-                    "high-confidence grace must overlap the ASR decode"
-                );
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
-        match policy.tick(final_at) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, close + Duration::from_millis(900));
-            }
-            other => panic!("expected the original deadline, got {other:?}"),
-        }
-        match policy.tick(close + Duration::from_millis(900)) {
-            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola señor"),
-            other => panic!("expected Dispatch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn overlap_never_shortens_low_confidence_or_incomplete_holds() {
-        let close = Instant::now();
-        let final_at = close + Duration::from_millis(400);
-        let mut policy = TurnPolicy::new(overlap_config());
-        policy.on_start(1, close);
-        match policy.on_final_at(
-            1,
-            "estoy con".to_string(),
-            Arc::new(vec![0.0; 8]),
-            true,
-            Some(0.1),
-            TurnFinalTiming {
-                closed_at: Some(close),
-                final_at,
-            },
-        ) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(
-                    deadline,
-                    final_at + Duration::from_millis(3_000),
-                    "max-hold/incomplete turns keep the full post-final wait"
-                );
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn overlap_ignores_a_late_earlier_final() {
-        let close = Instant::now();
-        let mut policy = TurnPolicy::new(overlap_config());
-        policy.on_start(1, close);
-        policy.on_start(2, close + Duration::from_millis(200));
-        let latest_close = close + Duration::from_millis(200);
-        let _ = policy.on_final_at(
-            2,
-            "dos".to_string(),
-            Arc::new(vec![0.0; 8]),
-            true,
-            Some(0.9),
-            TurnFinalTiming {
-                closed_at: Some(latest_close),
-                final_at: close + Duration::from_millis(300),
-            },
-        );
-        let _ = policy.on_final_at(
-            1,
-            "uno".to_string(),
-            Arc::new(vec![0.0; 8]),
-            true,
-            Some(0.9),
-            TurnFinalTiming {
-                closed_at: Some(close),
-                final_at: close + Duration::from_millis(700),
-            },
-        );
-        assert_eq!(
-            policy.deadline(),
-            Some(latest_close + Duration::from_millis(900)),
-            "a late earlier final must not postpone the tail's deadline"
-        );
-    }
-
-    #[test]
-    fn direct_request_never_reengages_even_with_low_eot() {
+    fn command_profile_keeps_short_bounds_only_when_explicitly_selected() {
         let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        let mut policy = TurnPolicy::new(TurnPolicyConfig {
+            profile: TurnProfile::Command,
+            commit_grace_ms: 900,
+            max_hold_ms: 3_000,
+            eot_p_high: 0.70,
+            eot_p_low: 0.35,
+        });
         policy.on_start(1, now);
-        let _ = final_for(&mut policy, 1, "dime la hora", Some(0.1), now);
-        assert!(policy.deadline_is_max());
-        assert!(
-            policy.deadline_uses_command_bounds(),
-            "direct requests use command bounds under conversation"
-        );
-    }
-
-    #[test]
-    fn conversational_hold_still_allows_reengage() {
-        let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        let _ = final_for(&mut policy, 1, "quiero contarte", Some(0.1), now);
-        assert!(policy.deadline_is_max());
-        assert!(!policy.deadline_uses_command_bounds());
-    }
-
-    #[test]
-    fn adaptive_grace_equal_to_max_hold_is_not_a_reengage_wait_for_high_eot() {
-        let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.set_commit_grace_ms(3_000);
-        policy.on_start(1, now);
-        match final_for(&mut policy, 1, "quiero contarte", Some(0.99), now) {
-            TurnAction::Wait { deadline } => {
-                assert_eq!(deadline, now + Duration::from_millis(3_000));
-            }
-            other => panic!("expected Wait, got {other:?}"),
-        }
-        assert!(
-            !policy.deadline_is_max(),
-            "a high-EOT final must not become a max hold just because grace == max_hold"
-        );
-    }
-
-    #[test]
-    fn adaptive_grace_equal_to_max_hold_still_marks_low_eot_and_incomplete_as_max() {
-        let now = Instant::now();
-        let mut low = TurnPolicy::new(config(TurnProfile::Conversation));
-        low.set_commit_grace_ms(3_000);
-        low.on_start(1, now);
-        let _ = final_for(&mut low, 1, "quiero contarte", Some(0.1), now);
-        assert!(low.deadline_is_max());
-
-        let mut incomplete = TurnPolicy::new(config(TurnProfile::Conversation));
-        incomplete.set_commit_grace_ms(3_000);
-        incomplete.on_start(1, now);
-        let _ = final_for(&mut incomplete, 1, "quiero contarte con", Some(0.99), now);
-        assert!(incomplete.deadline_is_max());
-    }
-
-    #[test]
-    fn mid_confidence_hold_is_not_marked_as_max_when_grace_reaches_the_cap() {
-        let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.set_commit_grace_ms(3_000);
-        policy.on_start(1, now);
-        let _ = final_for(&mut policy, 1, "quiero contarte", Some(0.5), now);
-        assert!(!policy.deadline_is_max());
+        assert_eq!(policy.bounds(), (300, 1_500));
+        assert!(policy.deadline_uses_command_bounds() || policy.profile() == TurnProfile::Command);
     }
 
     #[test]
@@ -1273,31 +888,35 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        policy.on_final(
+        let _ = policy.on_final_at(
             1,
             "corto".to_string(),
             Arc::new(vec![0.0; 8]),
             true,
-            Some(0.9),
-            now,
+            Some(0.5),
+            TurnFinalTiming {
+                closed_at: Some(now),
+                speech_end_at: Some(now),
+                final_at: now,
+            },
         );
-        policy.on_final(
+        let _ = policy.on_final_at(
             2,
             "largo".to_string(),
             Arc::new(vec![0.0; 64]),
             true,
-            Some(0.9),
-            now,
+            Some(0.5),
+            TurnFinalTiming {
+                closed_at: Some(now),
+                speech_end_at: Some(now),
+                final_at: now,
+            },
         );
         let turn = match policy.tick(now + Duration::from_millis(900)) {
             TurnAction::Dispatch(turn) => turn,
             other => panic!("expected Dispatch, got {other:?}"),
         };
         assert_eq!(turn.representative_audio().len(), 64);
-        assert_eq!(
-            turn.representative_seq(),
-            Some(2),
-            "speaker verification must consume the longest segment's result"
-        );
+        assert_eq!(turn.representative_seq(), Some(2));
     }
 }

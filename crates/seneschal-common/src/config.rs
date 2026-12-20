@@ -245,11 +245,13 @@ pub struct Config {
     /// (EOT_MODEL_SHA256). Required when `eot_model_path` is set.
     #[serde(default)]
     pub eot_model_sha256: Option<String>,
+    /// Listener fillers/re-engage are deprecated and disabled. Kept only so
+    /// old config files remain parseable and observable.
     /// Soft listener signal while a logical turn is held (TURN_BACKCHANNEL_MS).
     /// 0 disables it.
     #[serde(default = "default_turn_backchannel_ms")]
     pub turn_backchannel_ms: u64,
-    /// Master switch for the short backchannel phrase.
+    /// Deprecated master switch for the short backchannel phrase; ignored.
     #[serde(default = "default_backchannel_enabled")]
     pub backchannel_enabled: bool,
     /// Short phrase played as a listener signal ("Mmm.").
@@ -265,15 +267,14 @@ pub struct Config {
     #[serde(default = "default_reengage_phrase")]
     pub reengage_phrase: String,
     /// Interruption handling: `vad` cancels on every acoustic onset;
-    /// `adaptive` waits for a short transcript and ignores backchannels.
+    /// `adaptive` ducks playback at onset and uses live partials to cancel
+    /// only on real content (`sí`/`no` are turns; neutral fillers are not).
     #[serde(default = "default_interruption_mode")]
     pub interruption_mode: String,
-    /// How long an adaptive interruption waits before canceling when no
-    /// transcript has arrived yet (INTERRUPTION_MIN_MS).
+    /// Deprecated: no timeout-based cancellation is used.
     #[serde(default = "default_interruption_min_ms")]
     pub interruption_min_ms: u64,
-    /// Adapt the commit grace from this user's observed continuation pauses
-    /// (TURN_ADAPTIVE_ENABLED).
+    /// Deprecated: in-session pause EMA is disabled.
     #[serde(default = "default_turn_adaptive_enabled")]
     pub turn_adaptive_enabled: bool,
     /// EMA coefficient for the observed pause (higher = stickier history).
@@ -282,10 +283,8 @@ pub struct Config {
     /// Safety margin added to the learned pause before using it as grace.
     #[serde(default = "default_turn_adaptive_margin_ms")]
     pub turn_adaptive_margin_ms: u64,
-    /// Overlap the ASR decode with the high-confidence short commit grace
-    /// (TURN_OVERLAP_ASR_GRACE). When enabled, a high-EOT complete final may
-    /// commit from the acoustic close instead of waiting the full grace after
-    /// the ASR result. Never applies to max-hold/incomplete/explicit turns.
+    /// Deprecated: speech-end anchoring is always active.
+    /// Overlap the ASR decode with the high-confidence commit budget.
     #[serde(default = "default_turn_overlap_asr_grace")]
     pub turn_overlap_asr_grace: bool,
 
@@ -889,11 +888,11 @@ fn default_turn_eot_p_low() -> f32 {
 }
 
 fn default_turn_backchannel_ms() -> u64 {
-    1_500
+    0
 }
 
 fn default_backchannel_enabled() -> bool {
-    true
+    false
 }
 
 fn default_backchannel_phrase() -> String {
@@ -901,7 +900,7 @@ fn default_backchannel_phrase() -> String {
 }
 
 fn default_turn_reengage_enabled() -> bool {
-    true
+    false
 }
 
 fn default_turn_reengage_hold_ms() -> u64 {
@@ -921,7 +920,7 @@ fn default_interruption_min_ms() -> u64 {
 }
 
 fn default_turn_adaptive_enabled() -> bool {
-    true
+    false
 }
 
 fn default_turn_adaptive_alpha() -> f32 {
@@ -1962,6 +1961,42 @@ impl Config {
             );
         }
 
+        if !matches!(
+            self.turn_policy.to_lowercase().as_str(),
+            "legacy" | "command" | "conversation" | "dictation"
+        ) {
+            anyhow::bail!(
+                "Invalid TURN_POLICY '{}'. Values: legacy, command, conversation, dictation.",
+                self.turn_policy
+            );
+        }
+        if !matches!(
+            self.interruption_mode.to_lowercase().as_str(),
+            "vad" | "adaptive"
+        ) {
+            anyhow::bail!(
+                "Invalid INTERRUPTION_MODE '{}'. Values: vad, adaptive.",
+                self.interruption_mode
+            );
+        }
+        if !(0.0..=1.0).contains(&self.turn_eot_p_high)
+            || !(0.0..=1.0).contains(&self.turn_eot_p_low)
+            || self.turn_eot_p_high < self.turn_eot_p_low
+        {
+            anyhow::bail!(
+                "Invalid TURN_EOT_P_HIGH/TURN_EOT_P_LOW ({}/{}): must be in 0..=1 with high >= low.",
+                self.turn_eot_p_high,
+                self.turn_eot_p_low
+            );
+        }
+        if self.turn_commit_grace_ms > self.turn_max_hold_ms {
+            anyhow::bail!(
+                "TURN_COMMIT_GRACE_MS ({}) must not exceed TURN_MAX_HOLD_MS ({}).",
+                self.turn_commit_grace_ms,
+                self.turn_max_hold_ms
+            );
+        }
+
         // Deep Worker (issue #236): the mode must always be valid; the endpoint
         // fields are only required when the worker is enabled.
         if !matches!(
@@ -2291,6 +2326,38 @@ mod tests {
             let config = Config::from_env().unwrap();
             assert!(!config.turn_overlap_asr_grace);
         });
+    }
+
+    #[test]
+    fn turn_taking_defaults_disable_listener_signals_and_ema() {
+        let config = Config::embedded_defaults();
+        assert_eq!(config.turn_policy, "conversation");
+        assert_eq!(config.interruption_mode, "adaptive");
+        assert_eq!(config.turn_backchannel_ms, 0);
+        assert!(!config.backchannel_enabled);
+        assert!(!config.turn_reengage_enabled);
+        assert!(!config.turn_adaptive_enabled);
+    }
+
+    #[test]
+    fn turn_taking_validation_rejects_invalid_policy_mode_and_bounds() {
+        let mut config = Config::embedded_defaults();
+        config.turn_policy = "unknown".into();
+        assert!(config.validate().is_err());
+
+        let mut config = Config::embedded_defaults();
+        config.interruption_mode = "sometimes".into();
+        assert!(config.validate().is_err());
+
+        let mut config = Config::embedded_defaults();
+        config.turn_eot_p_high = 0.2;
+        config.turn_eot_p_low = 0.8;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::embedded_defaults();
+        config.turn_commit_grace_ms = 5_000;
+        config.turn_max_hold_ms = 3_000;
+        assert!(config.validate().is_err());
     }
 
     #[test]

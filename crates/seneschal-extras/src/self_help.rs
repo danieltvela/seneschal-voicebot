@@ -61,8 +61,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     topic!(
         "listening-modes",
         "Modos de escucha y turnos",
-        "Modo activo, ambiente, palabra de activación, perfiles de turno, barge-in y señales de espera.",
-        "modo activo ambiente wake word palabra activacion turno pausa barge-in interrumpir",
+        "Modo activo, ambiente, palabra de activación, perfiles de turno, barge-in, ducking y espera silenciosa.",
+        "modo activo ambiente wake word palabra activacion turno pausa barge-in interrumpir ducking parciales parakeet espera silenciosa",
         "listening-modes.md"
     ),
     topic!(
@@ -178,6 +178,13 @@ pub struct RuntimeCapabilities {
     pub stt: ProviderSnapshot,
     pub llm: ProviderSnapshot,
     pub tts: ProviderSnapshot,
+    pub turn_policy: String,
+    pub interruption_mode: String,
+    /// True when the active STT path emits live partials usable to classify
+    /// interruption before the final (e.g. Parakeet with live enabled).
+    pub partial_interruption: bool,
+    /// Backchannels/re-engage are disabled in the effective runtime.
+    pub backchannels_enabled: bool,
     pub deep_worker: Option<ProviderSnapshot>,
     pub voice_tools: Vec<String>,
     pub worker_tools: Vec<String>,
@@ -458,6 +465,13 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     ));
     output.push_str(&format!("STT: {}\n", format_provider(&capabilities.stt)));
     output.push_str(&format!("TTS: {}\n", format_provider(&capabilities.tts)));
+    output.push_str(&format!(
+        "Turnos: perfil={}; interrupción={}; parciales={}; backchannels={}; presupuesto=desde fin de habla\n",
+        empty_as_dash(&capabilities.turn_policy),
+        empty_as_dash(&capabilities.interruption_mode),
+        enabled_label(capabilities.partial_interruption),
+        enabled_label(capabilities.backchannels_enabled),
+    ));
 
     match &capabilities.deep_worker {
         Some(worker) => {
@@ -719,6 +733,10 @@ mod tests {
                 endpoint: String::new(),
                 auth_configured: false,
             },
+            turn_policy: "conversation".into(),
+            interruption_mode: "adaptive".into(),
+            partial_interruption: true,
+            backchannels_enabled: false,
             deep_worker: None,
             voice_tools: vec!["current_time".into(), "seneschal_help".into()],
             worker_tools: vec![],

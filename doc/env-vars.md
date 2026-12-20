@@ -31,26 +31,26 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_INTERVAL_MS` | `1000` | Minimum new speech audio (ms) between legacy partial decodes. |
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence kept in a Nemotron REST upload. `full`/unset sends the complete segment; an integer caps only the uploaded tail. `UtteranceReady`, EOT and speaker verification keep the original PCM. Restart-tier, non-secret. |
-| `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short grace), `conversation` (merge thinking pauses), `dictation` (long monologue pauses). |
-| `TURN_COMMIT_GRACE_MS` | `900` | Window after an end-of-turn final in which a renewed onset merges into the same logical turn. `command` clamps this to 300 ms. With `TURN_OVERLAP_ASR_GRACE=1`, high-EOT complete turns anchor the short grace at the acoustic close. |
-| `TURN_MAX_HOLD_MS` | `3000` | Hard cap on holding a turn open; the turn is dispatched when it expires. `command` clamps to 1500 ms; `dictation` raises it to at least 4000 ms. |
-| `TURN_EXPLICIT_WAIT_MS` | `12000` | Hold duration when the transcript explicitly asks for time (`déjame pensar`, `un momento`, `let me think`). |
-| `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final uses the short commit grace. |
-| `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final uses the full max hold. |
-| `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to the timing-only policy. Requires the `eot-smart-turn` build feature. |
+| `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short manual profile), `conversation` (thinking pauses), `dictation` (long monologue pauses). No automatic command classification by keywords. |
+| `TURN_COMMIT_GRACE_MS` | `900` | Total commit budget anchored at the estimated real speech end (so VAD close and ASR latency already consume it). Used for mid/no-EOT finals; `command` clamps this to 300 ms. |
+| `TURN_MAX_HOLD_MS` | `3000` | Maximum wait (from speech end) for low-EOT finals before commit. `command` clamps to 1500 ms; `dictation` raises it to at least 4000 ms. |
+| `TURN_EXPLICIT_WAIT_MS` | `12000` | Deprecated/compatibility only. Explicit requests (`déjame pensar`, `espera un momento`) now hold silently with no timer and no provisional answer. |
+| `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final dispatches immediately on arrival. |
+| `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final waits to `TURN_MAX_HOLD_MS` from speech end. |
+| `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to timing-only policy (host-choice grace). Requires the `eot-smart-turn` build feature. |
 | `EOT_MODEL_SHA256` | installer/desktop pinned SHA | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. The installer and model manager supply it automatically. |
-| `TURN_BACKCHANNEL_MS` | `1500` | Soft listener signal (`Mmm.`) during a real max-hold turn (low EOT, incomplete tail, explicit wait) longer than this. Confident short-grace holds do not emit it. `0` disables it. |
-| `BACKCHANNEL_ENABLED` | `true` | Master switch for the listener signals (`Mmm.` and re-engage). |
-| `BACKCHANNEL_PHRASE` | `Mmm.` | Text synthesized for the listener signal. |
-| `TURN_REENGAGE_ENABLED` | `true` | At a real max hold, play one re-engage phrase before committing. |
-| `TURN_REENGAGE_HOLD_MS` | `5000` | Extra wait granted only when the re-engage phrase actually started playing. |
-| `REENGAGE_PHRASE` | `¿Quieres continuar?` | Text synthesized for re-engagement. |
-| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset (historical); `adaptive` waits briefly for a transcript and ignores short affirmatives. |
-| `INTERRUPTION_MIN_MS` | `600` | Adaptive-interruption timeout before cancelling when no transcript is available. |
-| `TURN_ADAPTIVE_ENABLED` | `true` | Learn the user's natural continuation pauses in-session. Onsets after a backchannel/re-engage signal are ignored. |
-| `TURN_ADAPTIVE_ALPHA` | `0.3` | EMA coefficient for the learned pause (`0.05`–`0.95`). |
-| `TURN_ADAPTIVE_MARGIN_MS` | `200` | Safety margin added to the learned pause before using it as the commit grace. |
-| `TURN_OVERLAP_ASR_GRACE` | `false` | Opt-in overlap of slow ASR with the short high-confidence commit grace. Only high-EOT complete/direct turns qualify; low/mid/incomplete/explicit/max-hold behavior is unchanged. Restart-tier, non-secret. |
+| `TURN_BACKCHANNEL_MS` | `0` | Deprecated: listener signals are disabled and ignored by the controller. |
+| `BACKCHANNEL_ENABLED` | `false` | Deprecated: `Mmm.` and re-engage prompts are not played. |
+| `BACKCHANNEL_PHRASE` | `Mmm.` | Legacy compatibility value; unused by the controller. |
+| `TURN_REENGAGE_ENABLED` | `false` | Deprecated: no `¿Quieres continuar?` prompt or extra hold. |
+| `TURN_REENGAGE_HOLD_MS` | `5000` | Legacy compatibility value; unused by the controller. |
+| `REENGAGE_PHRASE` | `¿Quieres continuar?` | Legacy compatibility value; unused by the controller. |
+| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset; `adaptive` ducks playback immediately and uses live partials (e.g. Parakeet) to cancel on real content. Neutral fillers (`mmm`, `mhm`, `ajá`) keep the assistant ducked; `sí`/`no` are real turns. With Nemotron (no partials), the decision happens at the final. |
+| `INTERRUPTION_MIN_MS` | `600` | Deprecated: no timeout-based cancellation. |
+| `TURN_ADAPTIVE_ENABLED` | `false` | Deprecated: in-session pause EMA is disabled. |
+| `TURN_ADAPTIVE_ALPHA` | `0.3` | Legacy compatibility value; unused. |
+| `TURN_ADAPTIVE_MARGIN_MS` | `200` | Legacy compatibility value; unused. |
+| `TURN_OVERLAP_ASR_GRACE` | `false` | Deprecated: speech-end anchoring is always in effect; value is ignored. |
 | `VAD_MODEL` | `models/ggml-silero-v5.1.2.bin` (repo `.env`) | Silero VAD model (`.bin`) loaded once on CPU. Missing/unloadable logs a warning and selects the explicit amplitude fallback (`STT_ONSET_PEAK`). |
 | `SENESCHAL_MODELS_DIR` | `~/.local/share/seneschal/models` (Linux) / `~/Library/Application Support/Seneschal/models` (macOS) | Root for app-managed model downloads (desktop model manager, issue #35). Legacy `models/` dirs are detected but never moved. |
 | `SENESCHAL_SKILLS_DIR` | app data `skills/` | Root for native `SKILL.md` skills. Pending writes and audit live under `.management/`. |

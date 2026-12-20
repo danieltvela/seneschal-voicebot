@@ -261,10 +261,9 @@ impl ToolRegistry {
         }
         let mut section = String::from(
             "\n\nREGLA DE NARRACIÓN ANTES DE HERRAMIENTAS: \
-             Antes de llamar a cualquier herramienta, DEBES escribir primero una frase corta \
-             en texto natural que describa lo que vas a hacer (por ejemplo: \"Buscando en internet...\", \
-             \"Déjame buscar eso\", \"Abriendo la aplicación\"). \
-             Esta frase se leerá en voz alta mientras la herramienta se ejecuta. \
+             Para consultas rápidas, llama primero a la herramienta y responde con el resultado sin frase previa. \
+             Solo si la acción tarda de forma perceptible o cambia el estado del sistema, escribe primero una frase breve \
+             en texto natural que describa lo que vas a hacer (por ejemplo: \"Buscando en internet...\", \"Abriendo la aplicación\"). \
              Después de escribir la frase, llama a la herramienta inmediatamente. \
              NUNCA simules ni finjas el resultado de una acción — siempre llama a la herramienta real.",
         );

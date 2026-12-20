@@ -34,7 +34,10 @@ la conversación.
 
 ## Turnos conversacionales
 
-`TURN_POLICY` controla cuánto se espera antes de enviar un turno al LLM:
+`TURN_POLICY` controla cuánto se espera antes de enviar un turno al LLM. El
+presupuesto de commit se mide desde el **final real del habla**, así que el
+cierre del VAD y la latencia del ASR ya consumen parte de ese presupuesto; no
+se añade una segunda espera fija después del resultado del ASR.
 
 | Perfil | Uso |
 |---|---|
@@ -43,37 +46,41 @@ la conversación.
 | `conversation` | Conversación con pausas para pensar. Es el valor por defecto. |
 | `dictation` | Monólogos y dictado, con espera larga. |
 
-En `conversation`, las peticiones directas («dime la hora», «busca en
-internet») usan los límites de `command` y nunca disparan la repregunta de
-continuación. Las aperturas conversacionales («quiero contarte...») mantienen
-la espera larga.
+Con Smart Turn, un final de alta confianza (`TURN_EOT_P_HIGH`) se despacha en
+cuanto llega la transcripción. Un final de baja confianza espera hasta
+`TURN_MAX_HOLD_MS`; uno intermedio usa `TURN_COMMIT_GRACE_MS`. No se clasifican
+comandos por palabras clave ni se recorta una frase por terminar en una
+preposición.
 
-`TURN_OVERLAP_ASR_GRACE=1` permite que una transcripción lenta se solape con la
-gracia corta cuando Smart Turn considera el turno claramente completo. Las
-pausas dudosas, las colas incompletas y los turnos de espera larga conservan el
-comportamiento anterior.
+Si el usuario pide explícitamente tiempo para pensar («déjame pensar», «espera
+un momento»), el fragmento queda retenido **en silencio** sin temporizador y sin
+respuesta provisional. Al reanudar con una frase nueva, se envía el turno
+completo cuando esté listo.
 
 ## Barge-in
 
-Puedes interrumpir a Seneschal mientras habla. En el modo `adaptive`, una
-interrupción breve o un «sí» se trata como confirmación y no cancela la
-respuesta; una frase real o «no» sí la cancela. En `vad`, cualquier inicio de
-voz cancela.
+Puedes interrumpir a Seneschal mientras habla. En el modo `adaptive`, al
+detectarse voz el asistente baja el volumen inmediatamente (*ducking*) y espera
+a los parciales de Parakeet para decidir:
+
+- un relleno neutro («mmm», «mhm», «ajá») mantiene al asistente hablando y, al
+  terminar, se descarta sin crear turno;
+- cualquier contenido real —incluidos «sí» y «no», que pueden ser respuestas a
+  una pregunta— cancela la respuesta y forma un turno de usuario.
+
+Con Nemotron no hay parciales: el *ducking* ocurre al inicio y la decisión se
+toma con la transcripción final. En `vad`, cualquier inicio de voz cancela de
+inmediato.
 
 Una tarea del concierge ya despachada no se cancela por barge-in. Para
 detenerla se usa `deep_task_control` con `status` o `cancel`.
 
-## Señales de espera
+## Sin señales de espera
 
-Mientras un turno sigue abierto por una espera larga real (EOT bajo, cola
-incompleta o petición explícita de tiempo), Seneschal puede emitir una señal
-breve (`Mmm.`) o, al agotarse la espera máxima, una frase de reenganche
-(`¿Quieres continuar?`). Los turnos completos con confianza alta se despachan
-tras la gracia corta y no emiten esas señales por el mero hecho de superar
-`TURN_BACKCHANNEL_MS`.
+Las señales `Mmm.`, «¿Quieres continuar?» y el tono periódico de procesamiento
+están desactivados: añadían latencia, podían competir con el TTS y el micrófono
+podía captarlos como eco. Las variables `BACKCHANNEL_*` y `TURN_REENGAGE_*` se
+conservan solo por compatibilidad de configuración.
 
-La gracia adaptativa aprende sólo pausas naturales: no cuenta el tiempo en el
-que el usuario responde después de una señal del sistema. Si la frase de
-reenganche no llega a reproducirse, Seneschal no concede los 5 s extra y
-despacha el turno al agotarse la espera máxima. Se configura con
-`BACKCHANNEL_*` y `TURN_REENGAGE_*`.
+El uso con altavoz abierto puede requerir auriculares o cancelación de eco
+física: el pipeline no incorpora todavía un cancelador de eco acústico.

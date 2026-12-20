@@ -204,7 +204,7 @@ pub async fn llm_task(
     tools: Arc<std::sync::Mutex<ToolRegistry>>,
     turn_commit_counter: Arc<AtomicU64>,
     proactive_tx: mpsc::Sender<ProactiveEvent>,
-    filler_controller: Arc<crate::audio::filler::FillerController>,
+    _filler_controller: Arc<crate::audio::filler::FillerController>,
     llm_temperature: f32,
     llm_thinking: bool,
     tui_tx: Option<TuiEventTx>,
@@ -702,8 +702,10 @@ pub async fn llm_task(
                                 .await;
                             events.llm_post_finished.notify_one();
 
-                            // Start background processing sound
-                            filler_controller.start();
+                            // Background work intentionally stays silent: the
+                            // spoken acknowledgement is the only feedback.
+                            // (A periodic 440 Hz filler competed with TTS and
+                            // stopped on the immediate delegation placeholder.)
 
                             // Execute the tool directly: background tools spawn the real
                             // work internally and return a delegation placeholder
