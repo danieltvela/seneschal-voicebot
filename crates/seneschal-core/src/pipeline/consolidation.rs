@@ -345,6 +345,7 @@ pub async fn consolidation_task(
     idle_consolidation_secs: u64,
     idle_min_context_pct: usize,
     base_prompt: String,
+    base_prompt_override: Option<String>,
     _wake_word: String,
     agent_section: String,
     tool_section: String,
@@ -453,6 +454,20 @@ pub async fn consolidation_task(
             info!(target: "memory", "Idle timer — running silent consolidation...");
         }
 
+        // Re-read SENESCHAL.md on every cycle so edits are not stuck behind
+        // the copy loaded at process start. An active plugin override, when
+        // present, remains authoritative.
+        let cycle_base_prompt = match base_prompt_override.as_deref() {
+            Some(overridden) => overridden.to_string(),
+            None => match context.load_system_prompt().await {
+                Ok(Some(prompt)) => prompt,
+                Ok(None) => base_prompt.clone(),
+                Err(error) => {
+                    warn!(target: "context", "Failed to reload SENESCHAL.md ({error:#}); keeping the previous prompt");
+                    base_prompt.clone()
+                }
+            },
+        };
         run_consolidation_cycle(
             background_client.as_ref(),
             &db,
@@ -463,7 +478,7 @@ pub async fn consolidation_task(
             keep_turns,
             context_tokens,
             memory_budget_pct,
-            &base_prompt,
+            &cycle_base_prompt,
             &wake_word,
             &agent_section,
             &tool_section,
@@ -913,6 +928,7 @@ mod tests {
             0,  // idle_consolidation_secs — announced path only
             50, // idle_min_context_pct
             "base".into(),
+            None,
             "seneschal".into(),
             String::new(),
             String::new(),
@@ -1002,6 +1018,7 @@ mod tests {
             0,  // idle_consolidation_secs — announced path only
             50, // idle_min_context_pct
             "base".into(),
+            None,
             "seneschal".into(), // ignored: hot settings are authoritative
             String::new(),
             String::new(),

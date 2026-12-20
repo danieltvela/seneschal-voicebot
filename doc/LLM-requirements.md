@@ -161,7 +161,7 @@ El system prompt se ensambla en orden estricto en `src/pipeline/consolidation.rs
 
 ### 4.1 Base prompt (produccion)
 
-**Fuente:** `SENESCHAL.md` en el directorio de trabajo (o, si no existe, en el directorio del fichero de configuración; el local tiene prioridad). Si no existe en ninguno de los dos, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML.
+**Fuente:** `SENESCHAL.md` en el directorio de trabajo (o, si no existe, en el directorio del fichero de configuración; el local tiene prioridad). Si no existe en ninguno de los dos, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML. El fichero se relee del disco en cada reconstrucción del prompt vivo (arranque, recarga de ajustes/sesión, cambio de plugin y consolidación); no se guarda en la base de datos ni en una instantánea de arranque.
 
 Persona: mayordomo digital "Jarvis" — mezcla de Jarvis (Iron Man) y Alfred (Batman). Profesional, eficiente, leal, humor seco e ironia britanica. Nunca servil.
 
@@ -213,7 +213,7 @@ Anadido al base prompt para el check "hay algo importante que decir?":
 | Tool section | ~0.5-1 KB |
 | Agent section | ~0.3-0.5 KB |
 | `[USER PROFILE]` | 0.5-2 KB (facts con confidence >= 0.5) |
-| `[MEMORIES]` | hasta 50 entradas x 50-200 chars = 2.5-10 KB |
+| `[MEMORIES]` | todas las entradas activas (el presupuesto L1 avisa si crece demasiado) |
 | `[IMMUTABLE RULES]` | 0-1 KB |
 | **Total** | **~4-8 KB (~1000-2000 tokens)** |
 
@@ -333,7 +333,7 @@ El resultado raw del agente se devuelve directamente al LLM principal, sin resum
 
 **Fuente:** `MEMORIES.md` en el directorio de trabajo, con fallback al directorio de configuración (via `ContextFiles::load_active_memories`).
 
-- Max 50 memorias (`MAX_MEMORIES_IN_PROMPT = 50`).
+- Todas las memorias activas del fichero se inyectan en el prompt (sin límite fijo de 50); el presupuesto L1 avisa si el bloque crece demasiado.
 - Formato: `- {content}\n`.
 - Categorias: `general`, `project`, `preference`, `decision`, `relationship`.
 - Acciones: `add`, `archive`; archivar elimina la seccion del fichero.

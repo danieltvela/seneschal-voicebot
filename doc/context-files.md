@@ -8,8 +8,20 @@ in four human-editable Markdown files:
 - `INMUTABLE_RULES.md` — corrections the assistant must always follow.
 - `MEMORIES.md` — long-lived memories extracted from conversation.
 
-They are read at startup and rewritten atomically when consolidation or
-S-DREAM extracts new data. They are **personal data** and are ignored by git.
+They are read from disk at startup and re-read completely every time the live
+prompt is rebuilt (hot settings reload, plugin switch, consolidation and
+session restore). They are rewritten atomically when consolidation or S-DREAM
+extracts new data. They are **personal data** and are ignored by git.
+
+## Prompt freshness
+
+All four files are the only source of truth for the live system prompt. The
+prompt is assembled in memory for the active `LlmSession` and sent as the
+system message on each LLM request; it is never persisted in `messages` and the
+legacy `system_prompts` table is not read at runtime. On every launch (or
+session restore) the history is loaded from SQLite while the base prompt and
+personal context are read fresh from these files. `SENESCHAL.md` is re-read on
+each prompt rebuild too, so manual edits do not wait for a restart.
 
 ## Location and precedence
 
@@ -103,7 +115,8 @@ Prefiere respuestas concisas.
   `max(id) + 1`.
 - Archiving a memory removes its section from the file.
 - Categories: `general`, `project`, `preference`, `decision`, `relationship`.
-- Only the first 50 entries are injected into the prompt.
+- Every active entry in the file is injected into the prompt; the L1 saturation
+  check warns when `[USER PROFILE] + [MEMORIES]` exceed the configured budget.
 
 ## Failure handling
 

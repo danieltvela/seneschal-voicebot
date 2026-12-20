@@ -436,7 +436,7 @@ There are two consolidation modes:
 
 **Silent (idle):** Triggered when the user has not spoken for `LLM_IDLE_CONSOLIDATION_SECS` (default 1800). Uses `LLM_IDLE_MIN_CONTEXT_PCT` (default 50%) as its threshold - lower than the hard limit - so the context is kept well below `LLM_CONSOLIDATION_THRESHOLD_PCT` while the user is away. Runs transparently, without any voice announcements.
 
-Memories, profile facts and immutable rules persist across sessions in Markdown files in the working directory, falling back to the config file's directory (`MEMORIES.md`, `USER_PROFILE.md`, `INMUTABLE_RULES.md`); local files take priority. On startup, they are loaded and injected into the system prompt so the LLM has full context from previous conversations. These files contain personal data and are git-ignored.
+Memories, profile facts and immutable rules persist across sessions in Markdown files in the working directory, falling back to the config file's directory (`MEMORIES.md`, `USER_PROFILE.md`, `INMUTABLE_RULES.md`); local files take priority and `SENESCHAL.md` holds the base prompt. They are read from disk on every startup and re-read completely whenever the live prompt is rebuilt (session restore, hot settings, plugin switch, consolidation), not stored in the database. These files contain personal data and are git-ignored.
 
 ---
 

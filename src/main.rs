@@ -52,6 +52,7 @@ use seneschal_agents::{AcpSessionManager, AgentRegistry, OpenCodeHttpTransport};
 use seneschal_buzz::{
     BuzzSendTool, BuzzService, BuzzStore, BuzzTaskRequest, BuzzTaskSink, InboundPump,
 };
+use seneschal_common::context_files::SYSTEM_PROMPT_FILE;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
@@ -254,6 +255,37 @@ async fn load_personal_context(
         )
         .collect();
     Ok((profile_facts, memories, immutable_rules))
+}
+
+/// Resolve the base prompt for a live prompt rebuild.
+///
+/// An active plugin's `llm_system_prompt` override wins when present.
+/// Otherwise `SENESCHAL.md` is re-read from disk on every rebuild (working
+/// directory first, then the config directory), never from the database or a
+/// startup snapshot. `fallback` only covers legacy deployments without the
+/// file.
+async fn current_base_prompt(
+    context: &ContextFiles,
+    fallback: &str,
+    plugin_manager: &PluginManager,
+) -> String {
+    if let Some(overridden) = plugin_manager
+        .active_config_overrides()
+        .and_then(|overrides| overrides.llm_system_prompt)
+    {
+        return overridden;
+    }
+    match context.load_system_prompt().await {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => fallback.to_string(),
+        Err(error) => {
+            warn!(
+                target: "context",
+                "Failed to reload {SYSTEM_PROMPT_FILE} ({error:#}); keeping the previous prompt"
+            );
+            fallback.to_string()
+        }
+    }
 }
 
 async fn async_main() -> Result<()> {
@@ -1413,8 +1445,10 @@ async fn async_main() -> Result<()> {
     } else {
         plugin_sections.clone()
     };
+    let base_prompt =
+        current_base_prompt(&context, &config.llm_system_prompt, &plugin_manager).await;
     let system_prompt = build_system_prompt(
-        &config.llm_system_prompt,
+        &base_prompt,
         config.primary_wake_word(),
         &profile_facts,
         &memories,
@@ -1841,7 +1875,7 @@ async fn async_main() -> Result<()> {
     // once so the management rules are present from the first turn.
     tool_section = tools.lock().unwrap().system_prompt_section();
     let management_prompt = build_system_prompt(
-        &config.llm_system_prompt,
+        &base_prompt,
         config.primary_wake_word(),
         &profile_facts,
         &memories,
@@ -2491,6 +2525,9 @@ async fn async_main() -> Result<()> {
         let idle_secs = config.llm_idle_consolidation_secs;
         let idle_min_pct = config.llm_idle_min_context_pct;
         let base_prompt = config.llm_system_prompt.clone();
+        let base_prompt_override = plugin_manager
+            .active_config_overrides()
+            .and_then(|overrides| overrides.llm_system_prompt);
         let wake_word_c = config.primary_wake_word().to_string();
         let agent_section_c = agent_section.clone();
         let tool_section_c = tool_section.clone();
@@ -2519,6 +2556,7 @@ async fn async_main() -> Result<()> {
                 idle_secs,
                 idle_min_pct,
                 base_prompt,
+                base_prompt_override,
                 wake_word_c,
                 agent_section_c,
                 tool_section_c,
@@ -2663,7 +2701,7 @@ async fn async_main() -> Result<()> {
                 config.llm_summary_keep_turns,
                 config.llm_context_tokens,
                 config.memory_budget_pct,
-                &config.llm_system_prompt,
+                &base_prompt,
                 config.primary_wake_word(),
                 &agent_section,
                 &tool_section,
@@ -3335,8 +3373,14 @@ async fn async_main() -> Result<()> {
                                                 immutable_rules.clone(),
                                             )
                                         });
-                                    let new_sys_prompt = build_system_prompt(
+                                    let base_prompt = current_base_prompt(
+                                        &context,
                                         &config.llm_system_prompt,
+                                        &plugin_manager,
+                                    )
+                                    .await;
+                                    let new_sys_prompt = build_system_prompt(
+                                        &base_prompt,
                                         config.primary_wake_word(),
                                         &profile_facts,
                                         &memories,
@@ -3404,8 +3448,14 @@ async fn async_main() -> Result<()> {
                                                 immutable_rules.clone(),
                                             )
                                         });
-                                    let new_sys_prompt = build_system_prompt(
+                                    let base_prompt = current_base_prompt(
+                                        &context,
                                         &config.llm_system_prompt,
+                                        &plugin_manager,
+                                    )
+                                    .await;
+                                    let new_sys_prompt = build_system_prompt(
+                                        &base_prompt,
                                         config.primary_wake_word(),
                                         &profile_facts,
                                         &memories,
@@ -3572,8 +3622,14 @@ async fn async_main() -> Result<()> {
                 *doctor_config.write().unwrap() = config.clone();
                 let (profile_facts, memories, immutable_rules) =
                     load_personal_context(&context).await?;
-                let new_system_prompt = build_system_prompt(
+                let base_prompt = current_base_prompt(
+                    &context,
                     &config.llm_system_prompt,
+                    &plugin_manager,
+                )
+                .await;
+                let new_system_prompt = build_system_prompt(
+                    &base_prompt,
                     config.primary_wake_word(),
                     &profile_facts,
                     &memories,
@@ -3932,6 +3988,8 @@ mod tests {
 
     use seneschal_core::llm::LlmProvider;
 
+    use super::{ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt};
+
     /// Integration test for summarization using a real LLM server.
     ///
     /// Requires a running LLM server (default http://localhost:8000, e.g. mlx-lm or oMLX).
@@ -4101,5 +4159,31 @@ mod tests {
         assert!(!super::should_decay_to_ambient(0, 0, false));
         assert!(!super::should_decay_to_ambient(86_400, 0, false));
         assert!(!super::should_decay_to_ambient(86_400, 0, true));
+    }
+
+    #[tokio::test]
+    async fn current_base_prompt_reloads_seneshal_file_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SYSTEM_PROMPT_FILE);
+        std::fs::write(&path, "prompt v1").unwrap();
+        let context = ContextFiles::new(dir.path());
+        let manager = PluginManager::new(&[]);
+
+        assert_eq!(
+            current_base_prompt(&context, "legacy fallback", &manager).await,
+            "prompt v1"
+        );
+
+        std::fs::write(&path, "prompt v2").unwrap();
+        assert_eq!(
+            current_base_prompt(&context, "legacy fallback", &manager).await,
+            "prompt v2"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            current_base_prompt(&context, "legacy fallback", &manager).await,
+            "legacy fallback"
+        );
     }
 }

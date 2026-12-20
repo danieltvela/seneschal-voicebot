@@ -8,8 +8,10 @@ personal:
 - `INMUTABLE_RULES.md`: correcciones que debe seguir siempre.
 - `MEMORIES.md`: recuerdos de larga duración.
 
-Se leen al arrancar y se reconstruyen cuando hay consolidación o cambios en
-caliente. Son datos personales y están ignorados por git.
+Se leen del disco al arrancar y se releen completos cada vez que se reconstruye
+el prompt vivo: al restaurar la sesión, al aplicar ajustes en caliente, al
+cambiar de plugin y durante la consolidación. El prompt no se guarda en la base
+de datos. Son datos personales y están ignorados por git.
 
 ## Ubicación
 
@@ -60,8 +62,9 @@ Trabajando en el asistente de voz Seneschal.
 ```
 
 Las categorías son `general`, `project`, `preference`, `decision` y
-`relationship`. Los identificadores deben ser únicos y positivos. Solo se
-inyectan los primeros 50.
+`relationship`. Los identificadores deben ser únicos y positivos. Se inyectan
+todas las entradas activas del fichero; el presupuesto de memoria avisa si el
+bloque crece demasiado.
 
 ## Presupuesto de memoria
 

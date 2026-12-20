@@ -330,6 +330,16 @@ impl PluginManager {
         inner.active_id.clone()
     }
 
+    /// Config overrides of the currently active plugin, if any.
+    pub fn active_config_overrides(&self) -> Option<PluginConfigOverrides> {
+        let inner = self.inner.lock().unwrap();
+        let id = inner.active_id.as_ref()?;
+        inner
+            .available
+            .get(id)
+            .map(|plugin| plugin.config_overrides.clone())
+    }
+
     /// Get the manifest for a specific plugin by id.
     pub fn get_manifest(&self, id: &str) -> Option<PluginManifest> {
         let inner = self.inner.lock().unwrap();
@@ -760,11 +770,18 @@ language = "fr"
         assert_eq!(config.llm_system_prompt, "Override system prompt");
         assert_eq!(config.llm_context_tokens, 16384);
         assert_eq!(config.language, "fr");
+        assert_eq!(
+            mgr.active_config_overrides()
+                .and_then(|overrides| overrides.llm_system_prompt)
+                .as_deref(),
+            Some("Override system prompt")
+        );
 
         let deactivate_snap = OriginalConfigSnapshot::from_config(&config);
         let deactivated = mgr
             .deactivate(deactivate_snap)
             .expect("deactivate config-override");
+        assert!(mgr.active_config_overrides().is_none());
 
         deactivated
             .config_overrides

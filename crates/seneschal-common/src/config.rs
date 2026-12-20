@@ -4,13 +4,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+use crate::context_files::SYSTEM_PROMPT_FILE;
+
 /// Embedded default configuration. Keep `seneschal.pro.toml` in sync with this constant.
 const DEFAULT_CONFIG_TOML: &str = include_str!("../../../seneschal.pro.toml");
-
-/// Base LLM system prompt file, resolved relative to the process working
-/// directory. When present it wins over `LLM_SYSTEM_PROMPT` and the TOML
-/// `llm_system_prompt` value.
-const SYSTEM_PROMPT_FILE: &str = "SENESCHAL.md";
 
 // ── Shared config sub-structs (moved from agents::config and mcp::config) ──────
 
@@ -1070,7 +1067,7 @@ pub fn parse_wake_words(raw: &str) -> Vec<String> {
 
 /// Normalize a prompt file read from disk: strip a UTF-8 BOM and convert CRLF
 /// (and bare CR) line endings to LF so the LLM receives a clean prompt.
-fn normalize_system_prompt(raw: &str) -> String {
+pub(crate) fn normalize_system_prompt(raw: &str) -> String {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     raw.replace("\r\n", "\n").replace('\r', "\n")
 }

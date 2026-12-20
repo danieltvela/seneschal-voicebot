@@ -4,20 +4,18 @@ use tracing::{debug, info, warn};
 use crate::llm::{LlmProvider, Message};
 use seneschal_common::db::{Memory, NewMemory};
 
-/// Maximum number of memories injected into the system prompt.
-const MAX_MEMORIES_IN_PROMPT: usize = 50;
-
 /// Build the `[MEMORIES]` block injected into the system prompt.
 ///
-/// Returns an empty string if there are no memories. Caps output at
-/// [`MAX_MEMORIES_IN_PROMPT`] entries to prevent unbounded growth.
+/// Returns an empty string if there are no memories. Every active entry in
+/// `MEMORIES.md` is included; the context budget is monitored by the L1
+/// saturation check instead of silently dropping entries.
 pub fn build_memory_context(memories: &[Memory]) -> String {
     if memories.is_empty() {
         return String::new();
     }
 
     let mut block = String::from("\n\n[MEMORIES]\n");
-    for mem in memories.iter().take(MAX_MEMORIES_IN_PROMPT) {
+    for mem in memories {
         block.push_str("- ");
         block.push_str(&mem.content);
         block.push('\n');
@@ -245,11 +243,12 @@ mod tests {
     }
 
     #[test]
-    fn context_caps_at_max_memories() {
+    fn context_includes_all_memories() {
         let memories: Vec<Memory> = (0..60).map(|i| mem(i, &format!("Memory {i}"))).collect();
         let ctx = build_memory_context(&memories);
         let count = ctx.matches("\n- ").count();
-        assert_eq!(count, MAX_MEMORIES_IN_PROMPT);
+        assert_eq!(count, 60);
+        assert!(ctx.contains("- Memory 59"));
     }
 
     // ── parse_memory_response ────────────────────────────────────────────────

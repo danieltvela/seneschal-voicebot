@@ -13,8 +13,12 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::config::normalize_system_prompt;
 use crate::db::{Database, Memory, NewMemory};
 
+/// Base LLM system prompt file, resolved first in the working directory and
+/// then in the directory containing the resolved config file.
+pub const SYSTEM_PROMPT_FILE: &str = "SENESCHAL.md";
 pub const USER_PROFILE_FILE: &str = "USER_PROFILE.md";
 pub const IMMUTABLE_RULES_FILE: &str = "INMUTABLE_RULES.md";
 pub const MEMORIES_FILE: &str = "MEMORIES.md";
@@ -199,6 +203,26 @@ impl ContextFiles {
         Ok(report)
     }
 
+    /// Read the base system prompt from `SENESCHAL.md` on every call.
+    ///
+    /// Resolution matches the other personal context files: the working
+    /// directory wins, then the config directory. Returns `Ok(None)` when the
+    /// file is absent in both locations so callers can fall back to the
+    /// legacy TOML/env prompt; an unreadable or blank file is an error.
+    pub async fn load_system_prompt(&self) -> Result<Option<String>> {
+        let Some((path, raw)) = self.read_context_file_opt(SYSTEM_PROMPT_FILE).await? else {
+            return Ok(None);
+        };
+        let content = normalize_system_prompt(&raw);
+        if content.trim().is_empty() {
+            anyhow::bail!(
+                "System prompt file {} is empty; refusing to use a blank prompt",
+                path.display()
+            );
+        }
+        Ok(Some(content))
+    }
+
     pub async fn load_user_profile(&self) -> Result<Vec<(String, String, f64)>> {
         let raw = self.read_context_file(USER_PROFILE_FILE).await?;
         Ok(parse_user_profile(&raw)?
@@ -341,9 +365,19 @@ impl ContextFiles {
     /// Read a context file, preferring the working directory and falling back
     /// to the installation/config directory. Missing in both = empty file.
     async fn read_context_file(&self, name: &str) -> Result<String> {
+        Ok(self
+            .read_context_file_opt(name)
+            .await?
+            .map(|(_, contents)| contents)
+            .unwrap_or_default())
+    }
+
+    /// Like [`Self::read_context_file`], but distinguishes a missing file
+    /// (both locations) from an existing empty file.
+    async fn read_context_file_opt(&self, name: &str) -> Result<Option<(PathBuf, String)>> {
         let local = self.dir.join(name);
         match tokio::fs::read_to_string(&local).await {
-            Ok(contents) => return Ok(contents),
+            Ok(contents) => return Ok(Some((local, contents))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error)
@@ -352,12 +386,12 @@ impl ContextFiles {
         }
 
         let Some(fallback) = self.fallback.as_ref() else {
-            return Ok(String::new());
+            return Ok(None);
         };
         let installed = fallback.join(name);
         match tokio::fs::read_to_string(&installed).await {
-            Ok(contents) => Ok(contents),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Ok(contents) => Ok(Some((installed, contents))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error)
                 .with_context(|| format!("Failed to read context file {}", installed.display())),
         }
@@ -929,5 +963,47 @@ mod tests {
 
         let profile = context.load_user_profile().await.unwrap();
         assert_eq!(profile, vec![("name".into(), "Manual".into(), 1.0)]);
+    }
+
+    #[tokio::test]
+    async fn system_prompt_is_read_fresh_from_local_or_fallback() {
+        let (context, local_dir, installed_dir) = temp_context_with_fallback();
+        std::fs::write(
+            installed_dir.path().join(SYSTEM_PROMPT_FILE),
+            "installed prompt\r\nline 2",
+        )
+        .unwrap();
+
+        assert_eq!(
+            context.load_system_prompt().await.unwrap().as_deref(),
+            Some("installed prompt\nline 2")
+        );
+
+        std::fs::write(local_dir.path().join(SYSTEM_PROMPT_FILE), "local prompt\n").unwrap();
+        assert_eq!(
+            context.load_system_prompt().await.unwrap().as_deref(),
+            Some("local prompt\n")
+        );
+
+        // A later edit must be visible on the next load (no cached copy).
+        std::fs::write(
+            local_dir.path().join(SYSTEM_PROMPT_FILE),
+            "local prompt v2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            context.load_system_prompt().await.unwrap().as_deref(),
+            Some("local prompt v2\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_system_prompt_is_none_and_empty_file_is_rejected() {
+        let (context, dir) = temp_context();
+        assert!(context.load_system_prompt().await.unwrap().is_none());
+
+        std::fs::write(dir.path().join(SYSTEM_PROMPT_FILE), "   \n").unwrap();
+        let error = context.load_system_prompt().await.unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
     }
 }
