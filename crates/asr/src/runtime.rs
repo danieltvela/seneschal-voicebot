@@ -261,6 +261,7 @@ pub(crate) async fn run_vad_loop<D>(
                         .send(SpeechEvent::UtteranceReady {
                             segment_seq,
                             audio: Arc::clone(&audio),
+                            trailing_silence,
                         })
                         .await
                         .is_err()
@@ -430,6 +431,10 @@ impl SpeechDetector for BoxedDetector {
     fn input_gain(&self) -> f32 {
         self.0.input_gain()
     }
+
+    fn input_peak(&self) -> f32 {
+        self.0.input_peak()
+    }
 }
 
 /// Last-resort amplitude detector. It is only used when the configured model
@@ -508,7 +513,9 @@ mod tests {
         ));
         let ready = event_rx.recv().await;
         match ready {
-            Some(SpeechEvent::UtteranceReady { segment_seq, audio }) => {
+            Some(SpeechEvent::UtteranceReady {
+                segment_seq, audio, ..
+            }) => {
                 assert_eq!(segment_seq, 1);
                 assert!(!audio.is_empty());
             }

@@ -24,7 +24,7 @@ Read from `.env` (dotenvy loads automatically):
 | `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech), including the local `SpeechStart`/barge-in onset. |
 | `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. |
 | `VAD_CONFIRM_PROBES` | `2` | Speech-like probes required before the VAD *confirms* a segment (N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated). The onset probe must reach `VAD_START_THRESHOLD`; continuation probes count at/above `VAD_END_THRESHOLD` (hysteresis), so a real phrase that dips to ~0.6 is not aborted. `SpeechStart` still fires on the first speech probe; an unconfirmed blip ends with `SpeechAborted`. |
-| `VAD_PROBE_MS` | `200` | VAD probe window. 100 ms windows make Silero's probability oscillate (calibration audit `vad_probe_calibration`); keep 200 ms unless measuring. |
+| `VAD_PROBE_MS` | `200` | VAD probe window. 100 ms windows make Silero's probability oscillate (calibration audit `vad_probe_calibration`); keep 200 ms unless measuring. Note: each Silero probe below peak 0.1 is independently normalized toward 0.5 (up to ×500) before the VAD model. That gain is not a microphone-level measurement; the logged end-of-segment warning only appears when all speech-like probes needed boost. |
 | `VAD_PREROLL_MS` | `300` | Real-audio pre-roll prepended to confirmed segments: preserves the utterance onset the VAD threshold crossed late. |
 | `VAD_POST_ROLL_MS` | `200` | Grace after the silence timeout for the legacy providers; the Nemotron runtime uses one close point (`hold_ms`) without a second detector. |
 | `STT_LIVE_ENABLED` | `1` | Legacy live transcription while the user speaks. Nemotron deliberately emits no partials: the final REST result is authoritative and the UI shows LISTENING → TRANSCRIBING. |
@@ -32,10 +32,10 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence kept in a Nemotron REST upload. `full`/unset sends the complete segment; an integer caps only the uploaded tail. `UtteranceReady`, EOT and speaker verification keep the original PCM. Restart-tier, non-secret. |
 | `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short manual profile), `conversation` (thinking pauses), `dictation` (long monologue pauses). No automatic command classification by keywords. |
-| `TURN_COMMIT_GRACE_MS` | `900` | Total commit budget anchored at the estimated real speech end (so VAD close and ASR latency already consume it). Used for mid/no-EOT finals; `command` clamps this to 300 ms. |
-| `TURN_MAX_HOLD_MS` | `3000` | Maximum wait (from speech end) for low-EOT finals before commit. `command` clamps to 1500 ms; `dictation` raises it to at least 4000 ms. |
+| `TURN_COMMIT_GRACE_MS` | `3000` | Total commit budget anchored at the estimated real speech end (so VAD close and ASR latency already consume it). Used for high/no-EOT finals; a high EOT score never bypasses it. Intermediate EOT withholds until halfway to max hold. `command` clamps this to 300 ms. |
+| `TURN_MAX_HOLD_MS` | `5000` | Maximum wait (from speech end) for low-EOT finals before commit. `command` clamps this to 1500 ms; `dictation` raises it to at least 4000 ms. |
 | `TURN_EXPLICIT_WAIT_MS` | `12000` | Deprecated/compatibility only. Explicit requests (`déjame pensar`, `espera un momento`) now hold silently with no timer and no provisional answer. |
-| `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final dispatches immediately on arrival. |
+| `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final is high-confidence (uses the normal `TURN_COMMIT_GRACE_MS`; never dispatches immediately) |
 | `TURN_EOT_P_LOW` | `0.35` | EOT probability at/below which the final waits to `TURN_MAX_HOLD_MS` from speech end. |
 | `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to timing-only policy (host-choice grace). Requires the `eot-smart-turn` build feature. |
 | `EOT_MODEL_SHA256` | installer/desktop pinned SHA | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. The installer and model manager supply it automatically. |
@@ -45,7 +45,7 @@ Read from `.env` (dotenvy loads automatically):
 | `TURN_REENGAGE_ENABLED` | `false` | Deprecated: no `¿Quieres continuar?` prompt or extra hold. |
 | `TURN_REENGAGE_HOLD_MS` | `5000` | Legacy compatibility value; unused by the controller. |
 | `REENGAGE_PHRASE` | `¿Quieres continuar?` | Legacy compatibility value; unused by the controller. |
-| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset; `adaptive` ducks playback immediately and uses live partials (e.g. Parakeet) to cancel on real content. Neutral fillers (`mmm`, `mhm`, `ajá`) keep the assistant ducked; `sí`/`no` are real turns. With Nemotron (no partials), the decision happens at the final. |
+| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset; `adaptive` ducks playback immediately and uses live partials (e.g. Parakeet) to cancel on real content. Neutral fillers (`mmm`, `mhm`, `ajá`) keep the assistant ducked; explicit stop words or three or more words cancel on a partial, while one- or two-word fragments wait for the final confirmation. An empty/noise final restores playback. With Nemotron (no partials), the decision happens at the final. |
 | `INTERRUPTION_MIN_MS` | `600` | Deprecated: no timeout-based cancellation. |
 | `TURN_ADAPTIVE_ENABLED` | `false` | Deprecated: in-session pause EMA is disabled. |
 | `TURN_ADAPTIVE_ALPHA` | `0.3` | Legacy compatibility value; unused. |
@@ -97,6 +97,23 @@ and offline evaluation harness.
 | `EOT_RECORDING_MAX_MINUTES` | `10` | Bounded capture length; overflow invalidates the session. |
 
 See [eot-evaluation.md](eot-evaluation.md).
+
+### Voice session capture (local diagnostics)
+
+Opt-in and default-off. Set `VOICE_CAPTURE_DIR` to a local directory to write
+one `session-YYYYMMDD-HHMMSS/` folder per start with `mic.wav` (exact 16 kHz
+mono PCM consumed by STT), `agent.wav` (actual local speaker callback,
+post-volume/ducking, downmixed/resampled and wall-clock aligned), `events.jsonl`
+(STT raw partials/finals/aborts plus state and response events with `t_ms`) and
+`manifest.json` (duration, validity, dropped-message count). No network upload;
+bounded by `VOICE_CAPTURE_MAX_MINUTES` (default 10, max 60). Queue sends are
+non-blocking so disk I/O never stalls the microphone or playback callbacks.
+`seneschal_help` capabilities reports whether capture is active.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICE_CAPTURE_DIR` | _(empty)_ | Local directory for per-session diagnostic folders. Empty/unset disables; setting it is the explicit opt-in. |
+| `VOICE_CAPTURE_MAX_MINUTES` | `10` | Bounded capture duration per start; clamped to 1–60 minutes. Restart-only. |
 
 | `LLM_URL` | `http://127.0.0.1:8000` | LLM server URL (mlx-lm default; oMLX is 8001) |
 | `LLM_API_KEY` | _(empty)_ | Bearer token sent as `Authorization: Bearer <key>`; leave unset for local servers with no auth. Settings can write it to TOML, but never returns it in snapshots; an env override remains read-only. |

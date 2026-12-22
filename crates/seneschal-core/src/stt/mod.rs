@@ -53,6 +53,8 @@ pub enum SpeechEvent {
     UtteranceReady {
         segment_seq: u64,
         audio: Arc<Vec<f32>>,
+        /// Trailing below-threshold silence samples included in `audio`.
+        trailing_silence: usize,
     },
     /// The local VAD closed a legacy-provider segment and the complete PCM is
     /// available before the final decode finishes. It exists only for a
@@ -61,6 +63,8 @@ pub enum SpeechEvent {
     EotCandidate {
         segment_seq: u64,
         audio: Arc<Vec<f32>>,
+        /// Trailing below-threshold silence samples included in `audio`.
+        trailing_silence: usize,
     },
     /// Live partial transcript (contract P3): emitted while the user speaks.
     ///

@@ -227,7 +227,8 @@ pub struct Config {
     #[serde(default = "default_turn_explicit_wait_ms")]
     pub turn_explicit_wait_ms: u64,
     /// EOT probability at or above which the final is treated as complete
-    /// (TURN_EOT_P_HIGH). Used only when the audio EOT scorer is loaded.
+    /// (TURN_EOT_P_HIGH). Used only when the audio EOT scorer is loaded; a
+    /// high score still waits for the commit grace, never bypassing it.
     #[serde(default = "default_turn_eot_p_high")]
     pub turn_eot_p_high: f32,
     /// EOT probability at or below which the final is treated as unfinished
@@ -865,11 +866,11 @@ fn default_turn_policy() -> String {
 }
 
 fn default_turn_commit_grace_ms() -> u64 {
-    900
+    3_000
 }
 
 fn default_turn_max_hold_ms() -> u64 {
-    3_000
+    5_000
 }
 
 fn default_turn_explicit_wait_ms() -> u64 {
@@ -2329,6 +2330,8 @@ mod tests {
     fn turn_taking_defaults_disable_listener_signals_and_ema() {
         let config = Config::embedded_defaults();
         assert_eq!(config.turn_policy, "conversation");
+        assert_eq!(config.turn_commit_grace_ms, 3_000);
+        assert_eq!(config.turn_max_hold_ms, 5_000);
         assert_eq!(config.interruption_mode, "adaptive");
         assert_eq!(config.turn_backchannel_ms, 0);
         assert!(!config.backchannel_enabled);

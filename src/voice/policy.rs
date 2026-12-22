@@ -13,11 +13,12 @@
 //! - `conversation`: patient conversation, bounded by a total speech-end budget.
 //! - `dictation`: longer monologue pauses.
 //!
-//! The audio EOT probability, when available, chooses the end of the budget:
-//! a confident end-of-turn final dispatches immediately; an unfinished final
-//! waits out the profile's maximum hold. The budget is anchored at the real
-//! end of speech, so VAD close and ASR latency already count toward it. We do
-//! not add a second fixed grace after the ASR final.
+//! The audio EOT probability, when available, chooses between the normal
+//! commit grace and the profile's maximum hold. High confidence never bypasses
+//! the grace while the scorer is uncalibrated: it only avoids the long
+//! maximum-hold wait. The budget is anchored at the real end of speech, so VAD
+//! close and ASR latency already count toward it. We do not add a second fixed
+//! grace after the ASR final.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -386,8 +387,9 @@ impl TurnPolicy {
 
     /// Register an authoritative empty final (no-speech gate, cough, etc.).
     /// It removes that segment from the turn; an empty-only turn disappears.
-    /// If a previous segment is still held, the commit timer is re-armed from
-    /// that segment's own timing.
+    /// If a previous segment is still held, the commit timer restarts with a
+    /// fresh grace after the noise/empty segment so a cough cannot immediately
+    /// trigger the answer to the preceding fragment.
     pub fn on_empty_final(&mut self, seq: u64, now: Instant) -> TurnAction {
         self.on_empty_or_abort(seq, now)
     }
@@ -501,11 +503,11 @@ impl TurnPolicy {
         let (delay, deadline_is_max) = self.delay_decision(latest.eot_p);
         self.deadline_is_max = deadline_is_max;
         self.deadline_uses_command_bounds = command_bounds;
-        let anchor = latest
-            .speech_end_at
-            .or(latest.closed_at)
-            .unwrap_or(latest.final_at)
-            .min(now);
+        // A renewed onset was followed by an abort or an empty final. Count a
+        // fresh grace from the noise event instead of the old speech end: a
+        // cough or unconfirmed onset near the deadline must not dispatch the
+        // preceding fragment instantly.
+        let anchor = now;
         let deadline = anchor + Duration::from_millis(delay);
         if deadline <= now {
             return match self.take_pending() {
@@ -536,15 +538,80 @@ impl TurnPolicy {
     }
 
     /// Return `(delay_from_speech_end_ms, is_max_hold)` for the turn tail.
+    ///
+    /// A high EOT score used to mean `delay = 0`, which made an uncalibrated
+    /// Smart Turn score enough to answer a mid-sentence pause. High confidence
+    /// now uses the profile's normal commit grace, intermediate confidence
+    /// waits halfway to the maximum hold, and only low confidence extends to
+    /// the maximum hold. If VAD/ASR already consumed the grace, the deadline
+    /// is naturally in the past and the final dispatches on arrival without
+    /// an extra post-ASR wait.
     fn delay_decision(&self, eot_p: Option<f32>) -> (u64, bool) {
         let (grace, max_hold) = self.bounds();
         match eot_p {
-            Some(p) if p >= self.config.eot_p_high => (0, false),
+            Some(p) if p >= self.config.eot_p_high => (grace, false),
             Some(p) if p <= self.config.eot_p_low => (max_hold, true),
-            Some(_) => (grace, false),
+            Some(_) => (grace + (max_hold - grace) / 2, false),
             None => (grace, false),
         }
     }
+}
+
+/// Explicit stop instructions that may cancel the assistant from a partial,
+/// even a single word. Ambiguous short answers ("sí", "no", "vale") do not
+/// belong here: they wait for the final confirmation.
+fn is_explicit_stop(text: &str) -> bool {
+    const STOPS: &[&str] = &[
+        "para",
+        "cállate",
+        "callate",
+        "calla",
+        "silencio",
+        "basta",
+        "suficiente",
+        "detente",
+        "quieto",
+        "quieta",
+        "espera",
+        "espérate",
+        "esperate",
+        "stop",
+        "wait",
+        "enough",
+        "silence",
+        "quiet",
+        "hold",
+    ];
+    text.split_whitespace().any(|word| {
+        let normalized = word
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+            .to_lowercase();
+        STOPS.contains(&normalized.as_str())
+    })
+}
+
+/// Count whitespace-separated words with at least one alphanumeric character.
+fn lexical_word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .filter(|word| !word.is_empty())
+        .count()
+}
+
+/// Decide whether a live partial is strong enough to cancel active playback.
+/// Explicit stop instructions cancel immediately; otherwise at least three
+/// words are required. One- and two-word fragments (often noisy English
+/// partials inside a Spanish conversation) wait for another partial or the
+/// authoritative final.
+pub fn should_cancel_on_partial(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || is_listener_filler(text) {
+        return false;
+    }
+    if is_explicit_stop(text) {
+        return true;
+    }
+    lexical_word_count(text) >= 3
 }
 
 /// Non-lexical listener fillers that should not interrupt the assistant when
@@ -658,16 +725,37 @@ mod tests {
     }
 
     #[test]
-    fn high_confidence_final_dispatches_immediately_after_speech_end() {
+    fn high_confidence_final_waits_for_the_commit_grace() {
         let speech_end = Instant::now();
         let asr_final = speech_end + Duration::from_millis(400);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, speech_end);
         match final_at(&mut policy, 1, "hola", Some(0.9), speech_end, asr_final) {
-            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
-            other => panic!("expected immediate Dispatch, got {other:?}"),
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, speech_end + Duration::from_millis(900));
+            }
+            other => panic!("expected Wait for high EOT, got {other:?}"),
         }
-        assert!(!policy.is_pending());
+        assert!(matches!(
+            policy.tick(speech_end + Duration::from_millis(899)),
+            TurnAction::Wait { .. }
+        ));
+        match policy.tick(speech_end + Duration::from_millis(900)) {
+            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
+            other => panic!("expected Dispatch at the grace deadline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn high_confidence_slow_final_dispatches_after_the_elapsed_budget() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(1_200);
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, speech_end);
+        match final_at(&mut policy, 1, "hola", Some(0.9), speech_end, asr_final) {
+            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
+            other => panic!("expected Dispatch after budget elapsed, got {other:?}"),
+        }
     }
 
     #[test]
@@ -676,7 +764,7 @@ mod tests {
         let asr_final = speech_end + Duration::from_millis(400);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, speech_end);
-        match final_at(&mut policy, 1, "hola", Some(0.5), speech_end, asr_final) {
+        match final_at(&mut policy, 1, "hola", Some(0.9), speech_end, asr_final) {
             TurnAction::Wait { deadline } => {
                 assert_eq!(deadline, speech_end + Duration::from_millis(900));
             }
@@ -693,12 +781,27 @@ mod tests {
     }
 
     #[test]
+    fn mid_confidence_final_waits_between_grace_and_max_hold() {
+        let speech_end = Instant::now();
+        let asr_final = speech_end + Duration::from_millis(400);
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, speech_end);
+        match final_at(&mut policy, 1, "hola", Some(0.5), speech_end, asr_final) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, speech_end + Duration::from_millis(1_950));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(!policy.deadline_is_max());
+    }
+
+    #[test]
     fn slow_asr_uses_up_the_remaining_grace_and_dispatches_immediately() {
         let speech_end = Instant::now();
         let asr_final = speech_end + Duration::from_millis(1_200);
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, speech_end);
-        match final_at(&mut policy, 1, "hola", Some(0.5), speech_end, asr_final) {
+        match final_at(&mut policy, 1, "hola", Some(0.9), speech_end, asr_final) {
             TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "hola"),
             other => panic!("expected Dispatch after budget elapsed, got {other:?}"),
         }
@@ -738,7 +841,7 @@ mod tests {
         policy.on_start(2, later);
         assert!(matches!(policy.tick(later), TurnAction::None));
 
-        let second = final_at(&mut policy, 2, "una cosa", Some(0.5), later, later);
+        let second = final_at(&mut policy, 2, "una cosa", Some(0.9), later, later);
         match second {
             TurnAction::Wait { deadline } => {
                 assert_eq!(deadline, later + Duration::from_millis(900));
@@ -762,6 +865,24 @@ mod tests {
         assert!(!is_listener_filler("vale"));
         assert!(!is_listener_filler("sí, claro"));
         assert!(!is_listener_filler("no, espera"));
+    }
+
+    #[test]
+    fn partial_interruption_requires_stop_word_or_three_words() {
+        assert!(should_cancel_on_partial("para"));
+        assert!(should_cancel_on_partial("¡Cállate!"));
+        assert!(should_cancel_on_partial("no, espera"));
+        assert!(should_cancel_on_partial("Sin duda es"));
+        assert!(should_cancel_on_partial("Sin duda, es más claro"));
+        assert!(!should_cancel_on_partial("mmm"));
+        assert!(!should_cancel_on_partial("It's high."));
+        assert!(!should_cancel_on_partial("It is"));
+        assert!(!should_cancel_on_partial("Sin duda"));
+        assert!(!should_cancel_on_partial("Yeah"));
+        assert!(!should_cancel_on_partial("No"));
+        assert!(!should_cancel_on_partial("sí"));
+        assert!(!should_cancel_on_partial("vale"));
+        assert!(!should_cancel_on_partial("Sacando"));
     }
 
     #[test]
@@ -799,7 +920,15 @@ mod tests {
         let t1 = t0 + Duration::from_secs(5);
         policy.on_start(2, t1);
         match final_at(&mut policy, 2, "ya lo tengo", Some(0.9), t1, t1) {
-            TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "déjame pensar ya lo tengo"),
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, t1 + Duration::from_millis(900));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        match policy.tick(t1 + Duration::from_millis(900)) {
+            TurnAction::Dispatch(turn) => {
+                assert_eq!(turn.text(), "déjame pensar ya lo tengo")
+            }
             other => panic!("expected Dispatch, got {other:?}"),
         }
     }
@@ -813,7 +942,7 @@ mod tests {
             &mut policy,
             1,
             "hola",
-            Some(0.5),
+            Some(0.9),
             now,
             now - Duration::from_millis(10),
         );
@@ -833,13 +962,39 @@ mod tests {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        let _ = final_at(&mut policy, 1, "texto aceptado", Some(0.5), now, now);
+        let _ = final_at(&mut policy, 1, "texto aceptado", Some(0.9), now, now);
         let _ = policy.on_abort(1, now + Duration::from_millis(10));
         assert!(policy.owns_segment(1));
         match policy.tick(now + Duration::from_millis(900)) {
             TurnAction::Dispatch(turn) => assert_eq!(turn.text(), "texto aceptado"),
             other => panic!("expected Dispatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn noise_abort_restarts_the_grace_from_the_abort_time() {
+        let t0 = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, t0);
+        let _ = final_at(&mut policy, 1, "quiero contarte", Some(0.9), t0, t0);
+        // Near the old deadline, a renewed onset appears and then aborts as
+        // noise. The held fragment must get a fresh grace, not dispatch now.
+        let abort_at = t0 + Duration::from_millis(850);
+        policy.on_start(2, abort_at - Duration::from_millis(200));
+        match policy.on_abort(2, abort_at) {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, abort_at + Duration::from_millis(900));
+            }
+            other => panic!("expected Wait after noise abort, got {other:?}"),
+        }
+        assert!(matches!(
+            policy.tick(abort_at + Duration::from_millis(899)),
+            TurnAction::Wait { .. }
+        ));
+        assert!(matches!(
+            policy.tick(abort_at + Duration::from_millis(900)),
+            TurnAction::Dispatch(_)
+        ));
     }
 
     #[test]
@@ -858,8 +1013,8 @@ mod tests {
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
         let t1 = now - Duration::from_millis(10);
-        let _ = final_at(&mut policy, 2, "segunda parte", Some(0.5), now, now);
-        let _ = final_at(&mut policy, 1, "primera parte", Some(0.5), t1, now);
+        let _ = final_at(&mut policy, 2, "segunda parte", Some(0.9), now, now);
+        let _ = final_at(&mut policy, 1, "primera parte", Some(0.9), t1, now);
         match policy.tick(now + Duration::from_millis(900)) {
             TurnAction::Dispatch(turn) => {
                 assert_eq!(turn.text(), "primera parte segunda parte")
@@ -893,7 +1048,7 @@ mod tests {
             "corto".to_string(),
             Arc::new(vec![0.0; 8]),
             true,
-            Some(0.5),
+            Some(0.9),
             TurnFinalTiming {
                 closed_at: Some(now),
                 speech_end_at: Some(now),
@@ -905,7 +1060,7 @@ mod tests {
             "largo".to_string(),
             Arc::new(vec![0.0; 64]),
             true,
-            Some(0.5),
+            Some(0.9),
             TurnFinalTiming {
                 closed_at: Some(now),
                 speech_end_at: Some(now),

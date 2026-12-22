@@ -62,14 +62,14 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "listening-modes",
         "Modos de escucha y turnos",
         "Modo activo, ambiente, palabra de activación, perfiles de turno, barge-in, ducking y espera silenciosa.",
-        "modo activo ambiente wake word palabra activacion turno pausa barge-in interrumpir ducking parciales parakeet espera silenciosa",
+        "modo activo ambiente wake word palabra activacion turno pausa barge-in interrumpir ducking parciales parakeet espera silenciosa gracia eot",
         "listening-modes.md"
     ),
     topic!(
         "voice-and-audio",
         "Voz y audio",
-        "Micrófono, VAD, transcripción, proveedores TTS, volumen y diagnóstico de audio.",
-        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth latencia",
+        "Micrófono, VAD, transcripción, proveedores TTS, volumen, captura local y diagnóstico de audio.",
+        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth latencia ganancia normalizacion pico ruido captura wav diagnostico",
         "voice-and-audio.md"
     ),
     topic!(
@@ -180,11 +180,17 @@ pub struct RuntimeCapabilities {
     pub tts: ProviderSnapshot,
     pub turn_policy: String,
     pub interruption_mode: String,
+    /// Effective conversational commit grace from the estimated speech end.
+    pub turn_commit_grace_ms: u64,
+    /// Maximum hold before committing a low-confidence final.
+    pub turn_max_hold_ms: u64,
     /// True when the active STT path emits live partials usable to classify
     /// interruption before the final (e.g. Parakeet with live enabled).
     pub partial_interruption: bool,
     /// Backchannels/re-engage are disabled in the effective runtime.
     pub backchannels_enabled: bool,
+    /// Local diagnostic audio/event capture is enabled by `VOICE_CAPTURE_DIR`.
+    pub voice_capture_enabled: bool,
     pub deep_worker: Option<ProviderSnapshot>,
     pub voice_tools: Vec<String>,
     pub worker_tools: Vec<String>,
@@ -466,11 +472,17 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     output.push_str(&format!("STT: {}\n", format_provider(&capabilities.stt)));
     output.push_str(&format!("TTS: {}\n", format_provider(&capabilities.tts)));
     output.push_str(&format!(
-        "Turnos: perfil={}; interrupción={}; parciales={}; backchannels={}; presupuesto=desde fin de habla\n",
+        "Turnos: perfil={}; interrupción={}; parciales={}; backchannels={}; gracia={}ms; max_hold={}ms; presupuesto=desde fin de habla\n",
         empty_as_dash(&capabilities.turn_policy),
         empty_as_dash(&capabilities.interruption_mode),
         enabled_label(capabilities.partial_interruption),
         enabled_label(capabilities.backchannels_enabled),
+        capabilities.turn_commit_grace_ms,
+        capabilities.turn_max_hold_ms,
+    ));
+    output.push_str(&format!(
+        "Captura local de diagnóstico: {} (mic.wav + agent.wav + events.jsonl; solo local)\n",
+        enabled_label(capabilities.voice_capture_enabled),
     ));
 
     match &capabilities.deep_worker {
@@ -735,8 +747,11 @@ mod tests {
             },
             turn_policy: "conversation".into(),
             interruption_mode: "adaptive".into(),
+            turn_commit_grace_ms: 2_000,
+            turn_max_hold_ms: 4_000,
             partial_interruption: true,
             backchannels_enabled: false,
+            voice_capture_enabled: false,
             deep_worker: None,
             voice_tools: vec!["current_time".into(), "seneschal_help".into()],
             worker_tools: vec![],

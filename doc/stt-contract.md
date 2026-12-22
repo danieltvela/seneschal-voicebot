@@ -34,7 +34,9 @@ Mic → normalise mono 16 kHz → local VadSegmenter
 - `SpeechStart` fires on the first above-threshold probe (acoustic onset), before
   confirmation and before any network work.
 - `UtteranceReady` carries the complete PCM for that segment, including real
-  audio pre-roll and the trailing silence tail.
+  audio pre-roll and the trailing silence tail, plus the exact
+  `trailing_silence` sample count. Legacy `EotCandidate` carries the same
+  trailing-silence metadata.
 - The ASR worker consumes utterances strictly FIFO and has at most one request in
   flight. A new onset never cancels VAD, the worker, a queued utterance or an
   in-flight request.
@@ -44,10 +46,19 @@ Mic → normalise mono 16 kHz → local VadSegmenter
   cross-utterance contamination.
 - Legacy local providers (including Parakeet with `STT_LIVE_ENABLED=1`) may
   emit live partials while the user speaks. The controller consumes them only
-  to classify an adaptive interruption while the assistant is active (real
-  content cancels; neutral `mmm`/`mhm` keeps playback ducked). Partials never
-  become a transcript, reach the LLM, are stored in history or commit a turn;
-  only the authoritative final is dispatched. Nemotron emits no partials.
+  to classify an adaptive interruption while the assistant is active. Playback
+  is ducked at onset; an explicit stop phrase or a partial with three or more
+  words cancels immediately, while a one/two-word fragment waits for another
+  partial or the authoritative final. Empty/filler finals restore playback.
+  Partials never become a transcript, reach the LLM, are stored in history or
+  commit a turn; only the authoritative final is dispatched. Nemotron emits no
+  partials.
+- Each local Silero probe below peak `0.1` is independently boosted toward `0.5`
+  before the VAD model. This normalization is only for the detector; the segment
+  PCM and downstream recognizer keep the original capture level (except for the
+  separate upload normalization controlled by `STT_NORMALIZE_INPUT`). The gain
+  varies with syllables and silence, so it is not a microphone-level
+  diagnostic.
 
 ## Invariants
 
@@ -89,7 +100,9 @@ The caller, ASR worker and speaker verification share the same `Arc<Vec<f32>>`
 from `UtteranceReady`. The controller stores that PCM keyed by `segment_seq`;
 it does not reconstruct a queue-backed segment from event-adjacent microphone
 chunks. A rolling buffer is kept only for legacy providers whose `SpeechEnd`
-does not carry PCM.
+does not carry PCM. The controller derives `speech_end_at` by subtracting the
+VAD-provided `trailing_silence` from the acoustic close; it does not use an
+amplitude-relative guess that could treat a soft speech tail as silence.
 
 *Locked by `voice::controller::tests::legacy_final_uses_buffered_pcm` and the
 per-segment audio map in `VoiceController`.*
@@ -134,8 +147,9 @@ behavior.
 
 *Locked by `voice::policy::tests::*`, the conversational controller tests in
 `src/voice/controller.rs`, and `voice::tests::*` (which run `legacy`). The
-opt-in `TURN_OVERLAP_ASR_GRACE` only changes where a high-confidence short
-grace starts; it never bypasses the final transcript, FIFO order or C3.*
+deprecated `TURN_OVERLAP_ASR_GRACE` is ignored; anchoring at speech end makes
+overlap behavior always active. It never bypasses the final transcript, FIFO
+order or C3.*
 
 Legacy providers may emit a read-only `EotCandidate` at `SegmentReady`, before
 the final decode. It carries PCM for the optional audio EOT scorer and never

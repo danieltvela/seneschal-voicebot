@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 use super::eot::{TurnEotScorer, from_config as load_eot_scorer};
 use super::policy::{
     PendingTurn, TurnAction, TurnFinalTiming, TurnPolicy, TurnPolicyConfig, TurnProfile,
-    is_listener_filler,
+    is_listener_filler, should_cancel_on_partial,
 };
 use crate::config::Config;
 use seneschal_common::settings::HotSettings;
@@ -178,7 +178,9 @@ pub struct VoiceController {
     /// Real-time ducking flag for active assistant playback.
     playback_duck: Arc<AtomicBool>,
     /// Interruption probes that started while the assistant was active.
-    /// Value is `true` once the assistant has already been cancelled.
+    /// Value is `true` once the assistant has already been cancelled. A
+    /// single ambiguous word keeps playback ducked until another partial or
+    /// the authoritative final confirms or discards it.
     pending_interruptions: BTreeMap<u64, bool>,
 }
 
@@ -419,10 +421,19 @@ impl VoiceController {
                 }
             }
 
-            SpeechEvent::UtteranceReady { segment_seq, audio } => {
+            SpeechEvent::UtteranceReady {
+                segment_seq,
+                audio,
+                trailing_silence,
+            } => {
                 let closed_at = Instant::now();
                 self.utterance_closed_at.insert(segment_seq, closed_at);
-                let speech_end = estimate_speech_end(&audio, self.source_sample_rate, closed_at);
+                let speech_end = speech_end_from_trailing(
+                    audio.len(),
+                    trailing_silence,
+                    self.source_sample_rate,
+                    closed_at,
+                );
                 self.utterance_speech_end_at.insert(segment_seq, speech_end);
                 self.utterance_audio.insert(segment_seq, Arc::clone(&audio));
                 if segment_seq == self.active_segment_seq {
@@ -442,7 +453,11 @@ impl VoiceController {
                 self.start_early_eot(segment_seq, &audio);
             }
 
-            SpeechEvent::EotCandidate { segment_seq, audio } => {
+            SpeechEvent::EotCandidate {
+                segment_seq,
+                audio,
+                trailing_silence,
+            } => {
                 // Legacy provider equivalent of the acoustic close. Start the
                 // read-only scorer immediately; the final consumes the cached
                 // result. It never dispatches or mutates a turn.
@@ -450,7 +465,12 @@ impl VoiceController {
                     .entry(segment_seq)
                     .or_insert_with(Instant::now);
                 let now = Instant::now();
-                let speech_end = estimate_speech_end(&audio, self.source_sample_rate, now);
+                let speech_end = speech_end_from_trailing(
+                    audio.len(),
+                    trailing_silence,
+                    self.source_sample_rate,
+                    now,
+                );
                 self.utterance_speech_end_at
                     .entry(segment_seq)
                     .or_insert(speech_end);
@@ -742,8 +762,10 @@ impl VoiceController {
     }
 
     /// React to a live partial from an acoustic segment opened while the
-    /// assistant was active. Non-lexical fillers keep playback ducked; any real
-    /// content cancels immediately so the user is never talked over.
+    /// assistant was active. Playback is already ducked. Non-lexical fillers
+    /// and one/two-word fragments keep waiting; an explicit stop phrase or
+    /// three or more words cancels immediately. The authoritative final still
+    /// decides short fragments (an empty/filler final restores playback).
     fn handle_partial(&mut self, partial: &seneschal_core::stt::PartialTranscript) {
         let Some(cancelled) = self
             .pending_interruptions
@@ -752,20 +774,30 @@ impl VoiceController {
         else {
             return;
         };
+        if cancelled {
+            return;
+        }
         let text = partial.text.trim();
         if text.is_empty() || is_listener_filler(text) {
             return;
         }
-        if !cancelled {
+        if !should_cancel_on_partial(text) {
             debug!(
                 target: "voice",
                 seq = partial.segment_seq,
                 text = %text,
-                "Adaptive interruption partial is a real user turn"
+                "Adaptive interruption partial is ambiguous; keeping playback ducked until final"
             );
-            self.request_barge_in(false);
-            self.pending_interruptions.insert(partial.segment_seq, true);
+            return;
         }
+        debug!(
+            target: "voice",
+            seq = partial.segment_seq,
+            text = %text,
+            "Adaptive interruption partial is a real user turn"
+        );
+        self.request_barge_in(false);
+        self.pending_interruptions.insert(partial.segment_seq, true);
     }
 
     fn set_duck(&self, duck: bool) {
@@ -1325,26 +1357,21 @@ impl VoiceController {
     }
 }
 
-/// Estimate when the last spoken sample occurred from the segment tail.
-/// The VAD close can trail the actual speech by its silence window and
-/// post-roll; anchoring the commit budget at this instant prevents adding
-/// that latency a second time after ASR.
-fn estimate_speech_end(audio: &[f32], sample_rate: u32, arrived_at: Instant) -> Instant {
-    if audio.is_empty() || sample_rate == 0 {
+/// Estimate when the last spoken sample occurred from the VAD's trailing
+/// silence count. The detector already knows how many below-threshold samples
+/// are at the end of its segment; an amplitude-relative heuristic can mistake
+/// a soft tail of real speech for silence and consume the commit budget early.
+fn speech_end_from_trailing(
+    audio_len: usize,
+    trailing_silence: usize,
+    sample_rate: u32,
+    arrived_at: Instant,
+) -> Instant {
+    if audio_len == 0 || sample_rate == 0 || trailing_silence == 0 {
         return arrived_at;
     }
-    let max_abs = audio
-        .iter()
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    if max_abs <= 1e-5 {
-        return arrived_at;
-    }
-    let threshold = (max_abs * 0.05).max(1e-4);
-    let Some(last_index) = audio.iter().rposition(|sample| sample.abs() > threshold) else {
-        return arrived_at;
-    };
-    let trailing_samples = audio.len().saturating_sub(last_index + 1);
-    let trailing_ms = trailing_samples as u64 * 1000 / sample_rate as u64;
+    let trailing = trailing_silence.min(audio_len);
+    let trailing_ms = trailing as u64 * 1000 / sample_rate as u64;
     arrived_at
         .checked_sub(Duration::from_millis(trailing_ms))
         .unwrap_or(arrived_at)
@@ -1568,6 +1595,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1680,6 +1708,21 @@ mod tests {
         assert!(f.announcement.lock().unwrap().is_user_speaking());
     }
 
+    #[test]
+    fn speech_end_uses_the_vad_trailing_silence_not_an_amplitude_guess() {
+        let now = Instant::now();
+        assert_eq!(
+            speech_end_from_trailing(16_000, 3_200, 16_000, now),
+            now - Duration::from_millis(200)
+        );
+        assert_eq!(
+            speech_end_from_trailing(1_600, 99_999, 16_000, now),
+            now - Duration::from_millis(100),
+            "trailing silence is clamped to the segment length"
+        );
+        assert_eq!(speech_end_from_trailing(16_000, 0, 16_000, now), now);
+    }
+
     #[tokio::test]
     async fn one_final_emits_one_transcript() {
         let mut f = fixture();
@@ -1690,6 +1733,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1720,6 +1764,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1743,6 +1788,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         // The user starts a second utterance before the first final arrives.
@@ -1753,6 +1799,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 2,
                 audio: Arc::new(vec![0.2; 1600]),
+                trailing_silence: 0,
             })
             .await;
         // The first final arrives late; it must wait for the new speech to close.
@@ -1796,6 +1843,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1827,6 +1875,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1852,6 +1901,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1879,6 +1929,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1934,6 +1985,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1972,6 +2024,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -1989,6 +2042,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 2,
                 audio: Arc::new(vec![0.2; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2017,6 +2071,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2061,6 +2116,7 @@ mod tests {
             .send(VoiceInput::Speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             }))
             .await
             .unwrap();
@@ -2114,6 +2170,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2156,6 +2213,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         // Simulate a slow ASR decode; the speech-end budget already elapsed.
@@ -2278,6 +2336,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2382,6 +2441,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adaptive_single_ambiguous_partial_waits_and_empty_final_resumes_playback() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        assert!(f.playback_duck.load(Ordering::SeqCst));
+        assert!(!f.play_cancel.load(Ordering::SeqCst));
+
+        f.controller.handle_speech(partial(1, 1, "Yeah")).await;
+        assert!(
+            !f.play_cancel.load(Ordering::SeqCst),
+            "one ambiguous partial word must not cancel playback irreversibly"
+        );
+        assert!(f.playback_duck.load(Ordering::SeqCst));
+        assert!(recv_barge_in(&mut f.barge_rx).await.is_none());
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality(""),
+            })
+            .await;
+        assert!(!f.play_cancel.load(Ordering::SeqCst));
+        assert!(
+            !f.playback_duck.load(Ordering::SeqCst),
+            "an empty final must restore playback volume"
+        );
+        assert!(recv_transcript(&mut f.transcript_rx).await.is_none());
+        assert!(matches!(
+            *f.state_rx.borrow(),
+            PipelineState::Speaking { utterance_id: 7 }
+        ));
+        assert_eq!(
+            last_tui_state(&mut f.tui_rx),
+            Some(TuiPipelineState::Speaking)
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_explicit_stop_partial_cancels_immediately() {
+        let mut f = fixture_with_config(conversation_config());
+        f.state_tx
+            .send(PipelineState::Speaking { utterance_id: 7 })
+            .unwrap();
+
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller.handle_speech(partial(1, 1, "para")).await;
+        assert!(f.play_cancel.load(Ordering::SeqCst));
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+    }
+
+    #[tokio::test]
     async fn adaptive_affirmative_si_is_a_real_turn_not_a_filler() {
         let mut f = fixture_with_config(conversation_config());
         f.controller.eot_scorer = Some(Arc::new(FixedEotScorer(0.9)));
@@ -2393,12 +2510,17 @@ mod tests {
             .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
             .await;
         f.controller.handle_speech(partial(1, 1, "sí")).await;
-        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+        assert!(
+            !f.play_cancel.load(Ordering::SeqCst),
+            "a lone 'sí' partial waits for the authoritative final"
+        );
+        assert!(recv_barge_in(&mut f.barge_rx).await.is_none());
 
         f.controller
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2408,6 +2530,10 @@ mod tests {
             })
             .await;
 
+        assert!(f.play_cancel.load(Ordering::SeqCst));
+        assert_eq!(recv_barge_in(&mut f.barge_rx).await, Some(7));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("sí"),
@@ -2425,6 +2551,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 1,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2453,6 +2580,7 @@ mod tests {
             .handle_speech(SpeechEvent::UtteranceReady {
                 segment_seq: 2,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             })
             .await;
         f.controller
@@ -2461,6 +2589,8 @@ mod tests {
                 quality: quality("ya lo tengo"),
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
         assert_eq!(
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("déjame pensar ya lo tengo")

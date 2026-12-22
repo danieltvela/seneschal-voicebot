@@ -8,6 +8,14 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+/// Optional real-time tap for playback samples actually delivered to the
+/// output device. It is only installed by explicit local diagnostics; the
+/// callback must never block (`try_send` or equivalent).
+pub trait PlaybackTap: Send + Sync {
+    /// Post-volume/post-ducking interleaved samples for one device callback.
+    fn push(&self, sample_rate: u32, channels: u16, interleaved: &[f32]);
+}
+
 struct AudioOutputInner {
     /// `None` in the null/headless variant — playback returns immediately.
     device: Option<Device>,
@@ -21,6 +29,8 @@ struct AudioOutputInner {
     /// callback type; ALSA devices that only expose S16 (e.g. the Poly Sync)
     /// reject an f32 stream with "unable to open".
     sample_format: SampleFormat,
+    /// Optional local diagnostic capture tap (disabled by default).
+    playback_tap: Option<Arc<dyn PlaybackTap>>,
 }
 
 impl AudioOutputInner {
@@ -31,6 +41,7 @@ impl AudioOutputInner {
             rate: self.config_rate,
             channels: self.channels,
             sample_format: self.sample_format,
+            playback_tap: self.playback_tap.clone(),
         }
     }
 }
@@ -43,6 +54,7 @@ struct OutputSnapshot {
     rate: u32,
     channels: u16,
     sample_format: SampleFormat,
+    playback_tap: Option<Arc<dyn PlaybackTap>>,
 }
 
 /// Shared, `Arc`-held state of an [`AudioOutput`].
@@ -151,6 +163,7 @@ impl AudioOutput {
                     config_rate: sample_rate,
                     channels,
                     sample_format,
+                    playback_tap: None,
                 }),
                 active_streams: AtomicUsize::new(0),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -349,6 +362,7 @@ impl AudioOutput {
                     config_rate: 22050,
                     channels: 1,
                     sample_format: SampleFormat::F32,
+                    playback_tap: None,
                 }),
                 active_streams: AtomicUsize::new(0),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -387,6 +401,12 @@ impl AudioOutput {
     /// Enable/disable real-time ducking of active playback.
     pub fn set_duck(&self, duck: bool) {
         self.state.duck.store(duck, Ordering::SeqCst);
+    }
+
+    /// Install an optional local diagnostic tap for actual device playback.
+    /// Must be called before playback starts; `None` removes it.
+    pub fn set_playback_tap(&self, tap: Option<Arc<dyn PlaybackTap>>) {
+        self.state.inner.write().unwrap().playback_tap = tap;
     }
 
     /// Resample mono `samples` from `source_rate` to `target_rate`, then
@@ -588,6 +608,9 @@ impl StreamSession {
         let cb_shared = Arc::clone(&shared);
         let cb_cancel = Arc::clone(&session.cancel);
         let cb_duck = Arc::clone(&session.duck);
+        let cb_tap = snapshot.playback_tap.clone();
+        let tap_rate = snapshot.rate;
+        let tap_channels = snapshot.channels;
 
         macro_rules! build {
             ($t:ty) => {
@@ -597,6 +620,9 @@ impl StreamSession {
                     Arc::clone(&cb_shared),
                     Arc::clone(&cb_cancel),
                     Arc::clone(&cb_duck),
+                    cb_tap.clone(),
+                    tap_rate,
+                    tap_channels,
                 )?
             };
         }
@@ -916,6 +942,9 @@ fn drain_callback<T>(
     shared: &Arc<(Mutex<PlaybackState>, Condvar)>,
     data: &mut [T],
     duck: &AtomicBool,
+    tap: Option<&dyn PlaybackTap>,
+    sample_rate: u32,
+    channels: u16,
 ) -> usize
 where
     T: Sample + FromSample<f32>,
@@ -928,8 +957,13 @@ where
     } else {
         1.0f32
     };
+    let mut captured = tap.map(|_| Vec::with_capacity(n));
     for (dst, src) in data.iter_mut().take(n).zip(st.ring.drain(..n)) {
-        *dst = T::from_sample(src * gain);
+        let sample = src * gain;
+        if let Some(buffer) = captured.as_mut() {
+            buffer.push(sample);
+        }
+        *dst = T::from_sample(sample);
     }
     // CPAL does NOT zero the render buffer on CoreAudio — the buffer memory is
     // reused between callbacks, so frames past the ring repeat the previous
@@ -943,17 +977,27 @@ where
         st.first_sample_at.get_or_insert_with(Instant::now);
         cvar.notify_all();
     }
+    drop(st);
+    if let (Some(tap), Some(buffer)) = (tap, captured)
+        && !buffer.is_empty()
+    {
+        tap.push(sample_rate, channels, &buffer);
+    }
     n
 }
 
 /// Build an output stream for any device sample format, converting from the
 /// internal f32 PCM via cpal/dasp's `FromSample`.
+#[allow(clippy::too_many_arguments)]
 fn build_output_stream<T>(
     device: &Device,
     config: &StreamConfig,
     shared: Arc<(Mutex<PlaybackState>, Condvar)>,
     cancel: Arc<AtomicBool>,
     duck: Arc<AtomicBool>,
+    tap: Option<Arc<dyn PlaybackTap>>,
+    sample_rate: u32,
+    channels: u16,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -969,7 +1013,7 @@ where
                     cancel_playback(&shared);
                     return;
                 }
-                drain_callback(&shared, data, &duck);
+                drain_callback(&shared, data, &duck, tap.as_deref(), sample_rate, channels);
             },
             crate::audio::log_stream_error,
             None,
@@ -1118,7 +1162,7 @@ mod tests {
         // never left carrying stale audio (CoreAudio reuses the buffer).
         let mut out = [9.9f32; 8];
         let duck = AtomicBool::new(false);
-        let n = drain_callback(&shared, &mut out, &duck);
+        let n = drain_callback(&shared, &mut out, &duck, None, 16_000, 1);
         assert_eq!(n, 3);
         assert_eq!(&out[..3], &[0.25, 0.5, 0.75]);
         assert!(out[3..].iter().all(|s| *s == 0.0));
@@ -1127,7 +1171,10 @@ mod tests {
         assert!(first_sample.is_some());
         assert!(shared.0.lock().unwrap().ring.is_empty());
         let mut later = [0.0f32; 8];
-        assert_eq!(drain_callback(&shared, &mut later, &duck), 0);
+        assert_eq!(
+            drain_callback(&shared, &mut later, &duck, None, 16_000, 1),
+            0
+        );
         assert_eq!(
             shared.0.lock().unwrap().first_sample_at,
             first_sample,
@@ -1141,11 +1188,40 @@ mod tests {
         shared.0.lock().unwrap().ring.extend([1.0f32, 0.5, -0.5]);
         let duck = AtomicBool::new(true);
         let mut out = [0.0f32; 4];
-        assert_eq!(drain_callback(&shared, &mut out, &duck), 3);
+        assert_eq!(drain_callback(&shared, &mut out, &duck, None, 16_000, 1), 3);
         let attenuated = 0.2f32;
         assert!((out[0] - 1.0 * attenuated).abs() < 1e-6);
         assert!((out[1] - 0.5 * attenuated).abs() < 1e-6);
         assert!((out[2] + 0.5 * attenuated).abs() < 1e-6);
+    }
+
+    #[test]
+    fn playback_tap_receives_actual_post_duck_samples() {
+        struct Tap(std::sync::Mutex<Vec<(u32, u16, Vec<f32>)>>);
+        impl PlaybackTap for Tap {
+            fn push(&self, sample_rate: u32, channels: u16, interleaved: &[f32]) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((sample_rate, channels, interleaved.to_vec()));
+            }
+        }
+        let shared = Arc::new((Mutex::new(state()), Condvar::new()));
+        shared.0.lock().unwrap().ring.extend([1.0f32, 0.5, -0.5]);
+        let duck = AtomicBool::new(true);
+        let tap = Tap(std::sync::Mutex::new(Vec::new()));
+        let mut out = [0.0f32; 4];
+        assert_eq!(
+            drain_callback(&shared, &mut out, &duck, Some(&tap), 24_000, 2),
+            3
+        );
+        let chunks = tap.0.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].0, chunks[0].1), (24_000, 2));
+        assert_eq!(chunks[0].2.len(), 3);
+        assert!((chunks[0].2[0] - 0.2).abs() < 1e-6);
+        assert!((chunks[0].2[1] - 0.1).abs() < 1e-6);
+        assert!((chunks[0].2[2] + 0.1).abs() < 1e-6);
     }
 
     #[test]

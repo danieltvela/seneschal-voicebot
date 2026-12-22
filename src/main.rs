@@ -16,6 +16,7 @@ mod db;
 mod eot_capture;
 mod instance_guard;
 mod voice;
+mod voice_capture;
 mod worker_context;
 // dream → seneschal_memory::dream
 // llm → seneschal_core::llm
@@ -1826,6 +1827,13 @@ async fn async_main() -> Result<()> {
         config.audio_output_device.as_deref(),
     ));
     audio_output.set_volume(config.output_volume);
+    let mut voice_capture = voice_capture::VoiceCapture::from_env()
+        .context("Voice capture configuration is invalid")?;
+    let voice_capture_handle = voice_capture.as_ref().map(|capture| capture.handle());
+    if let Some(handle) = &voice_capture_handle {
+        let tap: Arc<dyn seneschal_core::audio::output::PlaybackTap> = Arc::new(handle.clone());
+        audio_output.set_playback_tap(Some(tap));
+    }
     info!(
         target: "audio",
         "Audio output: {}Hz, {}ch",
@@ -2156,6 +2164,13 @@ async fn async_main() -> Result<()> {
     let remote_tts_tx: seneschal_core::pipeline::RemoteTtsTx =
         Arc::new(tokio::sync::Mutex::new(None));
 
+    // Graceful shutdown channel: TUI closing must return through the normal
+    // cleanup path so WAV/event captures finalize their headers, not exit(0).
+    let (tui_shutdown_tx, mut tui_shutdown_rx) = tokio::sync::watch::channel(false);
+    #[cfg(feature = "tui")]
+    let tui_shutdown_tx_c = tui_shutdown_tx.clone();
+    let _keep_tui_shutdown = tui_shutdown_tx;
+
     #[cfg(feature = "tui")]
     let (tui_tx, mut tui_internal_rx) =
         tokio::sync::mpsc::unbounded_channel::<seneschal_tui::events::TuiEvent>();
@@ -2170,11 +2185,49 @@ async fn async_main() -> Result<()> {
         // `tui_state`, then re-sends every event to `tui_rx` for the TUI.
         let tracker = tui_state.clone();
         let out = tui_tx_out;
+        let capture_tui = voice_capture_handle.clone();
         tokio::spawn(async move {
             use seneschal_common::tui_events::{PipelineState as TuiPs, TuiEvent};
             let mut out = out;
             let mut tracker = tracker;
+            let mut assistant_text = String::new();
             while let Some(event) = tui_internal_rx.recv().await {
+                if let Some(capture) = capture_tui.as_ref() {
+                    match &event {
+                        TuiEvent::StateChange(state) => {
+                            capture
+                                .event("state", serde_json::json!({"state": format!("{state:?}")}));
+                        }
+                        TuiEvent::UserMessage { text, source } => {
+                            if !assistant_text.is_empty() {
+                                capture.event(
+                                    "assistant_response_partial",
+                                    serde_json::json!({"text": std::mem::take(&mut assistant_text)}),
+                                );
+                            }
+                            capture.event(
+                                "user_message",
+                                serde_json::json!({"text": text, "source": format!("{source:?}")}),
+                            );
+                        }
+                        TuiEvent::AssistantToken(token) => assistant_text.push_str(token),
+                        TuiEvent::AssistantDone => {
+                            if !assistant_text.is_empty() {
+                                capture.event(
+                                    "assistant_response",
+                                    serde_json::json!({"text": std::mem::take(&mut assistant_text)}),
+                                );
+                            }
+                        }
+                        TuiEvent::ToolCall { name, result } => {
+                            capture.event(
+                                "tool_call",
+                                serde_json::json!({"name": name, "result": result}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 match &event {
                     TuiEvent::StateChange(s) => {
                         let mut t = tracker.lock().unwrap();
@@ -2657,7 +2710,9 @@ async fn async_main() -> Result<()> {
             {
                 tracing::error!("TUI error: {e}");
             }
-            std::process::exit(0);
+            // Return through the main loop's cleanup path instead of exiting
+            // the process abruptly (keeps capture WAV headers valid).
+            let _ = tui_shutdown_tx_c.send(true);
         });
     }
 
@@ -3566,6 +3621,9 @@ async fn async_main() -> Result<()> {
                     if let Some(capture) = eot_capture.as_mut() {
                         capture.feed(&mono);
                     }
+                    if let Some(capture) = voice_capture_handle.as_ref() {
+                        capture.mic(config.sample_rate, &mono);
+                    }
 
                     // Live input level for the desktop VU meter (issue #34).
                     // Computed after downmix/resample so it matches the exact
@@ -3658,6 +3716,9 @@ async fn async_main() -> Result<()> {
                     // It owns barge-in, gating and the one-transcript-per-turn
                     // contract; main.rs no longer interprets speech events.
                     while let Ok(event) = stt_rx.try_recv() {
+                        if let Some(capture) = voice_capture_handle.as_ref() {
+                            voice_capture::capture_speech_event(capture, &event);
+                        }
                         if voice_input_tx
                             .send(VoiceInput::Speech(event))
                             .await
@@ -3708,6 +3769,13 @@ async fn async_main() -> Result<()> {
                 buzz_shutdown.cancel();
                 shutdown.store(true, Ordering::SeqCst);
             }
+            _ = tui_shutdown_rx.changed() => {
+                info!(target: "seneschal", "TUI closed; shutting down...");
+                events.barge_in_tx.send(0).ok();
+                play_cancel.store(true, Ordering::SeqCst);
+                buzz_shutdown.cancel();
+                shutdown.store(true, Ordering::SeqCst);
+            }
         }
 
     if let Some(capture) = eot_capture.take() {
@@ -3721,6 +3789,25 @@ async fn async_main() -> Result<()> {
             ),
             Err(error) => {
                 error!(target: "eot_capture", "EOT recording finalization failed: {error:#}")
+            }
+        }
+    }
+    if let Some(capture) = voice_capture.take() {
+        audio_output.set_playback_tap(None);
+        match capture.finish() {
+            Ok(summary) => info!(
+                target: "voice_capture",
+                dir = %summary.dir.display(),
+                duration_ms = summary.duration_ms,
+                events = summary.events,
+                dropped = summary.dropped_messages,
+                mic_valid = summary.mic_valid,
+                agent_valid = summary.agent_valid,
+                truncated = summary.truncated,
+                "Voice session capture finalized"
+            ),
+            Err(error) => {
+                error!(target: "voice_capture", "Voice session capture finalization failed: {error:#}")
             }
         }
     }
@@ -3876,8 +3963,11 @@ fn build_runtime_capabilities(
         },
         turn_policy: config.turn_policy.clone(),
         interruption_mode: config.interruption_mode.clone(),
+        turn_commit_grace_ms: config.turn_commit_grace_ms,
+        turn_max_hold_ms: config.turn_max_hold_ms,
         partial_interruption: config.stt_provider != "nemotron" && config.stt_live_enabled,
         backchannels_enabled: false,
+        voice_capture_enabled: voice_capture::is_enabled(),
         deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {
             provider: "deep_worker".to_string(),
             model: config.deep_worker_model.clone(),

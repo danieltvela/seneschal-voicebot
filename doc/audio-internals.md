@@ -163,6 +163,25 @@ Legacy whisper/parakeet/openai providers still use the shared `VadSegmenter` +
 `LiveStreamer` live-decode path in `seneschal-core`; the macOS speech provider
 keeps its own state machine.
 
+## Voice session capture (diagnostics)
+
+With `VOICE_CAPTURE_DIR` set, `src/voice_capture.rs` owns a bounded writer
+thread and two aligned PCM16 mono 16 kHz WAV tracks:
+
+- `mic.wav` receives the same downmixed/resampled PCM the STT provider consumes.
+- `agent.wav` receives samples from `AudioOutput`'s device callback
+  (`PlaybackTap`), after volume/ducking and after barge-in has removed queued
+  audio, then downmixes/resamples to 16 kHz. Wall-clock gaps are padded with
+  silence so both tracks share the session timeline.
+- `events.jsonl` records raw STT events (`stt_start`, `stt_partial`, `stt_final`,
+  `stt_aborted`, trailing-silence metadata), TUI `user_message`/`assistant_response`
+  tokens and `state` transitions with `t_ms` from capture start.
+- `manifest.json` records validity, duration, event count and dropped messages.
+
+The recording callback only does `try_send`; queue saturation is counted and
+never blocks audio. Capture is off unless explicitly enabled, local-only, and
+finalized on SIGINT/SIGTERM or normal TUI close.
+
 ## Ambient Context Buffer
 
 ```rust

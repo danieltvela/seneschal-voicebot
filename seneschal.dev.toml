@@ -46,8 +46,13 @@ stt_live_window_ms = 15000
 # short commands snappy; `dictation` waits for long monologue pauses; `legacy`
 # dispatches every acoustic segment immediately.
 turn_policy = "conversation"
-turn_commit_grace_ms = 900
-turn_max_hold_ms = 3000
+# Window after an end-of-turn final in which the user may resume talking.
+# Total budget anchored at the real speech end (VAD/ASR time counts). A
+# high-confidence EOT does not bypass it; lower TURN_EOT_P_HIGH only when the
+# scorer is validated on real recordings.
+turn_commit_grace_ms = 3000
+# Hard cap on holding a turn open. The turn is committed when it expires.
+turn_max_hold_ms = 5000
 turn_explicit_wait_ms = 12000
 turn_eot_p_high = 0.70
 turn_eot_p_low = 0.35

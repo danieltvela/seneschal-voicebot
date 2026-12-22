@@ -290,6 +290,7 @@ impl Harness {
             .send(VoiceInput::Speech(SpeechEvent::UtteranceReady {
                 segment_seq: seq,
                 audio: Arc::new(vec![0.1; 1600]),
+                trailing_silence: 0,
             }))
             .await
             .unwrap();
@@ -405,6 +406,7 @@ async fn barge_in_cancels_hanging_llm_and_the_next_turn_answers() {
         .send(VoiceInput::Speech(SpeechEvent::UtteranceReady {
             segment_seq: 2,
             audio: Arc::new(vec![0.1; 1600]),
+            trailing_silence: 0,
         }))
         .await
         .unwrap();

@@ -61,6 +61,10 @@ mensajes nuevos.
 - Revisa `VAD_MODEL` y `STT_URL`.
 - Ajusta `VAD_START_THRESHOLD`, `VAD_END_THRESHOLD` y `VAD_SILENCE_MS`.
 - Activa `STT_DUMP_DIR` y reproduce el WAV enviado.
+- Para comparar tu voz real con la transcripción y el momento de respuesta del
+  agente, activa `VOICE_CAPTURE_DIR=/tmp/opencode/voice-captures` al arrancar
+  (ver [`voice-and-audio.md`](voice-and-audio.md#captura-local-de-sesión-para-diagnóstico)).
+  Revisa `mic.wav`, `agent.wav` y `events.jsonl` de la carpeta de sesión.
 - Confirma el idioma del servicio STT.
 
 ## Latencia alta
@@ -71,12 +75,20 @@ mensajes nuevos.
 - Las señales `Mmm.` y «¿Quieres continuar?» y el tono de procesamiento están
   desactivados por defecto; si aparecen, revisa una configuración antigua o un
   fichero externo.
-- Con Smart Turn, un EOT alto despacha en cuanto llega el ASR; un EOT bajo
-  espera hasta `TURN_MAX_HOLD_MS`. «Déjame pensar» mantiene el turno en silencio
-  hasta que el usuario continúa.
+- Con Smart Turn, un EOT alto espera `TURN_COMMIT_GRACE_MS` (3000 ms por
+  defecto), uno intermedio espera un punto intermedio hasta `TURN_MAX_HOLD_MS`
+  y uno bajo agota `TURN_MAX_HOLD_MS` (5000 ms); un EOT alto no responde de
+  forma instantánea. «Déjame pensar» mantiene el turno en silencio hasta que el
+  usuario continúa.
 - En modo adaptativo, el asistente atenúa su volumen al oír voz y usa los
-  parciales de Parakeet para distinguir rellenos de interrupciones reales. Con
-  Nemotron no hay parciales y la decisión llega con el final.
+  parciales de Parakeet para distinguir rellenos de interrupciones reales. Una
+  orden explícita o tres o más palabras cancelan; una o dos palabras esperan
+  al final. Con Nemotron no hay parciales y la decisión llega con el final.
+- Si ves avisos de normalización del VAD con ganancias altas, comprueba el pico
+  crudo y la prueba de micrófono antes de subir la ganancia física: la ganancia
+  se calcula por probe de 200 ms y no es una medición del nivel del dispositivo.
+- La transcripción de un segmento nuevo no debe interrumpir una respuesta en
+  curso por una sola palabra dudosa: el volumen se atenúa y se espera al final.
 - Revisa en los logs `performance` el cierre VAD, final ASR, commit, primer token
   y primer callback de audio por separado.
 - Comprueba la latencia del LLM y del STT por separado.

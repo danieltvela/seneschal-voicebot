@@ -337,7 +337,9 @@ impl<'a> AudioEvents<'a> {
 
                 self.utterance_epoch.fetch_add(1, Ordering::SeqCst);
             }
-            SpeechEvent::UtteranceReady { segment_seq, audio } => {
+            SpeechEvent::UtteranceReady {
+                segment_seq, audio, ..
+            } => {
                 self.utterance_audio.insert(segment_seq, audio);
                 // The acoustic utterance is closed, but its transcript may
                 // still be in flight. Keep the segment identity until the
@@ -2883,6 +2885,7 @@ mod tests {
                 SpeechEvent::UtteranceReady {
                     segment_seq: 21,
                     audio: Arc::new(vec![0.1; 16_000]),
+                    trailing_silence: 0,
                 },
                 &[],
             )
@@ -2916,6 +2919,7 @@ mod tests {
                 SpeechEvent::UtteranceReady {
                     segment_seq: 1,
                     audio: Arc::new(vec![0.1; 16_000]),
+                    trailing_silence: 0,
                 },
                 &[],
             )
@@ -2942,6 +2946,7 @@ mod tests {
                 SpeechEvent::UtteranceReady {
                     segment_seq: 2,
                     audio: Arc::new(vec![0.1; 16_000]),
+                    trailing_silence: 0,
                 },
                 &[],
             )

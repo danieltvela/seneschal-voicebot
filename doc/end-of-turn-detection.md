@@ -119,16 +119,16 @@ Ordered roughly by effort. A and B are tunings of the existing mechanism; C–E 
 
 A pragmatic combination supported by the evidence: **B first** (fix the false-cut failure), then **A** (regain latency), with **E** as the structural route to serve fast commands and long explanations under one configuration; **D** covers dictation until E exists.
 
-> **Implementation update (2026-12-19):** the structural part of **E** lives in
-> `src/voice/policy.rs` and `VoiceController`. The commit budget is anchored at
-> the estimated real speech end, so VAD/ASR latency already consumes it; a
-> high-confidence Smart Turn final dispatches immediately and a low-confidence
-> one waits to max hold. Listener signals (`Mmm.`), re-engage prompts, the pause
-> EMA and automatic keyword-based command detection were removed. Adaptive
-> interruption now ducks active playback and uses live partials (Parakeet) to
-> cancel only on real content; neutral fillers are ignored and `sí`/`no` are
-> real turns. See
-> [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
+> **Implementation update (2026-12-22):** after real-session logs showed
+> Smart Turn scoring incomplete Spanish fragments highly, the high-confidence
+> fast path no longer bypasses the commit grace: high scores use
+> `TURN_COMMIT_GRACE_MS`, intermediate scores wait halfway to max hold, and
+> low scores extend to `TURN_MAX_HOLD_MS`. The conversational defaults are now
+> 3000 ms / 5000 ms. Adaptive interruption still ducks at onset, but one- or
+> two-word partials wait for their final; explicit stops or three-word partials
+> cancel immediately. The VAD's per-probe gain normalization is diagnostic-only
+> (not a microphone-level measurement).
+> See [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
 > Speculative LLM generation remains a follow-up.
 
 ## 8. Open questions

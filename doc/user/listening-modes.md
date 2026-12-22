@@ -46,11 +46,13 @@ se añade una segunda espera fija después del resultado del ASR.
 | `conversation` | Conversación con pausas para pensar. Es el valor por defecto. |
 | `dictation` | Monólogos y dictado, con espera larga. |
 
-Con Smart Turn, un final de alta confianza (`TURN_EOT_P_HIGH`) se despacha en
-cuanto llega la transcripción. Un final de baja confianza espera hasta
-`TURN_MAX_HOLD_MS`; uno intermedio usa `TURN_COMMIT_GRACE_MS`. No se clasifican
-comandos por palabras clave ni se recorta una frase por terminar en una
-preposición.
+Con Smart Turn, un final de alta confianza usa `TURN_COMMIT_GRACE_MS` (3000 ms
+por defecto), uno intermedio espera hasta el punto medio entre la gracia y
+`TURN_MAX_HOLD_MS`, y uno de baja confianza agota `TURN_MAX_HOLD_MS` (5000 ms
+por defecto). Un score alto **no** provoca una respuesta instantánea: el
+presupuesto se mide desde el final real del habla y el cierre del VAD y el ASR
+ya lo consumen. No se clasifican comandos por palabras clave ni se recorta una
+frase por terminar en una preposición o conjunción.
 
 Si el usuario pide explícitamente tiempo para pensar («déjame pensar», «espera
 un momento»), el fragmento queda retenido **en silencio** sin temporizador y sin
@@ -65,8 +67,14 @@ a los parciales de Parakeet para decidir:
 
 - un relleno neutro («mmm», «mhm», «ajá») mantiene al asistente hablando y, al
   terminar, se descarta sin crear turno;
-- cualquier contenido real —incluidos «sí» y «no», que pueden ser respuestas a
-  una pregunta— cancela la respuesta y forma un turno de usuario.
+- una orden explícita («para», «cállate», «stop») o un parcial de tres o más
+  palabras cancela la respuesta;
+- una o dos palabras ambiguas («sí», «no», «vale», «yeah», «It is») solo
+  atenúan el volumen hasta que el parcial siguiente o la transcripción final
+  las confirma; un final vacío o ruidoso devuelve el volumen sin perder la
+  respuesta;
+- «sí» y «no» confirmados en el final son respuestas reales a una pregunta y
+  forman un turno normal.
 
 Con Nemotron no hay parciales: el *ducking* ocurre al inicio y la decisión se
 toma con la transcripción final. En `vad`, cualquier inicio de voz cancela de

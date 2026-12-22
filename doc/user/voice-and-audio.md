@@ -20,6 +20,13 @@ El runtime usa VAD Silero local y el proveedor STT configurado. El valor por
 defecto es `nemotron`, que segmenta localmente y hace una petición REST
 independiente por utterance.
 
+Los probes de Silero por debajo de un pico de 0,1 se normalizan individualmente
+para el detector (hasta ×500). Esa ganancia cambia de un probe a otro y no mide
+el nivel real del micrófono: un aviso de segmento con ganancia alta no indica
+por sí solo que haya que subir la ganancia física. El PCM del segmento y el
+reconocedor conservan la captura original (salvo `STT_NORMALIZE_INPUT`, que es
+una normalización independiente de la subida al servicio).
+
 Ajustes relevantes:
 
 - `VAD_START_THRESHOLD` y `VAD_END_THRESHOLD`: histéresis de voz.
@@ -82,6 +89,40 @@ La pantalla puede seguir mostrando la respuesta completa generada. La salida
 de voz remota y el modo sin altavoz no pueden confirmar reproducción acústica
 y conservan la semántica de audio entregado.
 
+## Captura local de sesión para diagnóstico
+
+Para analizar una conversación (por ejemplo, comparar lo que dijiste con la
+transcripción final y con el momento exacto en que empezó a hablar el
+asistente), activa una captura local opt-in:
+
+```bash
+VOICE_CAPTURE_DIR=/tmp/opencode/voice-captures ./linux-seneschal.sh
+```
+
+Cada arranque crea una carpeta `session-YYYYMMDD-HHMMSS/` con:
+
+- `mic.wav`: el PCM exacto que consume el STT (16 kHz mono, PCM16).
+- `agent.wav`: el audio que realmente se reprodujo por el altavoz local,
+  capturado en el callback de salida (incluye volumen y ducking), remuestreado
+  a 16 kHz mono y alineado con el mismo reloj que `mic.wav`.
+- `events.jsonl`: línea por evento con `t_ms` desde el inicio de la captura
+  (`stt_start`, `stt_partial`, `stt_final`, `stt_aborted`, `user_message`,
+  `assistant_response`, `state`, `tool_call`…).
+- `manifest.json`: duración, validez de cada WAV, eventos y mensajes perdidos.
+
+La captura está desactivada si `VOICE_CAPTURE_DIR` no está definida o está
+vacía. `VOICE_CAPTURE_MAX_MINUTES` limita la duración (10 minutos por defecto,
+máximo 60). El hilo escritor es independiente y nunca bloquea la captura de
+audio; si la cola se llena se marca en el manifiesto en lugar de parar el
+pipeline. Los archivos contienen voz y texto sin cifrar y **solo se guardan en
+local**; no se suben a ningún servicio. Borra la carpeta cuando termines el
+diagnóstico.
+
+Si cierras la TUI o pulsas Ctrl+C, la captura finaliza correctamente los WAV.
+En `seneschal_help` (`action=capabilities`) se muestra si la captura está
+activada. Las respuestas del agente se capturan en texto cuando la TUI está
+activa; `agent.wav` está disponible siempre que la salida sea el altavoz local.
+
 ## Diagnóstico de audio
 
 El escritorio incluye permisos de micrófono, prueba de altavoz, prueba de
@@ -94,3 +135,11 @@ Problemas típicos:
 - **No se oye nada**: comprueba `AUDIO_OUTPUT_VOLUME`, el mute y el backend TTS.
 - **Corta palabras**: aumenta `VAD_PREROLL_MS` y revisa `VAD_SILENCE_MS`.
 - **Latencia alta**: revisa el perfil de turno y la salud del LLM/STT.
+- **Responde en mitad de una pausa**: sube `TURN_COMMIT_GRACE_MS` (3000 ms
+  por defecto, cubre pausas de pensar de unos 2–3 s) y `TURN_MAX_HOLD_MS`
+  (5000 ms); un EOT alto ya no salta la gracia. Usa el perfil `command` solo
+  para órdenes cortas.
+- **Cancelaciones por ruido o «Yeah»**: mantén `INTERRUPTION_MODE=adaptive`;
+  el ducking es inmediato y solo una orden explícita o tres o más palabras
+  cancelan antes del final. Revisa la prueba de micrófono del escritorio antes
+  de tocar la ganancia física.

@@ -112,6 +112,7 @@ where
                         .send(SpeechEvent::EotCandidate {
                             segment_seq,
                             audio: Arc::new(audio.clone()),
+                            trailing_silence,
                         })
                         .await;
 
@@ -283,9 +284,17 @@ mod tests {
         let mut saw_eot = false;
         loop {
             match next_event(&mut rx).await {
-                SpeechEvent::EotCandidate { segment_seq, audio } => {
+                SpeechEvent::EotCandidate {
+                    segment_seq,
+                    audio,
+                    trailing_silence,
+                } => {
                     assert_eq!(segment_seq, 1, "EOT candidate echoes the start's seq");
                     assert!(!audio.is_empty(), "EOT candidate carries the closed PCM");
+                    assert!(
+                        trailing_silence > 0,
+                        "closed segment reports its silence tail"
+                    );
                     saw_eot = true;
                 }
                 SpeechEvent::SpeechEnd {

@@ -114,7 +114,21 @@ Microphone → AudioCapture (CPAL) → local Silero VAD (`crates/asr`)
 - **LLM→TTS streaming**: buffer until sentence boundary, synthesize immediately
 - **Voice pipeline**: `src/voice/` implements the Pipecat-style hot path (`VoiceController` → `llm_task` → `sen_task` → `tts_task`). The controller is the only owner of turn gating and barge-in; `main.rs` just forwards audio/STT events
 - **Barge-in**: at the local VAD acoustic onset (`SpeechStart`), `barge_in_tx` carries the id of the LLM turn being cancelled. `llm_task` and `tts_task` ignore stale ids (an onset that arrived after a newer turn started), so the new turn is never idled; STT/VAD and queued utterances keep running, and a dispatched deep-worker task is never cancelled
-- **Conversational turn policy**: `VoiceController` keeps a logical turn open across acoustic segments (`TURN_POLICY=conversation|command|dictation`), with the commit budget anchored at the estimated real speech end (VAD/ASR time counts, no fixed post-ASR grace), immediate dispatch for high Smart Turn EOT, silent explicit-wait hold and no listener signals/re-engage/EMA. `INTERRUPTION_MODE=adaptive` ducks playback at onset and uses Parakeet live partials to cancel only on real content (`sí`/`no` are turns, neutral fillers are not). See `doc/design/40-conversational-turn-policy.md`
+- **Conversational turn policy**: `VoiceController` keeps a logical turn open across acoustic segments
+  (`TURN_POLICY=conversation|command|dictation`), with the commit budget
+  anchored at the estimated real speech end (VAD/ASR time counts, no fixed
+  post-ASR grace). A high Smart Turn score never bypasses the commit grace; it
+  only avoids the longer max-hold wait. Silent explicit-wait holds and no
+  listener signals/re-engage/EMA are preserved. `INTERRUPTION_MODE=adaptive`
+  ducks playback at onset and uses Parakeet live partials to cancel on explicit
+  stops or three-word content; a neutral filler or one/two-word fragment keeps
+  playback ducked until the final confirms or restores it (`sí`/`no` finals are
+  turns). See `doc/design/40-conversational-turn-policy.md`
+- **Voice session diagnostics**: `VOICE_CAPTURE_DIR` (default off) enables a
+  local-only, bounded, non-blocking capture of aligned `mic.wav`/`agent.wav`,
+  `events.jsonl` and `manifest.json` for comparing raw speech, STT results and
+  agent playback timing; see `doc/user/voice-and-audio.md` and
+  `doc/audio-internals.md`.
 - **STT**: the runtime provider is `crates/asr` (local Silero VAD + Nemotron 3.5 REST, one independent request per utterance). Whisper/Parakeet/SFSpeechRecognizer remain as legacy providers in `seneschal-core`
 - **STT/VAD contract**: the local VAD owns onset and close; `SpeechStart` fires at the acoustic onset, `UtteranceReady` carries complete pre-roll/pre-tail PCM and is queued FIFO to a single ASR worker, and every closed segment gets exactly one final or typed abort. A new onset never cancels VAD/ASR/queued text, only LLM/TTS (barge-in). There is no persistent stream, server endpointing, `clear`/`commit`, partial shadow or late-final transport recovery. See `doc/stt-contract.md`; locked by `runtime`, `voice::controller` and live REST tests
 - **Desktop shell**: `desktop/` is an isolated Tauri v2 app that launches the real `seneschal` binary as a sidecar, consumes Control REST/SSE, and manages tiered Settings; see `doc/design/32-desktop-spike.md` and `doc/design/33-desktop-settings.md`

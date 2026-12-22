@@ -85,6 +85,38 @@ pub fn vad_input_gain(peak: f32) -> f32 {
     (VAD_TARGET_PEAK / peak).min(VAD_MAX_GAIN)
 }
 
+/// End-of-segment summary of the VAD speech probes.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeGainDiagnostic {
+    probes: usize,
+    median_gain: f32,
+    median_peak: f32,
+    all_boosted: bool,
+}
+
+/// True only when at least two speech-like probes all needed normalization.
+/// A single quiet confirmation probe is not enough to diagnose the microphone.
+fn quiet_speech_probe_diagnostic(gains: &[f32]) -> Option<(usize, f32)> {
+    if gains.len() < 2 || !gains.iter().all(|&gain| gain > 2.0) {
+        return None;
+    }
+    Some((gains.len(), median_f32(gains)))
+}
+
+fn median_f32(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    }
+}
+
 /// Fallback pad of zeros when the pre-roll ring is empty (speech starts on the
 /// very first probe of the stream). Gives the recognizer acoustic context
 /// before an abrupt audio start.
@@ -132,6 +164,11 @@ pub trait SpeechDetector: Send {
     fn input_gain(&self) -> f32 {
         1.0
     }
+
+    /// Raw peak of the last probe before any VAD input normalization.
+    fn input_peak(&self) -> f32 {
+        0.0
+    }
 }
 
 /// [`SpeechDetector`] backed by the Silero VAD model via `whisper-cpp-plus`.
@@ -141,6 +178,8 @@ pub struct SileroDetector {
     window_probs: Vec<f32>,
     /// Gain applied to the last probe (1.0 = untouched).
     input_gain: f32,
+    /// Raw peak of the last probe before normalization.
+    input_peak: f32,
     /// Reused buffer for a boosted probe.
     scratch: Vec<f32>,
 }
@@ -151,6 +190,7 @@ impl SileroDetector {
             vad,
             window_probs: Vec::new(),
             input_gain: 1.0,
+            input_peak: 0.0,
             scratch: Vec::new(),
         }
     }
@@ -160,6 +200,7 @@ impl SpeechDetector for SileroDetector {
     fn probe(&mut self, chunk: &[f32]) -> f32 {
         let peak = chunk.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         let gain = vad_input_gain(peak);
+        self.input_peak = peak;
         self.input_gain = gain;
         let samples: &[f32] = if gain == 1.0 {
             chunk
@@ -187,6 +228,10 @@ impl SpeechDetector for SileroDetector {
 
     fn input_gain(&self) -> f32 {
         self.input_gain
+    }
+
+    fn input_peak(&self) -> f32 {
+        self.input_peak
     }
 }
 
@@ -313,6 +358,10 @@ pub struct VadSegmenter<D: SpeechDetector> {
 
     // Leftover samples that didn't fill a probe window.
     probe_carry: Vec<f32>,
+    /// Gains/raw peaks of speech-like probes in the current segment, for a
+    /// truthful end-of-segment diagnostic instead of warning from one probe.
+    speech_probe_gains: Vec<f32>,
+    speech_probe_peaks: Vec<f32>,
 }
 
 impl<D: SpeechDetector> VadSegmenter<D> {
@@ -369,6 +418,8 @@ impl<D: SpeechDetector> VadSegmenter<D> {
             decision_ring_fill: 0,
             closing_trigger: false,
             probe_carry: Vec::with_capacity(probe_samples),
+            speech_probe_gains: Vec::new(),
+            speech_probe_peaks: Vec::new(),
         })
     }
 
@@ -435,6 +486,10 @@ impl<D: SpeechDetector> VadSegmenter<D> {
 
     fn process_probe(&mut self, chunk: &[f32], events: &mut Vec<SegmenterEvent>) {
         let avg_prob = self.detector.probe(chunk);
+        if avg_prob >= self.vad_end_threshold {
+            self.speech_probe_gains.push(self.detector.input_gain());
+            self.speech_probe_peaks.push(self.detector.input_peak());
+        }
 
         if self.in_speech {
             if self.in_post_roll {
@@ -552,15 +607,6 @@ impl<D: SpeechDetector> VadSegmenter<D> {
                         preroll_len * 1000 / SAMPLE_RATE,
                         gain
                     );
-                    if gain > 2.0 {
-                        tracing::warn!(
-                            target: "sttvad",
-                            "Quiet microphone input: VAD probe peak is low, boosting ×{:.0} before the model. \
-                             Speech detection and the silence timeout become unreliable at this capture level; \
-                             raise the microphone gain (or the device's level) if the transcripts suffer.",
-                            gain
-                        );
-                    }
                 } else if !is_speech && self.accum_silence_samples >= self.silence_samples_threshold
                 {
                     // Short-utterance fallback: an onset that never confirms
@@ -691,19 +737,54 @@ impl<D: SpeechDetector> VadSegmenter<D> {
             audio
         };
         if segment.is_empty() {
+            self.speech_probe_gains.clear();
+            self.speech_probe_peaks.clear();
             return;
         }
 
+        let diagnostic = self.probe_gain_diagnostic();
         tracing::debug!(
             target: "sttvad",
-            "Finalizing segment {seq}: {:.2}s",
-            segment.len() as f32 / SAMPLE_RATE as f32
+            "Finalizing segment {seq}: {:.2}s (speech_probes={}, median_gain=×{:.0}, median_raw_peak={:.4})",
+            segment.len() as f32 / SAMPLE_RATE as f32,
+            diagnostic.probes,
+            diagnostic.median_gain,
+            diagnostic.median_peak
         );
+        if diagnostic.all_boosted {
+            tracing::warn!(
+                target: "sttvad",
+                seq,
+                probes = diagnostic.probes,
+                median_gain = diagnostic.median_gain,
+                median_raw_peak = diagnostic.median_peak,
+                "VAD speech-like probes needed per-probe input normalization (median ×{:.0}, median raw peak {:.4}). \
+                 This is not a microphone-level measurement; verify the capture level before changing the device gain.",
+                diagnostic.median_gain,
+                diagnostic.median_peak
+            );
+        }
+        self.speech_probe_gains.clear();
+        self.speech_probe_peaks.clear();
+
         events.push(SegmenterEvent::SegmentReady {
             segment_seq: seq,
             trailing_silence: trailing,
             audio: segment,
         });
+    }
+
+    fn probe_gain_diagnostic(&self) -> ProbeGainDiagnostic {
+        let probes = self.speech_probe_gains.len();
+        if probes == 0 {
+            return ProbeGainDiagnostic::default();
+        }
+        ProbeGainDiagnostic {
+            probes,
+            median_gain: median_f32(&self.speech_probe_gains),
+            median_peak: median_f32(&self.speech_probe_peaks),
+            all_boosted: quiet_speech_probe_diagnostic(&self.speech_probe_gains).is_some(),
+        }
     }
 
     /// Abort an onset that never confirmed: emit the paired `SpeechAborted`
@@ -718,6 +799,8 @@ impl<D: SpeechDetector> VadSegmenter<D> {
         self.accum_samples_total = 0;
         self.accum_silence_samples = 0;
         self.accum_buf.clear();
+        self.speech_probe_gains.clear();
+        self.speech_probe_peaks.clear();
         events.push(SegmenterEvent::SpeechAborted { segment_seq: seq });
     }
 }
@@ -1307,5 +1390,23 @@ mod tests {
             "cap keeps silence quiet"
         );
         assert_eq!(vad_input_gain(0.0), 1.0, "digital silence is untouched");
+    }
+
+    #[test]
+    fn quiet_probe_diagnostic_requires_more_than_one_boosted_probe() {
+        assert!(quiet_speech_probe_diagnostic(&[]).is_none());
+        assert!(quiet_speech_probe_diagnostic(&[50.0]).is_none());
+        assert!(
+            quiet_speech_probe_diagnostic(&[1.0, 50.0]).is_none(),
+            "a single quiet confirmation probe must not warn about the microphone"
+        );
+        assert_eq!(
+            quiet_speech_probe_diagnostic(&[20.0, 28.0]).map(|(n, _)| n),
+            Some(2)
+        );
+        assert!(quiet_speech_probe_diagnostic(&[1.0, 6.0, 12.0]).is_none());
+        assert_eq!(median_f32(&[1.0, 6.0, 12.0]), 6.0);
+        assert_eq!(median_f32(&[1.0, 6.0]), 3.5);
+        assert_eq!(median_f32(&[]), 0.0);
     }
 }

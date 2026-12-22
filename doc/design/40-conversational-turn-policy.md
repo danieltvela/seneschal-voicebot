@@ -46,15 +46,21 @@ extra wait after the ASR result:
 speech_end_at ── VAD close ── ASR decode ── final ──► dispatch when budget elapsed
 ```
 
-The controller estimates `speech_end_at` from the trailing silence in the
-segment PCM when `UtteranceReady` (or legacy `EotCandidate`) arrives. Therefore
-VAD silence/post-roll and ASR latency already consume the budget.
+The controller anchors at the exact speech end reported by the detector:
+`UtteranceReady` and legacy `EotCandidate` carry the segment's
+`trailing_silence`, and `speech_end_at` is derived by subtracting that silence
+from the acoustic close. It no longer guesses the end from an amplitude ratio,
+which could count a soft speech tail as silence and consume the budget early.
+When a renewed onset ends as an aborted/unconfirmed noise event, or an empty
+final arrives, the commit grace restarts from that noise event instead of
+dispatching the preceding fragment immediately. Therefore VAD silence/post-roll
+and ASR latency already consume the commit budget.
 
 | `TURN_POLICY` | Budget use |
 |---|---|
 | `legacy` | One acoustic segment = one turn (historical behavior). |
 | `command` | Explicit short profile: grace ≤ 300 ms, max hold ≤ 1500 ms. |
-| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (900 ms), max hold `TURN_MAX_HOLD_MS` (3000 ms). |
+| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (3000 ms), max hold `TURN_MAX_HOLD_MS` (5000 ms). |
 | `dictation` | Grace ≥ 1500 ms, max hold ≥ 4000 ms. |
 
 There is no automatic "direct request" classification by keywords. A normal
@@ -68,15 +74,19 @@ When `EOT_MODEL_PATH` + `EOT_MODEL_SHA256` are configured and the binary is
 built with `--features eot-smart-turn`, the controller scores each closed
 segment with Smart Turn v3.2 (started at the acoustic close):
 
-- `p >= TURN_EOT_P_HIGH`: dispatch immediately when the authoritative final
-  arrives (`delay = 0`).
+- `p >= TURN_EOT_P_HIGH`: use `TURN_COMMIT_GRACE_MS` measured from
+  `speech_end_at`; high confidence never bypasses the grace.
 - `p <= TURN_EOT_P_LOW`: wait up to `TURN_MAX_HOLD_MS` measured from
   `speech_end_at`.
-- between: use `TURN_COMMIT_GRACE_MS` from `speech_end_at`.
+- between: wait halfway between `TURN_COMMIT_GRACE_MS` and
+  `TURN_MAX_HOLD_MS` from `speech_end_at`.
 - no scorer: use `TURN_COMMIT_GRACE_MS` from `speech_end_at`.
 
 No text-tail heuristic overrides the scorer. The scorer remains optional in
 source builds and the installer/desktop model manager still requires it.
+Until the scorer has a corpus-validated calibration, a high score only avoids
+the longer maximum hold; it does not trigger an instant answer to an
+intra-turn pause. The scorer remains read-only evidence for future tuning.
 
 ### Explicit wait
 
@@ -95,15 +105,21 @@ callback). The controller then uses **live partials from Parakeet** to classify
 the onset before the final:
 
 - a neutral filler (`mmm`, `mhm`, `ajá`) keeps the assistant ducked but does
-  not cancel it; if the final is filler-only, the segment is discarded and
-  playback resumes at normal gain;
-- any real content, including `sí`, `no`, `vale` or a full sentence, cancels
-  the assistant on the partial and proceeds as a normal user turn.
+  not cancel it; if the final is filler-only or empty, the segment is discarded
+  and playback resumes at normal gain;
+- an explicit stop instruction (`para`, `cállate`, `stop`, etc.) cancels from
+  a single parsed word; otherwise at least three words in a partial cancel;
+- one- or two-word fragments (`sí`, `no`, `vale`, `yeah`, noisy English
+  partials such as `It is`) keep playback ducked until another partial or the
+  authoritative final confirms it. A short fragment is never cancelled
+  irreversibly by a noisy partial revision.
 
 Affirmative words are never discarded as backchannels: they can be the answer
-to the assistant's question. With Nemotron (no partials), ducking still occurs
-at onset but cancellation happens when the final arrives. `INTERRUPTION_MODE=vad`
-restores immediate cancel-on-onset.
+to the assistant's question, and a confirmed final ("sí", "no") cancels the
+assistant and proceeds as a normal user turn. A confirmed final cancels even
+when no partial preceded it. With Nemotron (no partials), ducking still occurs
+at onset but cancellation and the lone-word decision happen when the final
+arrives. `INTERRUPTION_MODE=vad` restores immediate cancel-on-onset.
 
 ### Backchannels, re-engage and EMA removed
 
