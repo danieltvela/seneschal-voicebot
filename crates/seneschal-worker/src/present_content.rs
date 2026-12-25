@@ -147,8 +147,7 @@ fn remote_file_title(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
     let segment = parsed
         .path_segments()?
-        .filter(|segment| !segment.is_empty())
-        .last()?;
+        .rfind(|segment| !segment.is_empty())?;
     if segment.chars().count() > 100 {
         return None;
     }

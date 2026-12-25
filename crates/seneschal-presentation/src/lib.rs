@@ -594,7 +594,7 @@ impl PresentationService {
         let state = self.state.read().unwrap();
         let mut documents: Vec<DocumentMetadata> =
             state.documents.iter().map(Document::metadata).collect();
-        documents.sort_by(|a, b| b.revision.cmp(&a.revision));
+        documents.sort_by_key(|document| std::cmp::Reverse(document.revision));
         StoreSnapshot {
             revision: state.revision,
             documents,
@@ -837,10 +837,8 @@ impl PresentationService {
             format!("Resultado: {}", truncate_chars(&label, 80))
         };
         let request = PublishRequest::new(ContentInput::Text(text)).title(title);
-        match self.publish_for_task(task_id, task_label, origin, request) {
-            Ok(document) => Some(document),
-            Err(_) => None,
-        }
+        self.publish_for_task(task_id, task_label, origin, request)
+            .ok()
     }
 
     fn validate_content(
