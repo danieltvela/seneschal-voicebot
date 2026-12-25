@@ -18,7 +18,16 @@ entregables más ricos antes de terminar la tarea:
 - Markdown;
 - HTML estático saneado;
 - enlaces HTTP(S);
-- medios pequeños en base64 (imágenes, audio, vídeo o PDF).
+- medios pequeños en base64 (imágenes, audio, vídeo o PDF);
+- archivos locales en la zona de intercambio de la tarea mediante
+  `type="file"` y una ruta relativa.
+
+Para imágenes, audio, vídeo o PDF descargados, el conserje usa la zona de
+archivos de la tarea (`data/{env}/presentation-staging/<id-de-tarea>`) en lugar
+de leer el binario o convertirlo a base64 dentro del prompt. El especialista
+guarda el archivo original en esa carpeta, Rust valida la ruta y lo publica
+directamente en el tablero. Esto evita la cadena de compresión para encajar la
+imagen en el límite de lectura y en el presupuesto de salida del modelo.
 
 Si una misma tarea publica contenido explícito, el texto final no lo
 sobreescribe. Los errores, cancelaciones y tiempos agotados no generan
@@ -61,4 +70,6 @@ Los formatos binarios desconocidos se ofrecen como descarga.
 
 El almacenamiento es en memoria y está acotado por número de documentos y
 bytes. Los documentos sobreviven a una recarga del navegador, pero no al
-reinicio del proceso Seneschal.
+reinicio del proceso Seneschal. Los archivos de la zona de intercambio se
+borran tras publicarlos o al terminar la tarea; no se aceptan rutas absolutas,
+`..` ni enlaces simbólicos que salgan de la carpeta de la tarea.

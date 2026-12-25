@@ -624,7 +624,20 @@ async fn async_main() -> Result<()> {
     let presentation_service: Option<Arc<seneschal_presentation::PresentationService>> = config
         .presentation_port
         .filter(|_| cfg!(feature = "control"))
-        .map(|_| Arc::new(seneschal_presentation::PresentationService::default()));
+        .map(|_| {
+            let db_path = std::path::Path::new(&config.db_path);
+            let staging_root = db_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("presentation-staging");
+            Arc::new(
+                seneschal_presentation::PresentationService::with_staging_root(
+                    seneschal_presentation::PresentationLimits::default(),
+                    staging_root,
+                ),
+            )
+        });
 
     // ── Proactive event channel ───────────────────────────────────────────────
     let (proactive_tx, proactive_rx) = mpsc::channel::<ProactiveEvent>(32);

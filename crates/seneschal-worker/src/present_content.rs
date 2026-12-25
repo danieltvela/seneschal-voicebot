@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use seneschal_common::tools::Tool;
-use seneschal_presentation::{ContentInput, DocumentOrigin, PresentationService, PublishRequest};
+use seneschal_presentation::{
+    ContentInput, Document, DocumentOrigin, PresentationService, PublishRequest, StagedFileRequest,
+};
 
 use crate::task_context::{TaskScope, current_task_scope};
 
@@ -12,8 +14,12 @@ pub const PRESENTATION_WORKER_GUIDANCE: &str = "\n\n## TABLERO DE PRESENTACIÓN\
 Cuando el usuario pueda beneficiarse de ver un resultado (informes, tablas, listas, \
 páginas, datos multimedia), publica el entregable con `present_content`. Usa Markdown \
 para documentos y HTML estático solo cuando aporte estructura. No inventes un \
-identificador de tarea: la correlación la asigna el worker. Aunque publiques contenido \
-en el tablero, sigue devolviendo una respuesta final breve y hablada para la voz.\n";
+identificador de tarea: la correlación la asigna el worker. Para imágenes, audio, \
+vídeo o PDF locales usa `type=\"file\"` con una ruta relativa a la zona de archivos \
+de la tarea que aparece en el mensaje de tarea: pide al especialista que guarde ahí \
+el archivo y NO lo leas con `read_file` ni lo conviertas a base64. Aunque publiques \
+contenido en el tablero, sigue devolviendo una respuesta final breve y hablada para \
+la voz.\n";
 
 /// Publishes a typed document for the currently executing deep-worker task.
 pub struct PresentContentTool {
@@ -35,7 +41,10 @@ impl Tool for PresentContentTool {
     fn description(&self) -> &str {
         "Publica un documento en el Tablero de presentación para que el usuario lo vea \
          en su navegador. Sirve para informes, listas, tablas, Markdown, HTML estático, \
-         URLs externas y medios pequeños codificados en base64. Para actualizar un \
+         URLs externas, medios pequeños en base64 y archivos locales ya descargados \
+         (imagen, audio, vídeo, PDF) mediante type=\"file\" y una ruta relativa a la \
+         zona de archivos de la tarea. Prefiere type=\"file\" para medios locales: \
+         evita leer binarios con read_file o convertirlos a base64. Para actualizar un \
          documento propio de esta misma tarea, indica document_id. No incluyas task_id: \
          el worker lo asigna de forma segura. La respuesta final hablada sigue siendo \
          necesaria."
@@ -55,8 +64,8 @@ impl Tool for PresentContentTool {
                 },
                 "type": {
                     "type": "string",
-                    "enum": ["text", "markdown", "html", "url", "blob"],
-                    "description": "Formato del contenido."
+                    "enum": ["text", "markdown", "html", "url", "blob", "file"],
+                    "description": "Formato del contenido. Para medios locales usa file."
                 },
                 "text": {
                     "type": "string",
@@ -72,7 +81,11 @@ impl Tool for PresentContentTool {
                 },
                 "data_base64": {
                     "type": "string",
-                    "description": "Bytes del medio codificados en base64 estándar para type=blob."
+                    "description": "Bytes del medio codificados en base64 estándar para type=blob. Evítalo si puedes usar type=file."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Ruta relativa dentro de la zona de archivos de la tarea para type=file, por ejemplo \"foto.jpg\". No admite rutas absolutas ni '..'."
                 }
             },
             "required": ["type"],
@@ -84,15 +97,25 @@ impl Tool for PresentContentTool {
         let Some(scope) = current_task_scope() else {
             return "[Error de presentación: present_content solo puede ejecutarse dentro de una tarea del conserje.]".to_string();
         };
-        match self.publish(&scope, args) {
+        match self.publish(&scope, args).await {
             Ok(message) => message,
             Err(message) => format!("[Error de presentación: {message}]"),
         }
     }
 }
 
+fn published_message(document: &Document) -> String {
+    format!(
+        "[Contenido publicado en el tablero (id={}, título=\"{}\", tipo={}, versión={}). El usuario puede verlo en el navegador; sigue respondiendo de forma hablada.]",
+        document.id,
+        document.title,
+        document.content.kind().as_str(),
+        document.version
+    )
+}
+
 impl PresentContentTool {
-    fn publish(&self, scope: &TaskScope, args: &str) -> Result<String, String> {
+    async fn publish(&self, scope: &TaskScope, args: &str) -> Result<String, String> {
         let value: serde_json::Value =
             serde_json::from_str(args).map_err(|_| "argumentos JSON inválidos".to_string())?;
         let kind = value
@@ -110,6 +133,43 @@ impl PresentContentTool {
             .and_then(serde_json::Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+
+        let mut file_request = if kind == "file" {
+            let path = value
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| "falta el campo path para type=file".to_string())?
+                .to_string();
+            let mut request = StagedFileRequest::new(path);
+            if let Some(title) = title.clone() {
+                request = request.title(title);
+            }
+            if let Some(document_id) = document_id.clone() {
+                request = request.document_id(document_id);
+            }
+            Some(request)
+        } else {
+            None
+        };
+        if let Some(request) = file_request.take() {
+            let service = Arc::clone(&self.service);
+            let task_id = scope.task_id.clone();
+            let task_label = scope.task_label.clone();
+            let document = tokio::task::spawn_blocking(move || {
+                service.publish_file_for_task(
+                    task_id.as_str(),
+                    task_label.as_str(),
+                    DocumentOrigin::Concierge,
+                    request,
+                )
+            })
+            .await
+            .map_err(|error| format!("no se pudo leer el archivo preparado: {error}"))?
+            .map_err(|error| error.to_string())?;
+            return Ok(published_message(&document));
+        }
 
         let content = match kind {
             "text" | "markdown" | "html" => {
@@ -163,13 +223,7 @@ impl PresentContentTool {
                 request,
             )
             .map_err(|error| error.to_string())?;
-        Ok(format!(
-            "[Contenido publicado en el tablero (id={}, título=\"{}\", tipo={}, versión={}). El usuario puede verlo en el navegador; sigue respondiendo de forma hablada.]",
-            document.id,
-            document.title,
-            document.content.kind().as_str(),
-            document.version
-        ))
+        Ok(published_message(&document))
     }
 }
 
@@ -251,5 +305,59 @@ mod tests {
         )
         .await;
         assert!(foreign.contains("Error de presentación"), "{foreign}");
+    }
+
+    #[tokio::test]
+    async fn publishes_staged_file_without_inline_base64() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let service = Arc::new(PresentationService::with_staging_root(
+            seneschal_presentation::PresentationLimits::default(),
+            &root,
+        ));
+        let task_dir = service.task_staging_dir("task-file").unwrap();
+        let bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+        std::fs::write(task_dir.join("foto.png"), &bytes).unwrap();
+        let tool = PresentContentTool::new(Arc::clone(&service));
+
+        let result = crate::task_context::scope_task(
+            "task-file".to_string(),
+            "Prueba de imagen".to_string(),
+            tool.run(r#"{"title":"Foto","type":"file","path":"foto.png"}"#),
+        )
+        .await;
+        assert!(result.contains("Contenido publicado"), "{result}");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.documents.len(), 1);
+        assert_eq!(snapshot.documents[0].title, "Foto");
+        assert_eq!(snapshot.documents[0].kind, ContentKind::Blob);
+        assert_eq!(snapshot.documents[0].mime_type, "image/png");
+        let doc = service.get_document(&snapshot.documents[0].id).unwrap();
+        assert_eq!(
+            doc.content,
+            seneschal_presentation::DocumentContent::Blob {
+                mime: "image/png".into(),
+                bytes,
+            }
+        );
+        assert!(!task_dir.join("foto.png").exists());
+    }
+
+    #[tokio::test]
+    async fn staged_file_rejects_paths_outside_task_zone() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(PresentationService::with_staging_root(
+            seneschal_presentation::PresentationLimits::default(),
+            temp.path().join("staging"),
+        ));
+        let tool = PresentContentTool::new(Arc::clone(&service));
+        let result = crate::task_context::scope_task(
+            "task-file".to_string(),
+            "Prueba".to_string(),
+            tool.run(r#"{"type":"file","path":"../secreto.png"}"#),
+        )
+        .await;
+        assert!(result.contains("Error de presentación"), "{result}");
+        assert_eq!(service.document_count(), 0);
     }
 }

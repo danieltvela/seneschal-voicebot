@@ -207,12 +207,21 @@ When `PRESENTATION_PORT` is configured, the binary creates one ephemeral
 - tool calls leaked as plain text/XML in the final answer are rejected and
   retried (or fail cleanly) rather than shown on the board or announced;
 - task correlation comes from the worker's task-local `TaskScope`, never from
-  an LLM-supplied `task_id`; another task cannot update it.
+  an LLM-supplied `task_id`; another task cannot update it;
+- for local media, the task message includes a task-owned staging directory
+  under `<db-dir>/presentation-staging/<task_id>`. The concierge asks its
+  specialist to save the downloaded file there and calls `present_content`
+  with `type="file"` and a path relative to that directory. Rust reads the
+  file directly (no `read_file`, no base64 through the model), rejects
+  traversal/absolute/symlink escapes, removes the file after publication and
+  cleans the task directory at terminal state.
 
 The dedicated authenticated HTTP/SSE adapter and embedded viewer live in
 `seneschal-control` and never expose `/control/*`. The spoken announcement,
 voice history and barge-in behavior are unchanged. The store is in-memory and
 bounded; see [`design/47-presentation-board.md`](design/47-presentation-board.md).
+`present_content type="file"` reads media directly from the task-owned staging
+zone instead of routing image bytes or base64 through the model context.
 
 ## Zero-regression contracts
 

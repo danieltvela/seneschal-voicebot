@@ -5,6 +5,7 @@
 //! so the worker can depend on it without linking the Control server.
 
 use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
 use base64::Engine as _;
@@ -134,6 +135,35 @@ impl PublishRequest {
             document_id: None,
             title: None,
             content,
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn document_id(mut self, id: impl Into<String>) -> Self {
+        self.document_id = Some(id.into());
+        self
+    }
+}
+
+/// Request to publish a file already staged by this task's filesystem helper.
+/// `path` must be relative to the task-owned staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFileRequest {
+    pub document_id: Option<String>,
+    pub title: Option<String>,
+    pub path: String,
+}
+
+impl StagedFileRequest {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            document_id: None,
+            title: None,
+            path: path.into(),
         }
     }
 
@@ -298,6 +328,9 @@ pub struct PresentationService {
     limits: PresentationLimits,
     state: RwLock<StoreState>,
     events: broadcast::Sender<PresentationEvent>,
+    /// Optional root for per-task staged files. Only task subdirectories are
+    /// ever readable by `publish_file_for_task`.
+    staging_root: Option<PathBuf>,
 }
 
 impl Default for PresentationService {
@@ -308,7 +341,6 @@ impl Default for PresentationService {
 
 impl PresentationService {
     pub fn new(limits: PresentationLimits) -> Self {
-        let (events, _) = broadcast::channel(256);
         Self {
             limits,
             state: RwLock::new(StoreState {
@@ -316,7 +348,160 @@ impl PresentationService {
                 documents: VecDeque::new(),
                 total_bytes: 0,
             }),
-            events,
+            events: broadcast::channel(256).0,
+            staging_root: None,
+        }
+    }
+
+    /// Create a service whose per-task staging root is fixed at `root`. The
+    /// directory is created lazily when a task asks for its staging path.
+    pub fn with_staging_root(limits: PresentationLimits, root: impl Into<PathBuf>) -> Self {
+        Self {
+            staging_root: Some(root.into()),
+            ..Self::new(limits)
+        }
+    }
+
+    /// Absolute task-owned directory where this task's specialist may drop
+    /// local files for `present_content type="file"`. The directory is created
+    /// on demand and symlink escapes are rejected.
+    pub fn task_staging_dir(&self, task_id: &str) -> Result<PathBuf, PublishError> {
+        let root = self.staging_root.as_ref().ok_or_else(|| {
+            PublishError::Invalid("el almacenamiento de archivos no está configurado".to_string())
+        })?;
+        validate_task_id(task_id)?;
+        std::fs::create_dir_all(root).map_err(|error| {
+            PublishError::Invalid(format!(
+                "no se pudo crear la zona de archivos {}: {error}",
+                root.display()
+            ))
+        })?;
+        let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+            PublishError::Invalid(format!(
+                "no se pudo resolver la zona de archivos {}: {error}",
+                root.display()
+            ))
+        })?;
+        let dir = canonical_root.join(task_id);
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            PublishError::Invalid(format!(
+                "no se pudo crear la carpeta de la tarea {}: {error}",
+                dir.display()
+            ))
+        })?;
+        let canonical_dir = std::fs::canonicalize(&dir).map_err(|error| {
+            PublishError::Invalid(format!(
+                "no se pudo resolver la carpeta de la tarea {}: {error}",
+                dir.display()
+            ))
+        })?;
+        if !canonical_dir.starts_with(&canonical_root) || canonical_dir == canonical_root {
+            return Err(PublishError::Forbidden(
+                "la carpeta de la tarea sale de la zona de archivos".to_string(),
+            ));
+        }
+        Ok(canonical_dir)
+    }
+
+    /// Read a task-staged file directly from disk and publish it as a managed
+    /// blob. The file path is relative to the task staging directory, must not
+    /// escape it (including via symlinks), and is removed after success.
+    pub fn publish_file_for_task(
+        &self,
+        task_id: &str,
+        task_label: &str,
+        origin: DocumentOrigin,
+        request: StagedFileRequest,
+    ) -> Result<Document, PublishError> {
+        let task_dir = self.task_staging_dir(task_id)?;
+        let relative = validate_relative_path(&request.path)?;
+        let candidate = task_dir.join(&relative);
+        let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
+            PublishError::Invalid(format!(
+                "no se pudo abrir '{}' en la zona de la tarea: {error}",
+                request.path
+            ))
+        })?;
+        if !canonical.starts_with(&task_dir) || canonical == task_dir {
+            return Err(PublishError::Forbidden(
+                "la ruta del archivo sale de la zona de la tarea".to_string(),
+            ));
+        }
+        let metadata = std::fs::metadata(&canonical).map_err(|error| {
+            PublishError::Invalid(format!("no se pudo inspeccionar el archivo: {error}"))
+        })?;
+        if !metadata.is_file() {
+            return Err(PublishError::Invalid(
+                "la ruta debe apuntar a un archivo regular".to_string(),
+            ));
+        }
+        if metadata.len() == 0 {
+            return Err(PublishError::Invalid(
+                "el archivo está vacío y no se puede publicar".to_string(),
+            ));
+        }
+        if metadata.len() > self.limits.max_blob_bytes as u64 {
+            return Err(PublishError::TooLarge {
+                message: format!(
+                    "el archivo pesa {} bytes; el máximo es {} bytes",
+                    metadata.len(),
+                    self.limits.max_blob_bytes
+                ),
+            });
+        }
+        let bytes = std::fs::read(&canonical).map_err(|error| {
+            PublishError::Invalid(format!("no se pudo leer el archivo: {error}"))
+        })?;
+        if bytes.is_empty() || bytes.len() > self.limits.max_blob_bytes {
+            return Err(PublishError::TooLarge {
+                message: format!(
+                    "el archivo pesa {} bytes; el máximo es {} bytes",
+                    bytes.len(),
+                    self.limits.max_blob_bytes
+                ),
+            });
+        }
+        let mime = mime_guess::from_path(&canonical)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        let title = request.title.or_else(|| {
+            canonical
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+                .filter(|stem| !stem.trim().is_empty())
+        });
+        let mut publish_request = PublishRequest::new(ContentInput::Blob { mime, bytes });
+        if let Some(title) = title {
+            publish_request = publish_request.title(title);
+        }
+        if let Some(document_id) = request.document_id {
+            publish_request = publish_request.document_id(document_id);
+        }
+        let document = self.publish_for_task(task_id, task_label, origin, publish_request)?;
+        let _ = std::fs::remove_file(&canonical);
+        Ok(document)
+    }
+
+    /// Best-effort removal of one task's staging directory after the task has
+    /// reached a terminal state. Never removes anything outside the root.
+    pub fn cleanup_task_staging(&self, task_id: &str) {
+        let Some(root) = self.staging_root.as_ref() else {
+            return;
+        };
+        if validate_task_id(task_id).is_err() {
+            return;
+        }
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            return;
+        };
+        let task_dir = canonical_root.join(task_id);
+        let Ok(canonical_task) = std::fs::canonicalize(&task_dir) else {
+            return;
+        };
+        if canonical_task.starts_with(&canonical_root) && canonical_task != canonical_root {
+            let _ = std::fs::remove_dir_all(&canonical_task);
         }
     }
 
@@ -660,6 +845,49 @@ impl PresentationService {
             let _ = self.events.send(event);
         }
     }
+}
+
+fn validate_task_id(task_id: &str) -> Result<(), PublishError> {
+    if task_id.is_empty()
+        || task_id.len() > 64
+        || task_id == "."
+        || task_id == ".."
+        || !task_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err(PublishError::Invalid(
+            "identificador de tarea inválido para la zona de archivos".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_path(raw: &str) -> Result<PathBuf, PublishError> {
+    let path = Path::new(raw);
+    if raw.trim().is_empty() || raw.contains('\0') || path.is_absolute() {
+        return Err(PublishError::Invalid(
+            "la ruta debe ser relativa a la zona de archivos de la tarea".to_string(),
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PublishError::Forbidden(
+                    "la ruta no puede salir de la zona de archivos de la tarea".to_string(),
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(PublishError::Invalid(
+            "la ruta debe apuntar a un archivo".to_string(),
+        ));
+    }
+    Ok(clean)
 }
 
 fn normalize_title(raw: &str) -> Result<String, PublishError> {
@@ -1056,5 +1284,132 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn staged_file_is_published_directly_as_blob_and_removed_after_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let service = PresentationService::with_staging_root(PresentationLimits::default(), &root);
+        let task_dir = service.task_staging_dir("task-file").unwrap();
+        let image = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46];
+        std::fs::write(task_dir.join("foto.jpg"), &image).unwrap();
+
+        let document = service
+            .publish_file_for_task(
+                "task-file",
+                "Prueba",
+                DocumentOrigin::Concierge,
+                StagedFileRequest::new("foto.jpg").title("Foto de prueba"),
+            )
+            .unwrap();
+        assert_eq!(document.title, "Foto de prueba");
+        let metadata = document.metadata();
+        assert_eq!(metadata.kind, ContentKind::Blob);
+        assert_eq!(metadata.mime_type, "image/jpeg");
+        assert_eq!(metadata.byte_len, image.len());
+        assert_eq!(
+            document.content,
+            DocumentContent::Blob {
+                mime: "image/jpeg".into(),
+                bytes: image,
+            }
+        );
+        assert!(!task_dir.join("foto.jpg").exists());
+    }
+
+    #[test]
+    fn staged_file_rejects_traversal_absolute_paths_and_symlink_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let outside = temp.path().join("secret.jpg");
+        std::fs::write(&outside, b"secret").unwrap();
+        let service = PresentationService::with_staging_root(PresentationLimits::default(), &root);
+        let task_dir = service.task_staging_dir("task-safe").unwrap();
+
+        for bad in [
+            "../secret.jpg".to_string(),
+            outside.to_string_lossy().into_owned(),
+            "sub/../../secret.jpg".to_string(),
+            "".to_string(),
+        ] {
+            let result = service.publish_file_for_task(
+                "task-safe",
+                "Prueba",
+                DocumentOrigin::Concierge,
+                StagedFileRequest::new(bad.clone()),
+            );
+            assert!(result.is_err(), "path '{bad}' must be rejected");
+        }
+        assert_eq!(service.document_count(), 0);
+
+        #[cfg(unix)]
+        {
+            let link = task_dir.join("escape.jpg");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let result = service.publish_file_for_task(
+                "task-safe",
+                "Prueba",
+                DocumentOrigin::Concierge,
+                StagedFileRequest::new("escape.jpg"),
+            );
+            assert!(matches!(result, Err(PublishError::Forbidden(_))));
+        }
+        assert_eq!(service.document_count(), 0);
+    }
+
+    #[test]
+    fn staged_file_enforces_blob_limit_and_rejects_empty_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let service = PresentationService::with_staging_root(
+            PresentationLimits {
+                max_blob_bytes: 4,
+                ..PresentationLimits::default()
+            },
+            &root,
+        );
+        let task_dir = service.task_staging_dir("task-limits").unwrap();
+        std::fs::write(task_dir.join("big.jpg"), b"12345").unwrap();
+        let error = service
+            .publish_file_for_task(
+                "task-limits",
+                "Prueba",
+                DocumentOrigin::Concierge,
+                StagedFileRequest::new("big.jpg"),
+            )
+            .unwrap_err();
+        assert!(matches!(error, PublishError::TooLarge { .. }));
+        assert!(task_dir.join("big.jpg").exists());
+
+        std::fs::write(task_dir.join("empty.jpg"), b"").unwrap();
+        assert!(
+            service
+                .publish_file_for_task(
+                    "task-limits",
+                    "Prueba",
+                    DocumentOrigin::Concierge,
+                    StagedFileRequest::new("empty.jpg"),
+                )
+                .is_err()
+        );
+        assert_eq!(service.document_count(), 0);
+    }
+
+    #[test]
+    fn cleanup_task_staging_removes_only_that_task_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let service = PresentationService::with_staging_root(PresentationLimits::default(), &root);
+        let one = service.task_staging_dir("task-one").unwrap();
+        let two = service.task_staging_dir("task-two").unwrap();
+        std::fs::write(one.join("x.jpg"), b"x").unwrap();
+        std::fs::write(two.join("y.jpg"), b"y").unwrap();
+
+        service.cleanup_task_staging("task-one");
+        assert!(!one.exists());
+        assert!(two.join("y.jpg").exists());
+        service.cleanup_task_staging("../task-two");
+        assert!(two.join("y.jpg").exists());
     }
 }

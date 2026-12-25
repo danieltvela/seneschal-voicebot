@@ -438,6 +438,11 @@ impl DeepWorkerEngine {
         // Re-read the registry state: an explicit cancel can win while the loop
         // is finishing, and it must suppress the late result announcement.
         let terminal_state = self.tasks.state(&task_id).unwrap_or(outcome.state);
+        // Staging files are only an ephemeral handoff into the board's bounded
+        // memory store; remove any leftovers once the task is terminal.
+        if let Some(service) = self.presentation.lock().unwrap().clone() {
+            service.cleanup_task_staging(&task_id);
+        }
         match terminal_state {
             TaskState::Cancelled => {
                 self.emit(WorkerEvent::Cancelled {
@@ -543,7 +548,16 @@ impl DeepWorkerEngine {
         let has_specialists = !self.extra_sections.lock().unwrap().trim().is_empty();
         let system_content =
             render_system_context(&self.effective_prompt(), &context, has_specialists);
-        let task_message = render_task_message(task, &context);
+        let mut task_message = render_task_message(task, &context);
+        if let Some(service) = self.presentation.lock().unwrap().clone()
+            && let Ok(staging_dir) = service.task_staging_dir(task_id)
+        {
+            task_message.push_str(&format!(
+                "\n\n[ZONA DE ARCHIVOS DEL TABLERO PARA ESTA TAREA]\n{}\n\
+                 Para publicar una imagen, audio, vídeo o PDF ya descargado sin pasar bytes ni base64 por el chat, pide al especialista que guarde el archivo en esta carpeta y usa `present_content` con type=\"file\" y `path` relativo (por ejemplo \"foto.jpg\"). No leas el binario con read_file ni lo codifiques en base64.",
+                staging_dir.display()
+            ));
+        }
         let system = serde_json::json!({"role": "system", "content": system_content});
         let mut messages = vec![
             system.clone(),
@@ -1519,6 +1533,51 @@ mod tests {
         let (_, result, _) = next_result(&mut rx).await;
         assert!(result.starts_with("Deep worker timeout"));
         assert_eq!(service.document_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn engine_announces_task_staging_zone_and_cleans_it_after_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("staging");
+        let service = Arc::new(
+            seneschal_presentation::PresentationService::with_staging_root(
+                seneschal_presentation::PresentationLimits::default(),
+                &root,
+            ),
+        );
+        let mock = MockProvider::new(vec![MockResponse::text("publicado")]);
+        let (engine, mut rx, provider) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 2),
+        );
+        engine.set_presentation_service(Arc::clone(&service));
+
+        let task_id = engine.spawn_task("prepara una foto".to_string());
+        let (_, result, correlation) = next_result(&mut rx).await;
+        assert_eq!(result, "publicado");
+        assert_eq!(correlation, task_id);
+
+        let expected_dir = std::fs::canonicalize(&root).unwrap().join(&task_id);
+        let messages = provider.last_messages.lock().unwrap().clone();
+        let task_text = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            task_text.contains("ZONA DE ARCHIVOS DEL TABLERO"),
+            "{task_text}"
+        );
+        assert!(
+            task_text.contains(&expected_dir.display().to_string()),
+            "staging path missing: {task_text}"
+        );
+        assert!(task_text.contains("type=\"file\""), "{task_text}");
+        assert!(
+            !expected_dir.exists(),
+            "task staging directory must be cleaned after completion"
+        );
     }
 
     #[tokio::test]
