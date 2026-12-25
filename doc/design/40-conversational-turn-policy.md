@@ -60,7 +60,7 @@ and ASR latency already consume the commit budget.
 |---|---|
 | `legacy` | One acoustic segment = one turn (historical behavior). |
 | `command` | Explicit short profile: grace ≤ 300 ms, max hold ≤ 1500 ms. |
-| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (3000 ms), max hold `TURN_MAX_HOLD_MS` (5000 ms). |
+| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (2000 ms), max hold `TURN_MAX_HOLD_MS` (5000 ms). |
 | `dictation` | Grace ≥ 1500 ms, max hold ≥ 4000 ms. |
 
 There is no automatic "direct request" classification by keywords. A normal

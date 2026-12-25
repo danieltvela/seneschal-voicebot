@@ -272,11 +272,10 @@ else
 fi
 
 # ── Turn-taking conversacional ──────────────────────────────────────────────
-# La política nueva separa el cierre acústico del fin de turno. El .env fija
-# VAD_SILENCE_MS=600; con la gracia de 900 ms eso supone ~1.5–1.8 s antes de
-# responder. El lanzador mantiene el cierre acústico corto para que los
-# comandos sigan siendo rápidos; la política añade su propia ventana.
-export VAD_SILENCE_MS="${SENECHAL_VAD_SILENCE_MS:-300}"
+# La política separa el cierre acústico del fin de turno. 600 ms de silencio
+# evitan fragmentos demasiado cortos para el ASR; la gracia de 2000 ms se mide
+# desde el fin real del habla, así que el presupuesto total queda acotado.
+export VAD_SILENCE_MS="${SENECHAL_VAD_SILENCE_MS:-${VAD_SILENCE_MS:-600}}"
 export TURN_POLICY="${TURN_POLICY:-conversation}"
 export INTERRUPTION_MODE="${INTERRUPTION_MODE:-adaptive}"
 echo "Turn-taking: ${TURN_POLICY} / ${INTERRUPTION_MODE} / VAD close ${VAD_SILENCE_MS}ms"

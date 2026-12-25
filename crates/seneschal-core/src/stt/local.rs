@@ -398,8 +398,9 @@ mod tests {
         // its partial (contract P3).
         tokio::time::sleep(Duration::from_millis(60)).await;
         // Probes 3–5: closing silence (3 × 100 ms = the 300 ms threshold) →
-        // the segment closes and the authoritative full decode runs (the
-        // flight only covered 200 ms of the 500 ms spoken+preroll window).
+        // the segment closes. The 200 ms live snapshot already included the
+        // whole spoken window (pre-silence + confirmation probes), so it is
+        // reused as the final and the trailing silence needs no second decode.
         for _ in 0..3 {
             p.process_audio(&chunk, &tx).await.unwrap();
         }
@@ -431,8 +432,8 @@ mod tests {
         assert!(saw_partial, "live partial must precede the final");
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            2,
-            "one live decode + one final decode"
+            1,
+            "the covering live decode is reused as the final"
         );
     }
 

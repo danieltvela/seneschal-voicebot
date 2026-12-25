@@ -20,7 +20,7 @@ Read from `.env` (dotenvy loads automatically):
 | `SENECHAL_LANGUAGE` | `en` | Language (`en` or `es`) |
 | `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (queue-backed Nemotron REST in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). Unknown names are a startup error. |
 | `WHISPER_MODEL` | `models/ggml-large-v3-turbo.bin` | Whisper GGML model path |
-| `VAD_SILENCE_MS` | `300` | Trailing silence that closes a segment. For Nemotron the effective local close is `max(800, VAD_SILENCE_MS + 300)`; there is no server endpointing or commit. |
+| `VAD_SILENCE_MS` | `600` | Trailing silence that closes a segment. Keeps short intra-phrase pauses inside one ASR segment; for Nemotron the effective local close is `max(800, VAD_SILENCE_MS + 300)`; there is no server endpointing or commit. |
 | `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech), including the local `SpeechStart`/barge-in onset. |
 | `VAD_END_THRESHOLD` | `0.45` | Speech probability floor to keep a segment open. |
 | `VAD_CONFIRM_PROBES` | `2` | Speech-like probes required before the VAD *confirms* a segment (N decisions within a sliding N+1 window, so one natural inter-word gap is tolerated). The onset probe must reach `VAD_START_THRESHOLD`; continuation probes count at/above `VAD_END_THRESHOLD` (hysteresis), so a real phrase that dips to ~0.6 is not aborted. `SpeechStart` still fires on the first speech probe; an unconfirmed blip ends with `SpeechAborted`. |
@@ -32,7 +32,7 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence kept in a Nemotron REST upload. `full`/unset sends the complete segment; an integer caps only the uploaded tail. `UtteranceReady`, EOT and speaker verification keep the original PCM. Restart-tier, non-secret. |
 | `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short manual profile), `conversation` (thinking pauses), `dictation` (long monologue pauses). No automatic command classification by keywords. |
-| `TURN_COMMIT_GRACE_MS` | `3000` | Total commit budget anchored at the estimated real speech end (so VAD close and ASR latency already consume it). Used for high/no-EOT finals; a high EOT score never bypasses it. Intermediate EOT withholds until halfway to max hold. `command` clamps this to 300 ms. |
+| `TURN_COMMIT_GRACE_MS` | `2000` | Total commit budget anchored at the estimated real speech end (so VAD close and ASR latency already consume it). Used for high/no-EOT finals; a high EOT score never bypasses it. Intermediate EOT withholds until halfway to max hold. `command` clamps this to 300 ms. |
 | `TURN_MAX_HOLD_MS` | `5000` | Maximum wait (from speech end) for low-EOT finals before commit. `command` clamps this to 1500 ms; `dictation` raises it to at least 4000 ms. |
 | `TURN_EXPLICIT_WAIT_MS` | `12000` | Deprecated/compatibility only. Explicit requests (`déjame pensar`, `espera un momento`) now hold silently with no timer and no provisional answer. |
 | `TURN_EOT_P_HIGH` | `0.70` | EOT probability at/above which the final is high-confidence (uses the normal `TURN_COMMIT_GRACE_MS`; never dispatches immediately) |

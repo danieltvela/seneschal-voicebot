@@ -464,7 +464,7 @@ Most configuration is done via environment variables (or `.env` file):
 |----------|---------|-------------|
 | **Voice & Language** | | |
 | `SENECHAL_LANGUAGE` | `en` | Language for STT and TTS |
-| `VAD_SILENCE_MS` | `300` | Silence threshold (ms) before processing speech |
+| `VAD_SILENCE_MS` | `600` | Silence threshold (ms) before processing speech |
 | `VAD_MODEL` | `models/ggml-silero-vad.bin` | Path to Silero VAD model file |
 | **STT Provider** | | |
 | `STT_PROVIDER` | `nemotron` | Documental en el runtime: `crates/asr` siempre usa Nemotron. Los proveedores legacy (`whisper`, `parakeet`, `speech`, `openai`) siguen en `seneschal-core`. |
@@ -749,14 +749,14 @@ Compare LLM server performance:
 
 ### VAD Latency Tuning
 
-`VAD_SILENCE_MS` controls how long silence must persist before the pipeline starts (default: 200ms). Lower values feel more responsive but risk cutting speakers mid-pause. The speech buffer accumulates across pauses, so no audio is lost if the user resumes speaking.
+`VAD_SILENCE_MS` controls how long silence must persist before the pipeline closes a segment (default: 600 ms). Lower values feel more responsive but risk cutting speakers mid-pause into short fragments; higher values keep phrases together for the recognizer. Turn dispatch timing is separate and measured from the real end of speech.
 
 ```bash
 # More responsive (may cut mid-pause)
-VAD_SILENCE_MS=150 cargo run
+VAD_SILENCE_MS=300 cargo run
 
 # More conservative (waits longer for pauses)
-VAD_SILENCE_MS=500 cargo run
+VAD_SILENCE_MS=800 cargo run
 ```
 
 ---

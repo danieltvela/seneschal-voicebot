@@ -883,7 +883,7 @@ fn default_turn_policy() -> String {
 }
 
 fn default_turn_commit_grace_ms() -> u64 {
-    3_000
+    2_000
 }
 
 fn default_turn_max_hold_ms() -> u64 {
@@ -2390,7 +2390,7 @@ mod tests {
     fn turn_taking_defaults_disable_listener_signals_and_ema() {
         let config = Config::embedded_defaults();
         assert_eq!(config.turn_policy, "conversation");
-        assert_eq!(config.turn_commit_grace_ms, 3_000);
+        assert_eq!(config.turn_commit_grace_ms, 2_000);
         assert_eq!(config.turn_max_hold_ms, 5_000);
         assert_eq!(config.interruption_mode, "adaptive");
         assert_eq!(config.turn_backchannel_ms, 0);

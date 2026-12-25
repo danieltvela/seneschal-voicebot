@@ -30,7 +30,9 @@ una normalización independiente de la subida al servicio).
 Ajustes relevantes:
 
 - `VAD_START_THRESHOLD` y `VAD_END_THRESHOLD`: histéresis de voz.
-- `VAD_SILENCE_MS`: cierre acústico del segmento.
+- `VAD_SILENCE_MS` (600 ms por defecto): cierre acústico del segmento; un
+  valor mayor evita trocear frases en pausas cortas y decodificar fragmentos
+  sin contexto.
 - `VAD_PREROLL_MS` y `VAD_POST_ROLL_MS`: contexto alrededor de la voz.
 - `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`.
 - `STT_UPLOAD_MAX_TAIL_MS`: tope opcional del silencio final en el WAV de
@@ -40,8 +42,10 @@ El cierre acústico no es el cierre del turno. El presupuesto de commit se mide
 desde el final real del habla, contabilizando el cierre del VAD y el ASR. Con
 Parakeet (`STT_PROVIDER=parakeet` y `STT_LIVE_ENABLED=1`) se emiten parciales
 en vivo que el controlador usa para clasificar interrupciones; nunca se envían
-al LLM ni se guardan como turno. El resto de proveedores locales conservan la
-misma ruta de segmentos.
+al LLM ni se guardan como turno. Si el decodificado final devuelve texto vacío
+pero había un parcial en vivo con contenido, se usa ese parcial como texto
+final para no perder el cierre de la frase. El resto de proveedores locales
+conservan la misma ruta de segmentos.
 
 ## Salida y TTS
 
@@ -135,10 +139,9 @@ Problemas típicos:
 - **No se oye nada**: comprueba `AUDIO_OUTPUT_VOLUME`, el mute y el backend TTS.
 - **Corta palabras**: aumenta `VAD_PREROLL_MS` y revisa `VAD_SILENCE_MS`.
 - **Latencia alta**: revisa el perfil de turno y la salud del LLM/STT.
-- **Responde en mitad de una pausa**: sube `TURN_COMMIT_GRACE_MS` (3000 ms
-  por defecto, cubre pausas de pensar de unos 2–3 s) y `TURN_MAX_HOLD_MS`
-  (5000 ms); un EOT alto ya no salta la gracia. Usa el perfil `command` solo
-  para órdenes cortas.
+- **Responde en mitad de una pausa**: sube `TURN_COMMIT_GRACE_MS` (2000 ms
+  por defecto) y `TURN_MAX_HOLD_MS` (5000 ms); un EOT alto ya no salta la
+  gracia. Usa el perfil `command` solo para órdenes cortas.
 - **Cancelaciones por ruido o «Yeah»**: mantén `INTERRUPTION_MODE=adaptive`;
   el ducking es inmediato y solo una orden explícita o tres o más palabras
   cancelan antes del final. Revisa la prueba de micrófono del escritorio antes

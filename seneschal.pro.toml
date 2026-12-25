@@ -15,7 +15,10 @@ device_monitor_poll_secs = 5
 output_volume = 1.0
 
 # ── VAD ───────────────────────────────────────────────────────────────────────
-vad_silence_ms = 300
+# 600 ms keeps short intra-phrase pauses inside one ASR segment instead of
+# decoding tiny, context-free fragments; turn timing is anchored at speech end,
+# so the commit budget still bounds total response latency.
+vad_silence_ms = 600
 vad_start_threshold = 0.65
 vad_end_threshold = 0.45
 vad_model = "models/ggml-silero-v5.1.2.bin"
@@ -53,7 +56,7 @@ turn_policy = "conversation"
 # Total commit budget anchored at the estimated real speech end (VAD/ASR time
 # counts). A high-confidence EOT does not bypass it; lower TURN_EOT_P_HIGH only
 # when the scorer is validated on real recordings.
-turn_commit_grace_ms = 3000
+turn_commit_grace_ms = 2000
 # Hard cap on holding a turn open. The turn is committed when it expires.
 turn_max_hold_ms = 5000
 # Explicit "déjame pensar" / "un momento" phrases hold this long.

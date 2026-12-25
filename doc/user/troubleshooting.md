@@ -66,6 +66,9 @@ mensajes nuevos.
   (ver [`voice-and-audio.md`](voice-and-audio.md#captura-local-de-sesión-para-diagnóstico)).
   Revisa `mic.wav`, `agent.wav` y `events.jsonl` de la carpeta de sesión.
 - Confirma el idioma del servicio STT.
+- Si el decodificado final devuelve texto vacío pero había un parcial en vivo
+  completo, Seneschal promociona ese parcial a final para no perder el cierre
+  de la frase. Revisa `VOICE_CAPTURE_DIR` si el problema se repite.
 
 ## Latencia alta
 
@@ -75,11 +78,12 @@ mensajes nuevos.
 - Las señales `Mmm.` y «¿Quieres continuar?» y el tono de procesamiento están
   desactivados por defecto; si aparecen, revisa una configuración antigua o un
   fichero externo.
-- Con Smart Turn, un EOT alto espera `TURN_COMMIT_GRACE_MS` (3000 ms por
+- Con Smart Turn, un EOT alto espera `TURN_COMMIT_GRACE_MS` (2000 ms por
   defecto), uno intermedio espera un punto intermedio hasta `TURN_MAX_HOLD_MS`
   y uno bajo agota `TURN_MAX_HOLD_MS` (5000 ms); un EOT alto no responde de
   forma instantánea. «Déjame pensar» mantiene el turno en silencio hasta que el
-  usuario continúa.
+  usuario continúa. `VAD_SILENCE_MS` (600 ms por defecto) mantiene juntos los
+  fragmentos cortos.
 - En modo adaptativo, el asistente atenúa su volumen al oír voz y usa los
   parciales de Parakeet para distinguir rellenos de interrupciones reales. Una
   orden explícita o tres o más palabras cancelan; una o dos palabras esperan

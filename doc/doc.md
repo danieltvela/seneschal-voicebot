@@ -210,7 +210,7 @@ This is a fire-and-read pattern — no JSON protocol, no shared state, no persis
 | Env var | Default | Description |
 |---------|---------|-------------|
 | `SENECHAL_LANGUAGE` | `en` | Language for STT and TTS voice selection |
-| `VAD_SILENCE_MS` | `500` | Silence duration (ms) before SpeechEnd fires. Lower = faster response; higher = safer for mid-sentence pauses. Range: 400–1500. This is the largest single contributor to perceived latency after your last word. |
+| `VAD_SILENCE_MS` | `600` | Silence duration (ms) before an acoustic segment closes. Lower = faster close; higher = safer for mid-sentence pauses and avoids decoding tiny fragments. Total turn latency is bounded separately by `TURN_COMMIT_GRACE_MS` from speech end. |
 | `WHISPER_MODEL` | — | Path to `.bin` Whisper model (and `.mlmodelc` for CoreML encoder) |
 | `WHISPER_COREML` | `0` | Set to `1` to use CoreML encoder (Neural Engine); requires `.mlmodelc` alongside the `.bin` |
 | `LLM_URL` | `http://localhost:8000` | LLM server base URL. mlx-lm default: port 8000; oMLX default: port 8001 |
@@ -323,7 +323,7 @@ Target: **< 1 second** from end of user speech to first bot audio.
 
 ```
 User last word
-  └─ VAD silence wait: VAD_SILENCE_MS (default 500ms)  ← biggest single lever
+  └─ VAD silence wait: VAD_SILENCE_MS (default 600ms)
        └─ SpeechEnd fires
             └─ Pipeline spawn lag: ~1ms
             └─ Speculative prefill: running since SpeechEnd
@@ -340,9 +340,10 @@ RUST_LOG=performance=info,performance=debug cargo run
 
 ### VAD silence threshold
 
-`VAD_SILENCE_MS=500` (default) means the bot waits 500ms of silence after your last
-word before starting the pipeline.  Reduce to `400` for snappier feel; increase to
-`700–800` if the bot cuts you off during natural pauses.
+`VAD_SILENCE_MS=600` (default) means the local VAD waits 600 ms of below-threshold
+audio before closing the acoustic segment. Reduce it for a shorter VAD close;
+increase it if the recognizer loses words at natural mid-sentence pauses. The
+conversational turn budget is anchored separately at the estimated speech end.
 
 ### LLM server (`scripts/start-llm.sh`)
 

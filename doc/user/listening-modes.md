@@ -46,7 +46,7 @@ se añade una segunda espera fija después del resultado del ASR.
 | `conversation` | Conversación con pausas para pensar. Es el valor por defecto. |
 | `dictation` | Monólogos y dictado, con espera larga. |
 
-Con Smart Turn, un final de alta confianza usa `TURN_COMMIT_GRACE_MS` (3000 ms
+Con Smart Turn, un final de alta confianza usa `TURN_COMMIT_GRACE_MS` (2000 ms
 por defecto), uno intermedio espera hasta el punto medio entre la gracia y
 `TURN_MAX_HOLD_MS`, y uno de baja confianza agota `TURN_MAX_HOLD_MS` (5000 ms
 por defecto). Un score alto **no** provoca una respuesta instantánea: el

@@ -50,8 +50,11 @@ Mic → normalise mono 16 kHz → local VadSegmenter
   is ducked at onset; an explicit stop phrase or a partial with three or more
   words cancels immediately, while a one/two-word fragment waits for another
   partial or the authoritative final. Empty/filler finals restore playback.
-  Partials never become a transcript, reach the LLM, are stored in history or
-  commit a turn; only the authoritative final is dispatched. Nemotron emits no
+  Partials never reach the LLM, are stored in history or commit a turn by
+  themselves. A live snapshot that covers every spoken sample may be reused as
+  the authoritative `SpeechEnd` text, and if the full final decode returns
+  empty the last non-empty live snapshot for that segment is promoted to the
+  final instead of silently dropping the utterance. Nemotron emits no
   partials.
 - Each local Silero probe below peak `0.1` is independently boosted toward `0.5`
   before the VAD model. This normalization is only for the detector; the segment
@@ -172,7 +175,7 @@ becomes a transcript, dispatches a turn or changes the final/abort contract.
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence in the REST upload. The shared `UtteranceReady` PCM remains complete for barge-in, EOT and speaker verification. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |
-| `VAD_SILENCE_MS` | `300` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |
+| `VAD_SILENCE_MS` | `600` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |
 | `VAD_PROBE_MS` | `200` | Detector window. Keep 200 ms unless calibrating. |
 | `VAD_PREROLL_MS` | `300` | Real audio prepended to the segment. |
 | `VAD_START_THRESHOLD` | `0.65` | Onset threshold; `SpeechStart` fires on the first crossing. |

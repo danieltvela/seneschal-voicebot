@@ -33,7 +33,7 @@ Canonical values (compiled-in fallback defaults, `seneschal.pro.toml:14-30`; all
 
 | Knob | Value | Role |
 |---|---|---|
-| `VAD_SILENCE_MS` | 300 | Below-threshold audio required to close the segment |
+| `VAD_SILENCE_MS` | 600 | Below-threshold audio required to close the segment |
 | `VAD_START_THRESHOLD` | 0.65 | Speech probability to open a segment |
 | `VAD_END_THRESHOLD` | 0.45 | Probability floor that keeps a segment open (hysteresis) |
 | `VAD_CONFIRM_PROBES` | 2 | Speech-like decisions within a sliding N+1 window before the segment **confirms** (live decoding + close). The onset needs `VAD_START_THRESHOLD`; continuations count at `VAD_END_THRESHOLD` (hysteresis). `SpeechStart`/barge-in fire earlier, on the first speech probe. |
@@ -55,7 +55,7 @@ Mechanics that matter when tuning [S24]:
 
 ### Configuration drift to be aware of
 
-- The `.env` on the dev host currently sets `VAD_SILENCE_MS=500` (line 98; an earlier revision set 1000) and `STT_PROVIDER=parakeet` (line 85, same `VadSegmenter` per the contract). Both diverge from the canonical 300.
+- The `.env` on the dev host sets `VAD_SILENCE_MS=600` and `STT_PROVIDER=parakeet` (same `VadSegmenter` per the contract), matching the canonical 600 in `seneschal.pro.toml`.
 - `WhisperSTTVADConfig::default()` (`whisper.rs:54,58`) embeds `silence_ms: 500, probe_ms: 100` as a test fallback; production values flow from the compiled config via `provider.rs:53-57`.
 - Stale docs contradict the canonical value: `readme.md:685` claims default 200 ms (and advises 150–200 at `readme.md:723`; `readme.md:432` says 300), `doc/doc.md:212` claims 500 with "Range: 400–1500" and calls the knob the "biggest single lever", and `doc/ANALISIS-MEJORAS-SENECHAL.md:27` proposes adaptive VAD against an obsolete 1.5 s default. `doc/env-vars.md` is the authority.
 
@@ -124,7 +124,7 @@ A pragmatic combination supported by the evidence: **B first** (fix the false-cu
 > fast path no longer bypasses the commit grace: high scores use
 > `TURN_COMMIT_GRACE_MS`, intermediate scores wait halfway to max hold, and
 > low scores extend to `TURN_MAX_HOLD_MS`. The conversational defaults are now
-> 3000 ms / 5000 ms. Adaptive interruption still ducks at onset, but one- or
+> 2000 ms / 5000 ms. Adaptive interruption still ducks at onset, but one- or
 > two-word partials wait for their final; explicit stops or three-word partials
 > cancel immediately. The VAD's per-probe gain normalization is diagnostic-only
 > (not a microphone-level measurement).

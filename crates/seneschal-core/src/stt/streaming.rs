@@ -67,6 +67,26 @@ struct Flight {
     handle: JoinHandle<Result<TranscriptionQuality>>,
 }
 
+/// The most recent completed live decode for the open segment. Keeping it
+/// lets the authoritative close reuse a covering snapshot that `poll` already
+/// awaited (instead of throwing it away and risking a second decode that
+/// returns empty for the same audio).
+struct LiveSnapshot {
+    segment_seq: u64,
+    covered_len: usize,
+    full: bool,
+    quality: TranscriptionQuality,
+}
+
+/// Minimum word count for promoting a stale live snapshot when the full final
+/// decode is empty. Covering snapshots are reused regardless of length; a
+/// stale one-word fragment ("Iron.", "Now.") is usually a hallucination.
+const MIN_LIVE_FALLBACK_WORDS: usize = 4;
+
+fn is_usable_live_fallback(quality: &TranscriptionQuality) -> bool {
+    quality.text.split_whitespace().count() >= MIN_LIVE_FALLBACK_WORDS
+}
+
 /// Decrements the in-flight counter when the decode task finishes (any path).
 /// Owned by the spawned closure so a dropped/unawaited handle still settles.
 struct InflightGuard(Arc<AtomicUsize>);
@@ -89,6 +109,8 @@ pub struct LiveStreamer {
     /// 1-based partial revision for the attached segment.
     partial_revision: u64,
     in_flight: Option<Flight>,
+    /// Last completed non-empty live decode for the attached segment.
+    last_live: Option<LiveSnapshot>,
     /// Number of decode tasks currently running (any segment).
     inflight: Arc<AtomicUsize>,
 }
@@ -103,6 +125,7 @@ impl LiveStreamer {
             seq: 0,
             partial_revision: 0,
             in_flight: None,
+            last_live: None,
             inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -121,6 +144,7 @@ impl LiveStreamer {
         self.seq = seq;
         self.decoded_upto = 0;
         self.partial_revision = 0;
+        self.last_live = None;
     }
 
     /// True when a partial decode should start now: live enabled, a segment is
@@ -209,6 +233,12 @@ impl LiveStreamer {
         if quality.text.trim().is_empty() {
             return false;
         }
+        self.last_live = Some(LiveSnapshot {
+            segment_seq: flight.segment_seq,
+            covered_len: flight.covered_len,
+            full: flight.full,
+            quality: quality.clone(),
+        });
         tracing::debug!(target: "stt", "Partial (live): {}", quality.text);
         self.partial_revision = self.partial_revision.saturating_add(1);
         let _ = tx
@@ -223,10 +253,12 @@ impl LiveStreamer {
         true
     }
 
-    /// Close the segment without blocking the caller: await any in-flight
-    /// decode (detached) and reuse it as the final text when it already
-    /// covered every spoken sample; otherwise run the authoritative full
-    /// decode of the complete utterance. Either way `SpeechEnd` is sent from
+    /// Close the segment without blocking the caller: reuse a live decode
+    /// that already covered every spoken sample (in flight or completed),
+    /// otherwise run the authoritative full decode of the complete utterance.
+    /// If that full decode returns no text while a non-empty live snapshot
+    /// exists for the segment, the live text is used as the final instead of
+    /// silently dropping the utterance. Either way `SpeechEnd` is sent from
     /// the detached task, so the audio loop keeps running while the model
     /// works (contract P4; staleness handled by seq pairing downstream).
     pub fn finish_detached<D: LiveDecoder>(
@@ -238,6 +270,7 @@ impl LiveStreamer {
         tx: mpsc::Sender<SpeechEvent>,
     ) {
         let flight = self.in_flight.take().filter(|f| f.segment_seq == seq);
+        let completed = self.last_live.take().filter(|s| s.segment_seq == seq);
         self.decoded_upto = audio.len();
         let inflight_counter = Arc::clone(&self.inflight);
         tokio::spawn(async move {
@@ -248,16 +281,22 @@ impl LiveStreamer {
             let _finish_guard = InflightGuard(Arc::clone(&inflight_counter));
             inflight_counter.fetch_add(1, Ordering::SeqCst);
             let result: Result<TranscriptionQuality> = async {
+                let mut live_fallback: Option<TranscriptionQuality> = None;
                 if let Some(f) = flight {
                     match f.handle.await {
                         Ok(Ok(q)) => {
-                            if f.full && f.covered_len >= speech_end_offset {
-                                tracing::debug!(
-                                    target: "stt",
-                                    "Segment {seq}: final reused from live decode (covered {:.2}s)",
-                                    f.covered_len as f32 / SAMPLE_RATE as f32
-                                );
-                                return Ok(q);
+                            if !q.text.trim().is_empty() {
+                                if f.full && f.covered_len >= speech_end_offset {
+                                    tracing::debug!(
+                                        target: "stt",
+                                        "Segment {seq}: final reused from live decode (covered {:.2}s)",
+                                        f.covered_len as f32 / SAMPLE_RATE as f32
+                                    );
+                                    return Ok(q);
+                                }
+                                if is_usable_live_fallback(&q) {
+                                    live_fallback = Some(q);
+                                }
                             }
                         }
                         Ok(Err(e)) => {
@@ -268,8 +307,33 @@ impl LiveStreamer {
                         }
                     }
                 }
+                if let Some(snapshot) = completed {
+                    if snapshot.full && snapshot.covered_len >= speech_end_offset {
+                        tracing::debug!(
+                            target: "stt",
+                            "Segment {seq}: final reused from completed live decode (covered {:.2}s)",
+                            snapshot.covered_len as f32 / SAMPLE_RATE as f32
+                        );
+                        return Ok(snapshot.quality);
+                    }
+                    if live_fallback.is_none() && is_usable_live_fallback(&snapshot.quality) {
+                        live_fallback = Some(snapshot.quality);
+                    }
+                }
                 // Authoritative final decode over the complete utterance.
-                tokio::task::spawn_blocking(move || decode.decode(audio)).await?
+                let final_quality =
+                    tokio::task::spawn_blocking(move || decode.decode(audio)).await??;
+                if final_quality.text.trim().is_empty()
+                    && let Some(live) = live_fallback
+                {
+                    tracing::warn!(
+                        target: "stt",
+                        segment = seq,
+                        "Authoritative final decode returned no text; falling back to the last non-empty live partial"
+                    );
+                    return Ok(live);
+                }
+                Ok(final_quality)
             }
             .await;
             match result {
@@ -457,6 +521,140 @@ mod tests {
             other => panic!("expected SpeechEnd, got {other:?}"),
         }
         assert_eq!(count.load(Ordering::SeqCst), 1, "no second decode may run");
+    }
+
+    #[tokio::test]
+    async fn finish_reuses_completed_covering_partial_without_a_second_decode() {
+        let mut s = streamer(10);
+        s.on_segment_start(1);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let d = FakeDecoder {
+            count: Arc::new(AtomicUsize::new(0)),
+            delay_ms: 0,
+            text: "texto vivo".into(),
+        };
+        let count = Arc::clone(&d.count);
+        let buf = probe_buf(20);
+        assert!(s.maybe_spawn(1, true, false, &buf, d));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(s.poll(&tx).await);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SpeechEvent::Speech(ref p) if p.text == "texto vivo"
+        ));
+
+        // The partial was already awaited/emitted before the close, and its
+        // snapshot covered all spoken audio: it must become the final without
+        // decoding the same utterance again.
+        s.finish_detached(
+            1,
+            buf.clone(),
+            buf.len(),
+            FakeDecoder {
+                count: Arc::clone(&count),
+                delay_ms: 0,
+                text: "no debería usarse".into(),
+            },
+            tx,
+        );
+        match rx.recv().await.unwrap() {
+            SpeechEvent::SpeechEnd { quality, .. } => assert_eq!(quality.text, "texto vivo"),
+            other => panic!("expected SpeechEnd, got {other:?}"),
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the completed covering partial must not be decoded again"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_final_decode_falls_back_to_the_last_live_partial() {
+        let mut s = streamer(10);
+        s.on_segment_start(1);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let d = FakeDecoder {
+            count: Arc::new(AtomicUsize::new(0)),
+            delay_ms: 0,
+            text: "no perder estas palabras".into(),
+        };
+        let count = Arc::clone(&d.count);
+        assert!(s.maybe_spawn(1, true, false, &probe_buf(20), d));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(s.poll(&tx).await);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SpeechEvent::Speech(ref p) if p.text == "no perder estas palabras"
+        ));
+
+        // The live snapshot missed the tail, so the full decode must run; it
+        // returns empty for this audio. The non-empty live text is still the
+        // best authoritative text for the segment.
+        let buf = probe_buf(30);
+        let speech_end_offset = SAMPLE_RATE / 10 * 28;
+        s.finish_detached(
+            1,
+            buf,
+            speech_end_offset,
+            FakeDecoder {
+                count: Arc::clone(&count),
+                delay_ms: 0,
+                text: String::new(),
+            },
+            tx,
+        );
+        match rx.recv().await.unwrap() {
+            SpeechEvent::SpeechEnd { quality, .. } => {
+                assert_eq!(quality.text, "no perder estas palabras")
+            }
+            other => panic!("expected SpeechEnd, got {other:?}"),
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "the authoritative full decode must still run first"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_final_decode_ignores_a_tiny_live_fragment() {
+        let mut s = streamer(10);
+        s.on_segment_start(1);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let d = FakeDecoder {
+            count: Arc::new(AtomicUsize::new(0)),
+            delay_ms: 0,
+            text: "Ah.".into(),
+        };
+        let count = Arc::clone(&d.count);
+        assert!(s.maybe_spawn(1, true, false, &probe_buf(20), d));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(s.poll(&tx).await);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SpeechEvent::Speech(ref p) if p.text == "Ah."
+        ));
+
+        let buf = probe_buf(30);
+        let speech_end_offset = SAMPLE_RATE / 10 * 28;
+        s.finish_detached(
+            1,
+            buf,
+            speech_end_offset,
+            FakeDecoder {
+                count: Arc::clone(&count),
+                delay_ms: 0,
+                text: String::new(),
+            },
+            tx,
+        );
+        match rx.recv().await.unwrap() {
+            SpeechEvent::SpeechEnd { quality, .. } => assert!(quality.text.is_empty()),
+            other => panic!("expected SpeechEnd, got {other:?}"),
+        }
     }
 
     #[tokio::test]

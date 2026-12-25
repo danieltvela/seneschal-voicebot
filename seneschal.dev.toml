@@ -12,7 +12,7 @@ list_voices = false
 output_volume = 1.0
 
 # ── VAD ───────────────────────────────────────────────────────────────────────
-vad_silence_ms = 300
+vad_silence_ms = 600
 vad_start_threshold = 0.65
 vad_end_threshold = 0.45
 vad_model = "models/ggml-silero-vad.bin"
@@ -50,7 +50,7 @@ turn_policy = "conversation"
 # Total budget anchored at the real speech end (VAD/ASR time counts). A
 # high-confidence EOT does not bypass it; lower TURN_EOT_P_HIGH only when the
 # scorer is validated on real recordings.
-turn_commit_grace_ms = 3000
+turn_commit_grace_ms = 2000
 # Hard cap on holding a turn open. The turn is committed when it expires.
 turn_max_hold_ms = 5000
 turn_explicit_wait_ms = 12000
