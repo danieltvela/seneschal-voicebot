@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Seneschal · Tablero de presentación</title>
+    <link rel="stylesheet" href="/presentation/app.css" />
+    <script type="module" src="/presentation/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <div>
+          <h1>Seneschal</h1>
+          <p>Tablero de presentación</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="connection" class="status status-offline" role="status" aria-live="polite">Sin conexión</span>
+        <label class="follow-toggle">
+          <input id="follow-latest" type="checkbox" checked />
+          <span>Seguir lo último</span>
+        </label>
+        <button id="logout" class="button subtle" type="button" hidden>Cerrar sesión</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="login-view" class="login-view" aria-labelledby="login-title" hidden>
+        <form id="login-form" class="login-card">
+          <h2 id="login-title">Acceso al tablero</h2>
+          <p class="muted">
+            Introduce el token de acceso configurado en Seneschal para ver el contenido
+            presentado por el conserje.
+          </p>
+          <label for="access-token">Token de acceso</label>
+          <input
+            id="access-token"
+            name="token"
+            type="password"
+            autocomplete="current-password"
+            required
+            autofocus
+          />
+          <button class="button primary" type="submit">Entrar</button>
+          <p id="login-error" class="error" role="alert" hidden></p>
+        </form>
+      </section>
+
+      <section id="board-view" class="board-layout" aria-label="Contenido presentado" hidden>
+        <aside class="documents-pane" aria-label="Documentos publicados">
+          <div class="pane-head">
+            <h2>Documentos</h2>
+            <span id="document-count" class="count">0</span>
+          </div>
+          <div id="document-list" class="document-list"></div>
+          <p id="empty-list" class="muted empty-state">
+            Aún no hay contenido. Cuando el conserje termine una tarea o publique un
+            resultado, aparecerá aquí automáticamente.
+          </p>
+        </aside>
+
+        <section class="viewer-pane" aria-label="Visor de contenido">
+          <div id="empty-viewer" class="empty-viewer">
+            <div class="empty-card">
+              <h2>Esperando contenido</h2>
+              <p class="muted">
+                Elige un documento de la lista o espera a que el conserje publique un
+                resultado.
+              </p>
+            </div>
+          </div>
+          <article id="document-view" class="document-view" hidden>
+            <header class="document-header">
+              <div class="document-heading">
+                <h2 id="document-title"></h2>
+                <div id="document-meta" class="meta-row"></div>
+              </div>
+              <div id="document-actions" class="document-actions"></div>
+            </header>
+            <div id="document-content" class="document-content"></div>
+          </article>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

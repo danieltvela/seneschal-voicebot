@@ -269,7 +269,7 @@ objetivo del proyecto (SpeechStart → primer audio < 500 ms después del prefil
 cacheado). El Tier A cumple también, con menos margen en decode.
 
 Deep work (thinking ON): latencia no crítica — las tareas del worker están
-desacopladas del barge-in (`DEEP_WORKER_TIMEOUT_MS` 300 s, máx. 2048 tokens).
+desacopladas del barge-in (`DEEP_WORKER_TIMEOUT_MS` 300 s, máx. 8192 tokens).
 
 ---
 

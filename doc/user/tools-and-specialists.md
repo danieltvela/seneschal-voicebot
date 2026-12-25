@@ -28,6 +28,9 @@ con su propio endpoint y su propio pool de herramientas de solo lectura:
 - `recover_historical_context`
 - `seneschal_help`
 - `run_agent`, cuando hay especialistas registrados
+- `present_content`, cuando el Tablero de presentación está activado
+  (`PRESENTATION_PORT`); publica texto, Markdown, HTML estático, enlaces o medios
+  pequeños en `/presentation/` sin exponer tareas ajenas.
 
 El modelo de voz llama a `run_deep_task` y sigue conversando. El resultado
 llega después como un anuncio único. Los detalles internos del worker no se

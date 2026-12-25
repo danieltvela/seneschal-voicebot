@@ -2286,6 +2286,8 @@ async fn e2e_deep_worker_delegation_flow() {
         proactive_tx,
         params,
     );
+    let presentation = Arc::new(seneschal_presentation::PresentationService::default());
+    engine.set_presentation_service(Arc::clone(&presentation));
 
     // ── Voice harness with the run_deep_task tool registered ────────────
     let h = E2eHarness::new().await;
@@ -2353,6 +2355,23 @@ async fn e2e_deep_worker_delegation_flow() {
         hits >= 2,
         "worker endpoint expected ≥2 requests, got {hits}"
     );
+
+    // ── The completed worker result reaches the Presentation Board ──────
+    let snapshot = presentation.snapshot();
+    assert_eq!(snapshot.documents.len(), 1);
+    let board_doc = presentation
+        .get_document(&snapshot.documents[0].id)
+        .expect("published board document");
+    assert_eq!(
+        board_doc.origin,
+        seneschal_presentation::DocumentOrigin::DeepWorker
+    );
+    match &board_doc.content {
+        seneschal_presentation::DocumentContent::Text(text) => {
+            assert!(!text.trim().is_empty(), "board text must not be empty");
+        }
+        other => panic!("expected plain text board document, got {other:?}"),
+    }
 
     // ── The voice history contains no trace of the worker's internals ──
     let all = h.llm_session.lock().unwrap().all_messages_api();

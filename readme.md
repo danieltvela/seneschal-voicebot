@@ -201,6 +201,7 @@ Seneschal is built from the ground up for voice interaction:
 - MCP (Model Context Protocol) - dynamically registered tools from any MCP stdio server
 - **Plugin System** - self-contained plugin directories that bundle MCP servers, agents, prompts, and config overrides. LLM can switch active plugins at runtime via `switch_plugin` tool
 - HTTP Control API + SSE (feature flag) - manage Seneschal from external apps or web dashboards
+- **Presentation Board (issue #47)** - optional authenticated read-only browser view for deep-worker results and rich concierge content, with SSE updates and sandboxed previews
 
 ### Control API (HTTP + SSE)
 
@@ -231,6 +232,19 @@ curl -X POST http://127.0.0.1:9001/control/barge_in
 curl -X POST http://127.0.0.1:9001/control/input \
   -H 'Content-Type: application/json' -d '{"text":"hola"}'
 ```
+
+### Presentation Board (read-only)
+
+A dedicated authenticated browser surface for deep-worker results. It has its own port and never mounts the `/control/*` routes.
+
+```bash
+export PRESENTATION_PORT=9005
+export PRESENTATION_HOST=127.0.0.1          # 0.0.0.0 only on a trusted LAN/private tunnel
+export PRESENTATION_ACCESS_TOKEN="$(openssl rand -hex 32)"
+cargo run --features control                 # or --features full
+```
+
+Open `http://127.0.0.1:9005/presentation/` and enter the token. Successful deep-worker results appear automatically before Control's 32 KiB event truncation; the concierge can publish Markdown, static HTML, links and small media with `present_content`. Storage is bounded and in-memory. See [`doc/design/47-presentation-board.md`](doc/design/47-presentation-board.md) and the `presentation-board` topic in `seneschal_help`.
 
 ### Plugin System
 
@@ -534,6 +548,10 @@ Most configuration is done via environment variables (or `.env` file):
 | `WS_PORT` | - (disabled) | WebSocket server port. Set to e.g. `9090` to enable remote device connectivity. Requires `--features remote`. |
 | **Control API (HTTP + SSE)** | | |
 | `CONTROL_PORT` | - (disabled) | HTTP control/SSE API port. Set to e.g. `9001` to enable. Requires `--features control`. Binds to `127.0.0.1` only. |
+| **Presentation Board (read-only HTTP + SSE)** | | |
+| `PRESENTATION_PORT` | - (disabled) | Dedicated Presentation Board port (`--features control`); independent from Control. |
+| `PRESENTATION_HOST` | `127.0.0.1` | Board bind IP; use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
+| `PRESENTATION_ACCESS_TOKEN` | - (required with port) | Secret login token (>=32 chars); never shown in Settings, logs or `seneschal_help`. |
 | **Persistence** | | |
 | `DB_PATH` | `data/seneschal.db` | Path to the SQLite database file for chat history persistence. |
 

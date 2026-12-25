@@ -23,6 +23,16 @@ Endpoints principales:
 
 La API no tiene autenticación. No la expongas a una red no confiable.
 
+## Tablero de presentación
+
+El Tablero de presentación (issue #47) usa un puerto propio,
+`PRESENTATION_PORT`, bajo la misma feature `control`. Expone solo
+`/presentation/*` con autenticación por token (`PRESENTATION_ACCESS_TOKEN`) y
+nunca monta las rutas `/control/*`. Por defecto escucha en `127.0.0.1`; para
+verlo desde un iPad u otra máquina usa `PRESENTATION_HOST=0.0.0.0` en una LAN
+de confianza o un túnel privado HTTPS. Consulta el tema
+`presentation-board` de esta guía.
+
 ## Escritorio
 
 La app Tauri arranca el binario como sidecar y consume Control REST/SSE.

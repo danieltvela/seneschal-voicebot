@@ -126,6 +126,10 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_port: Option<Option<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_port: Option<Option<u16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_port: Option<Option<u16>>,
 }
 
@@ -443,6 +447,20 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         tier: SettingTier::Restart,
     },
     SettingSpec {
+        key: "presentation_port",
+        label: "Presentation Board port",
+        category: "network",
+        env_var: "PRESENTATION_PORT",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "presentation_host",
+        label: "Presentation Board host",
+        category: "network",
+        env_var: "PRESENTATION_HOST",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
         key: "ws_port",
         label: "WebSocket port",
         category: "network",
@@ -532,6 +550,8 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
         "audio_input_device" => serde_json::json!(config.audio_input_device),
         "audio_output_device" => serde_json::json!(config.audio_output_device),
         "control_port" => serde_json::json!(config.control_port),
+        "presentation_port" => serde_json::json!(config.presentation_port),
+        "presentation_host" => serde_json::json!(config.presentation_host),
         "ws_port" => serde_json::json!(config.ws_port),
         _ => serde_json::Value::Null,
     }

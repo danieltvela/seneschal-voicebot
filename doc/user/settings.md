@@ -43,6 +43,8 @@ Requieren reinicio:
 - `PHONON_LANGUAGE` (la normalización se fija al construir el modelo).
 - Dispositivos de audio.
 - Puertos de Control y WebSocket.
+- Puerto y dirección del Tablero de presentación (`PRESENTATION_PORT`,
+  `PRESENTATION_HOST`).
 - Concierge, MCP y plugins.
 
 Phonon no tiene multiplicador de velocidad; no se debe esperar que
@@ -60,6 +62,12 @@ desde la aplicación, porque el entorno seguiría ganando.
 
 Las instantáneas de capacidades muestran solo si una credencial está
 configurada, nunca su valor.
+
+`PRESENTATION_ACCESS_TOKEN` es el token del Tablero de presentación. Se
+configura por entorno o TOML, requiere al menos 32 caracteres y no puede
+cambiarse desde Settings ni desde `seneschal_manage`: para rotarlo, edita el
+archivo o la variable y reinicia. El tablero solo muestra que la autenticación
+está activada.
 
 ## Cambios asistidos con aprobación
 

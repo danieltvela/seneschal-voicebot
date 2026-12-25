@@ -40,6 +40,26 @@ app that path lives in the per-user app-data workdir; in development the
 repository workdir is preserved. The wizard completion marker is separate and
 lives in Tauri's app-config directory.
 
+## Presentation Board (issue #47)
+
+The Presentation Board is a dedicated read-only browser surface compiled by
+the `control` feature but disabled unless `presentation_port` is set. It binds
+to `presentation_host` (loopback by default) and requires
+`presentation_access_token` (at least 32 characters; env or TOML, secret,
+restart-only, excluded from Settings/management and capability output).
+
+- `presentation_port` and `presentation_host` are restart-tier fields in the
+  Settings allow-list: both are validated by `SettingsService`, can be prepared
+  through `seneschal_manage`, require external approval and roll back with the
+  active TOML.
+- The board listens on its own port and never mounts the Control router.
+- Successful deep-worker results publish full text automatically unless the
+  task already published rich content with the concierge-only
+  `present_content` tool. Content is bounded and in memory (not persisted
+  across restarts).
+- See [`design/47-presentation-board.md`](design/47-presentation-board.md) for
+  the HTTP surface, security model and content contract.
+
 ## Migration from single-seneschal.toml
 
 If you have an existing `data/seneschal.db`, manually move it to `data/pro/seneschal.db`:

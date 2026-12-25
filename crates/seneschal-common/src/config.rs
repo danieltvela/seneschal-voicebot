@@ -744,6 +744,19 @@ pub struct Config {
     /// HTTP control/SSE API port. None = disabled (CONTROL_PORT).
     pub control_port: Option<u16>,
 
+    // ── Presentation Board (issue #47) ────────────────────────────────────────
+    /// Dedicated read-only HTTP/SSE board port. None = disabled
+    /// (PRESENTATION_PORT). Independent from `control_port`.
+    #[serde(default)]
+    pub presentation_port: Option<u16>,
+    /// Bind address for the board. Defaults to loopback (PRESENTATION_HOST).
+    #[serde(default = "default_presentation_host")]
+    pub presentation_host: String,
+    /// Access token required by browser sessions (PRESENTATION_ACCESS_TOKEN).
+    /// Secret: never exposed through Settings or capability snapshots.
+    #[serde(default)]
+    pub presentation_access_token: String,
+
     // ── Self-managed LLM process ──────────────────────────────────────────────
     /// When true, seneschal launches and supervises the LLM server process.
     /// Requires LLM_COMMAND to be set. (LLM_SELF_MANAGED, default false)
@@ -809,6 +822,10 @@ where
 
 fn default_speaker_enabled() -> bool {
     true
+}
+
+fn default_presentation_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 fn default_extraction_max_tokens() -> u32 {
@@ -1860,6 +1877,17 @@ impl Config {
             self.control_port = Some(v.parse().context("Invalid CONTROL_PORT")?);
         }
 
+        // Presentation Board (issue #47)
+        if let Ok(v) = env::var("PRESENTATION_PORT") {
+            self.presentation_port = Some(v.parse().context("Invalid PRESENTATION_PORT")?);
+        }
+        if let Ok(v) = env::var("PRESENTATION_HOST") {
+            self.presentation_host = v;
+        }
+        if let Ok(v) = env::var("PRESENTATION_ACCESS_TOKEN") {
+            self.presentation_access_token = v;
+        }
+
         // Self-managed LLM process
         if let Ok(v) = env::var("LLM_SELF_MANAGED") {
             self.llm_self_managed = v == "1" || v.to_lowercase() == "true";
@@ -2030,6 +2058,38 @@ impl Config {
             anyhow::bail!(
                 "DEEP_WORKER_URL and DEEP_WORKER_MODEL must be set when DEEP_WORKER_ENABLED=1"
             );
+        }
+
+        // Presentation Board (issue #47): loopback by default, and enabling it
+        // requires a non-trivial access token. The token is a secret and is
+        // deliberately excluded from the Settings allow-list.
+        if self.presentation_host.parse::<std::net::IpAddr>().is_err() {
+            anyhow::bail!(
+                "Invalid PRESENTATION_HOST '{}': expected an IP address such as 127.0.0.1 or 0.0.0.0",
+                self.presentation_host
+            );
+        }
+        if let Some(port) = self.presentation_port {
+            if port == 0 {
+                anyhow::bail!("PRESENTATION_PORT must be between 1 and 65535");
+            }
+            if self.control_port == Some(port) || self.ws_port == Some(port) {
+                anyhow::bail!(
+                    "PRESENTATION_PORT {port} must be different from CONTROL_PORT and WS_PORT"
+                );
+            }
+            let token = &self.presentation_access_token;
+            if token.trim() != token {
+                anyhow::bail!("PRESENTATION_ACCESS_TOKEN must not have surrounding whitespace");
+            }
+            if token.len() < 32 {
+                anyhow::bail!(
+                    "PRESENTATION_ACCESS_TOKEN must be at least 32 characters when PRESENTATION_PORT is set"
+                );
+            }
+            if token.chars().any(char::is_control) {
+                anyhow::bail!("PRESENTATION_ACCESS_TOKEN must not contain control characters");
+            }
         }
 
         self.validate_buzz_config()?;
@@ -2507,7 +2567,7 @@ mod tests {
                 assert_eq!(config.deep_worker_max_iterations, 10);
                 assert_eq!(config.deep_worker_timeout_ms, 300_000);
                 assert!(!config.deep_worker_vision_enabled);
-                assert_eq!(config.deep_worker_max_tokens, 2048);
+                assert_eq!(config.deep_worker_max_tokens, 8192);
             },
         );
     }
@@ -2881,5 +2941,75 @@ mod tests {
         assert!(!channels[1].subscribe && channels[1].send);
         assert!(parse_buzz_channels_env("general:rw").is_err());
         assert!(parse_buzz_channels_env("general=uuid:x").is_err());
+    }
+
+    #[test]
+    fn presentation_defaults_are_disabled_and_loopback_only() {
+        use temp_env::with_vars;
+        with_vars(
+            [
+                ("PRESENTATION_PORT", None::<&str>),
+                ("PRESENTATION_HOST", None),
+                ("PRESENTATION_ACCESS_TOKEN", None),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(config.presentation_port.is_none());
+                assert_eq!(config.presentation_host, "127.0.0.1");
+                assert!(config.presentation_access_token.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn presentation_env_overrides_and_never_exposes_token_in_settings() {
+        use temp_env::with_vars;
+        let token = "0123456789abcdef0123456789abcdef";
+        with_vars(
+            [
+                ("PRESENTATION_PORT", Some("9005")),
+                ("PRESENTATION_HOST", Some("0.0.0.0")),
+                ("PRESENTATION_ACCESS_TOKEN", Some(token)),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert_eq!(config.presentation_port, Some(9005));
+                assert_eq!(config.presentation_host, "0.0.0.0");
+                assert_eq!(config.presentation_access_token, token);
+                let fields =
+                    crate::settings::inspect_settings(&config, &std::collections::HashSet::new());
+                let keys: Vec<&str> = fields.iter().map(|field| field.key).collect();
+                assert!(keys.contains(&"presentation_port"));
+                assert!(keys.contains(&"presentation_host"));
+                assert!(!keys.contains(&"presentation_access_token"));
+                assert!(!serde_json::to_string(&fields).unwrap().contains(token));
+            },
+        );
+    }
+
+    #[test]
+    fn presentation_validation_requires_token_unique_port_and_valid_host() {
+        let mut config = Config::embedded_defaults();
+        config.presentation_port = Some(9005);
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("PRESENTATION_ACCESS_TOKEN"), "{error}");
+
+        config.presentation_access_token = "too-short".into();
+        assert!(config.validate().is_err());
+
+        config.presentation_access_token = "0123456789abcdef0123456789abcdef".into();
+        config.validate().unwrap();
+
+        config.control_port = Some(9005);
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("different from CONTROL_PORT"), "{error}");
+
+        config.control_port = None;
+        config.presentation_host = "not-an-ip".into();
+        assert!(config.validate().is_err());
+
+        config.presentation_host = "127.0.0.1".into();
+        config.presentation_port = Some(0);
+        assert!(config.validate().is_err());
     }
 }

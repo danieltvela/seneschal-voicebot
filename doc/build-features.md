@@ -21,6 +21,12 @@ set includes the voice pipeline + essential tools + agents + plugins.
 | `extras` | `seneschal-extras` | agents, plugins, search, mcp |
 | `full` | all of the above | meta-feature |
 
+`seneschal-presentation` is linked into the workspace as the bounded document
+model/store used by the deep worker. The read-only HTTP/SSE adapter and
+embedded browser assets live in `seneschal-control` and are therefore compiled
+only with the `control` feature; `PRESENTATION_PORT` fails fast at startup if
+that feature is absent.
+
 ## TTS/STT backend features
 
 Runtime STT is **not feature-gated**: `crates/asr` is always linked and uses

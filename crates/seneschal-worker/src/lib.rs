@@ -15,8 +15,10 @@
 pub mod agent_delegate;
 pub mod context;
 pub mod engine;
+pub mod present_content;
 pub mod run_deep_task;
 pub mod task;
+pub mod task_context;
 pub mod task_control;
 
 #[cfg(test)]
@@ -25,8 +27,10 @@ mod tests_support;
 pub use agent_delegate::{AgentDelegate, RunAgentNestedTool};
 pub use context::{TaskContextProvider, TaskContextSnapshot};
 pub use engine::{DeepWorkerEngine, DeepWorkerParams, ThinkingMode, WorkerEvent};
+pub use present_content::{PRESENTATION_WORKER_GUIDANCE, PresentContentTool};
 pub use run_deep_task::RunDeepTaskTool;
 pub use task::{CancelResult, TaskOutcome, TaskState};
+pub use task_context::{TaskScope, current_task_scope, scope_task};
 pub use task_control::DeepTaskControlTool;
 
 /// Agent name under which the worker surfaces in session events / TUI rows.

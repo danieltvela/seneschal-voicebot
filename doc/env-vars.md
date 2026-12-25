@@ -176,6 +176,9 @@ non-blocking so disk I/O never stalls the microphone or playback callbacks.
 | `WS_PORT` | `9090` | WebSocket server port for remote audio (`--features remote`). Companion mic/TTS path. |
 | `CONTROL_PORT` | — (optional) | HTTP/SSE Control API port (`--features control`). Recommended **9001** for iOS companion dual-channel. Binds `0.0.0.0` by default. See [`IOS_COMPANION.md`](IOS_COMPANION.md). |
 | `CONTROL_HOST` | `0.0.0.0` | Control API bind address. The desktop shell sets `127.0.0.1` for packaged installs; headless/companion defaults are unchanged. |
+| `PRESENTATION_PORT` | — (optional) | Dedicated read-only Presentation Board HTTP/SSE port (issue #47; requires `--features control`). Independent from Control; unset = disabled. See [`design/47-presentation-board.md`](design/47-presentation-board.md). |
+| `PRESENTATION_HOST` | `127.0.0.1` | Presentation Board bind address. Use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
+| `PRESENTATION_ACCESS_TOKEN` | — (required when port set) | Secret login token for the Presentation Board; at least 32 characters. Never exposed in Settings, logs or `seneschal_help`. Rotate by changing the env/TOML and restarting. |
 | `SENESCHAL_DEFER_STARTUP_GREETING` | `false` | Desktop onboarding only (#36): suppress the startup and device-connected greeting until the final restart. Normal TUI/headless runs are unaffected. |
 | `S_DREAM_INTERVAL_SECS` | `3600` | Seconds between consolidation cycles (0 = disabled) |
 | `S_DREAM_ON_IDLE` | `1` | Trigger consolidation when user is idle (1 = true) |
@@ -194,7 +197,7 @@ non-blocking so disk I/O never stalls the microphone or playback callbacks.
 | `DEEP_WORKER_THINKING` | `true` | Send `chat_template_kwargs: {"enable_thinking": true}` on the worker's thinking-only calls. |
 | `DEEP_WORKER_THINKING_MODE` | `external` | `external` (default; plan step without tools, then tool loop without thinking) or `inline` (kwargs alongside tools — requires vLLM `--enable-reasoning --reasoning-parser`). |
 | `DEEP_WORKER_THINKING_STYLE` | `auto` | Same values as `LLM_THINKING_STYLE`; how the thinking flag is sent to the worker endpoint. |
-| `DEEP_WORKER_MAX_TOKENS` | `2048` | Max tokens per worker response. |
+| `DEEP_WORKER_MAX_TOKENS` | `8192` | Max tokens per worker response. Leave headroom for thinking plus large tool arguments (for example `present_content` Markdown); a truncated tool call is discarded and retried once corrected. |
 | `DEEP_WORKER_SYSTEM_PROMPT` | — | The worker's own system prompt (independent from the voice prompt). |
 | `DEEP_WORKER_TEMPERATURE` | `0.6` | Worker sampling temperature. |
 | `DEEP_WORKER_TOP_P` | `0.95` | Worker sampling top-p. |

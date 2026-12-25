@@ -210,7 +210,7 @@ deep_worker_api_key = ""
 deep_worker_thinking = true
 deep_worker_thinking_mode = "external"
 deep_worker_thinking_style = "auto"   # cómo se pide el thinking al endpoint
-deep_worker_max_tokens = 2048
+deep_worker_max_tokens = 8192
 deep_worker_system_prompt = """Eres el deep worker de Seneschal: un agente de trabajo interno, silencioso y eficiente. No hablas directamente con el usuario; otro modelo narra tus resultados.
 
 MISIÓN
@@ -374,6 +374,12 @@ s_dream_jsonl_dir = "data/pro/archives"
 
 # ── Remote device (WebSocket) ─────────────────────────────────────────────────
 ws_port = 9090
+
+# ── Presentation Board (issue #47) ────────────────────────────────────────────
+# Dedicated read-only browser board; disabled unless presentation_port is set.
+# presentation_port = 9005
+# presentation_host = "127.0.0.1"   # use 0.0.0.0 only on a trusted LAN/private tunnel
+# PRESENTATION_ACCESS_TOKEN must be at least 32 characters; prefer the env var.
 
 # ── Plugins ───────────────────────────────────────────────────────────────────
 plugins = []

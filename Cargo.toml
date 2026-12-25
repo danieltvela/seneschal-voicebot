@@ -17,6 +17,7 @@ members = [
     "crates/seneschal-tools-core",
     "crates/seneschal-classifier",
     "crates/seneschal-worker",
+    "crates/seneschal-presentation",
     "crates/seneschal-extras",
     "crates/seneschal-tui",
     "crates/seneschal-buzz",
@@ -41,6 +42,7 @@ seneschal-common = { path = "crates/seneschal-common" }
 seneschal-core = { path = "crates/seneschal-core" }
 seneschal-settings = { path = "crates/seneschal-settings" }
 seneschal-worker = { path = "crates/seneschal-worker" }
+seneschal-presentation = { path = "crates/seneschal-presentation" }
 seneschal-buzz = { path = "crates/seneschal-buzz" }
 # Opt-in workspace crates (each gated by a feature flag)
 seneschal-search = { path = "crates/seneschal-search", optional = true }

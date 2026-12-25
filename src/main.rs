@@ -86,10 +86,11 @@ use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
     AgentSnapshot, BuzzSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE,
     ManagementTool, McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
-    PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService, ProviderSnapshot,
-    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
-    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
-    SkillService, SkillViewTool, SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
+    PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService,
+    PresentationSnapshot, ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool,
+    RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE, SKILLS_WORKER_GUIDANCE, SelfHelpTool,
+    SetConversationModeTool, SkillListTool, SkillManageTool, SkillService, SkillViewTool,
+    SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -602,10 +603,28 @@ async fn async_main() -> Result<()> {
     if let Some(port) = config.control_port {
         ensure_port_available(port, "Control")?;
     }
+    #[cfg(feature = "control")]
+    if let Some(port) = config.presentation_port {
+        ensure_port_available(port, "Presentation Board")?;
+    }
+    #[cfg(not(feature = "control"))]
+    if config.presentation_port.is_some() {
+        anyhow::bail!(
+            "PRESENTATION_PORT requires the 'control' feature; rebuild with --features control"
+        );
+    }
     #[cfg(feature = "remote")]
     if let Some(port) = config.ws_port {
         ensure_port_available(port, "WebSocket")?;
     }
+
+    // Ephemeral Presentation Board store (issue #47). Created only when the
+    // dedicated port is enabled; the worker publishes into it and the Control
+    // adapter serves it without mounting any mutating Control routes.
+    let presentation_service: Option<Arc<seneschal_presentation::PresentationService>> = config
+        .presentation_port
+        .filter(|_| cfg!(feature = "control"))
+        .map(|_| Arc::new(seneschal_presentation::PresentationService::default()));
 
     // ── Proactive event channel ───────────────────────────────────────────────
     let (proactive_tx, proactive_rx) = mpsc::channel::<ProactiveEvent>(32);
@@ -791,6 +810,11 @@ async fn async_main() -> Result<()> {
         if plugin_service.is_some() {
             params.system_prompt.push_str(PLUGIN_WORKER_GUIDANCE);
         }
+        if presentation_service.is_some() {
+            params
+                .system_prompt
+                .push_str(seneschal_worker::PRESENTATION_WORKER_GUIDANCE);
+        }
         info!(
             target: "deep_worker",
             "Deep worker enabled (url={}, model={}, thinking={}, mode={})",
@@ -829,6 +853,15 @@ async fn async_main() -> Result<()> {
             worker_registry.register(BuzzSendTool::new(Arc::clone(service)));
             info!(target: "deep_worker", "buzz_send_message enabled in the concierge pool");
         }
+        if let Some(service) = &presentation_service {
+            worker_registry.register(seneschal_worker::PresentContentTool::new(Arc::clone(
+                service,
+            )));
+            info!(
+                target: "deep_worker",
+                "present_content enabled in the concierge pool (Presentation Board)"
+            );
+        }
 
         let worker_registry = Arc::new(Mutex::new(worker_registry));
         let (engine, worker_event_rx) = seneschal_worker::DeepWorkerEngine::new(
@@ -838,6 +871,9 @@ async fn async_main() -> Result<()> {
             params,
         );
         engine.set_external_concurrency(config.buzz_max_inbound_concurrency);
+        if let Some(service) = &presentation_service {
+            engine.set_presentation_service(Arc::clone(service));
+        }
 
         // Voice-facing single door to the worker plus foreground task control.
         tool_registry.register(seneschal_worker::RunDeepTaskTool::new(Arc::clone(&engine)));
@@ -1365,6 +1401,7 @@ async fn async_main() -> Result<()> {
     *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
         &config,
         buzz_service.as_ref(),
+        presentation_service.as_ref(),
         &tool_registry,
         deep_worker.as_ref(),
         &agent_registry,
@@ -1446,6 +1483,7 @@ async fn async_main() -> Result<()> {
         *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
             &config,
             buzz_service.as_ref(),
+            presentation_service.as_ref(),
             &tool_registry,
             deep_worker.as_ref(),
             &agent_registry,
@@ -1955,6 +1993,7 @@ async fn async_main() -> Result<()> {
     *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
         &config,
         buzz_service.as_ref(),
+        presentation_service.as_ref(),
         &tools.lock().unwrap(),
         deep_worker.as_ref(),
         &agent_registry,
@@ -2029,6 +2068,7 @@ async fn async_main() -> Result<()> {
         *runtime_capabilities.write().unwrap() = build_runtime_capabilities(
             &config,
             buzz_service.as_ref(),
+            presentation_service.as_ref(),
             &tools.lock().unwrap(),
             deep_worker.as_ref(),
             &agent_registry,
@@ -2790,6 +2830,28 @@ async fn async_main() -> Result<()> {
                 seneschal_control::control::api::start_control_server(ctrl_port, ctrl_state).await
             {
                 error!(target: "control", "Control API error: {e}");
+            }
+        });
+    }
+
+    // ── Presentation Board (read-only HTTP + SSE) ─────────────────────────────
+    // Dedicated listener, authenticated and mounted on its own router. It never
+    // exposes the mutating /control/* API even when both ports are enabled.
+    #[cfg(feature = "control")]
+    if let (Some(port), Some(service)) = (config.presentation_port, presentation_service.as_ref()) {
+        let host = config
+            .presentation_host
+            .parse::<std::net::IpAddr>()
+            .context("Invalid PRESENTATION_HOST")?;
+        let token = config.presentation_access_token.clone();
+        let service = Arc::clone(service);
+        tokio::spawn(async move {
+            if let Err(e) = seneschal_control::control::presentation::start_presentation_server(
+                host, port, token, service,
+            )
+            .await
+            {
+                error!(target: "presentation", "Presentation Board error: {e}");
             }
         });
     }
@@ -3593,6 +3655,7 @@ async fn async_main() -> Result<()> {
                             *capabilities = build_runtime_capabilities(
                                 &config,
                                 buzz_service.as_ref(),
+        presentation_service.as_ref(),
                                 &voice_tools,
                                 deep_worker.as_ref(),
                                 &agent_registry,
@@ -3844,6 +3907,7 @@ fn activate_plugin_checked(
 fn build_runtime_capabilities(
     config: &Config,
     buzz_service: Option<&Arc<BuzzService>>,
+    presentation_service: Option<&Arc<seneschal_presentation::PresentationService>>,
     voice_tools: &ToolRegistry,
     deep_worker: Option<&DeepWorkerCtx>,
     agents: &AgentRegistry,
@@ -3938,6 +4002,20 @@ fn build_runtime_capabilities(
         }
     });
 
+    let presentation = match (config.presentation_port, presentation_service) {
+        (Some(port), Some(service)) if cfg!(feature = "control") => {
+            let snapshot = service.snapshot();
+            Some(PresentationSnapshot {
+                host: config.presentation_host.clone(),
+                port,
+                authenticated: !config.presentation_access_token.is_empty(),
+                documents: snapshot.documents.len(),
+                revision: snapshot.revision,
+            })
+        }
+        _ => None,
+    };
+
     RuntimeCapabilities {
         assistant_name: config.primary_wake_word().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -3977,6 +4055,7 @@ fn build_runtime_capabilities(
         voice_tools: voice_tool_names,
         worker_tools: worker_tool_names,
         buzz,
+        presentation,
         agents: agents
             .agents
             .iter()

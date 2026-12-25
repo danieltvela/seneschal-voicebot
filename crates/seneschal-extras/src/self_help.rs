@@ -101,6 +101,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "tools-and-specialists.md"
     ),
     topic!(
+        "presentation-board",
+        "Tablero de presentación",
+        "Visor web en directo de resultados del conserje, contenido enriquecido, acceso por token y seguridad.",
+        "tablero presentacion dashboard visor navegador ipad sse present_content html markdown multimedia token presentacion",
+        "presentation-board.md"
+    ),
+    topic!(
         "skills",
         "Skills nativas",
         "Formato SKILL.md, almacenamiento, índice progresivo, uso, aprobación y rollback.",
@@ -168,6 +175,16 @@ pub struct McpSnapshot {
     pub tools: Vec<String>,
 }
 
+/// Secret-free view of the effective Presentation Board listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresentationSnapshot {
+    pub host: String,
+    pub port: u16,
+    pub authenticated: bool,
+    pub documents: usize,
+    pub revision: u64,
+}
+
 /// Effective, secret-free view of the running installation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeCapabilities {
@@ -199,6 +216,7 @@ pub struct RuntimeCapabilities {
     pub active_plugin: Option<String>,
     pub mcp_servers: Vec<McpSnapshot>,
     pub buzz: Option<BuzzSnapshot>,
+    pub presentation: Option<PresentationSnapshot>,
     pub control_enabled: bool,
     pub remote_enabled: bool,
     pub skills_native: bool,
@@ -583,6 +601,24 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         }
     }
 
+    match &capabilities.presentation {
+        Some(board) => {
+            let host = if board.host.contains(':') {
+                format!("[{}]", board.host)
+            } else {
+                board.host.clone()
+            };
+            output.push_str(&format!(
+                "\nTablero de presentación: activado; http://{host}:{}/presentation/; autenticación={}; {} documento(s); revisión {}\n",
+                board.port,
+                enabled_label(board.authenticated),
+                board.documents,
+                board.revision,
+            ));
+        }
+        None => output.push_str("\nTablero de presentación: desactivado\n"),
+    }
+
     output.push_str(&format!(
         "Control API: {}\nRemote WebSocket: {}\nSkills nativas: {}\n\
          Configuración inspeccionable: {} campo(s) (action=config)\n",
@@ -770,6 +806,7 @@ mod tests {
                 tools: vec!["reminders".into()],
             }],
             buzz: None,
+            presentation: None,
             control_enabled: true,
             remote_enabled: false,
             skills_native: true,
@@ -857,6 +894,24 @@ mod tests {
         assert!(rendered.contains("apple (stdio; timeout 30s"));
         assert!(rendered.contains("Plugins disponibles: focus; activo: focus"));
         assert!(rendered.contains("Skills nativas (1): pdf-tools"));
+        assert!(rendered.contains("Tablero de presentación: desactivado"));
+    }
+
+    #[test]
+    fn capabilities_show_presentation_board_without_credentials() {
+        let mut capabilities = sample_capabilities();
+        capabilities.presentation = Some(PresentationSnapshot {
+            host: "127.0.0.1".into(),
+            port: 9005,
+            authenticated: true,
+            documents: 3,
+            revision: 7,
+        });
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains("http://127.0.0.1:9005/presentation/"));
+        assert!(rendered.contains("autenticación=activada"));
+        assert!(rendered.contains("3 documento(s)"));
+        assert!(rendered.contains("revisión 7"));
     }
 
     #[test]

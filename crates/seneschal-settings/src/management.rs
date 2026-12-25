@@ -573,6 +573,74 @@ mod tests {
     }
 
     #[test]
+    fn presentation_restart_change_requires_approval_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seneschal.pro.toml");
+        let original = "output_volume = 0.5\n";
+        std::fs::write(&path, original).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+        temp_env::with_vars(
+            [
+                ("SENECHAL_CONFIG_FILE", Some(path_str.as_str())),
+                ("PRESENTATION_PORT", None),
+                ("PRESENTATION_HOST", None),
+                ("PRESENTATION_ACCESS_TOKEN", None),
+            ],
+            || {
+                runtime().block_on(async {
+                    let mut config = Config::embedded_defaults();
+                    config.presentation_access_token =
+                        "0123456789abcdef0123456789abcdef".to_string();
+                    let (hot_tx, _hot_rx) = mpsc::channel(4);
+                    let tts = Arc::new(RwLock::new(TtsEngine::Mock(MockTts::new().0)));
+                    let output = Arc::new(AudioOutput::null());
+                    let hot = Arc::new(std::sync::Mutex::new(HotSettings {
+                        language: "es".to_string(),
+                        wake_word: "seneschal".to_string(),
+                    }));
+                    let settings =
+                        Arc::new(SettingsService::new(config, tts, output, hot, hot_tx).unwrap());
+                    let management = ManagementService::new(Arc::clone(&settings)).unwrap();
+                    let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+                        "presentation_port": 9005,
+                        "presentation_host": "0.0.0.0"
+                    }))
+                    .unwrap();
+
+                    let prepared = management.prepare(patch).await.unwrap();
+                    assert_eq!(prepared.tier, SettingTier::Restart);
+                    assert!(prepared.restart_required);
+                    assert!(
+                        prepared
+                            .changes
+                            .iter()
+                            .any(|change| change.field == "presentation_port")
+                    );
+                    let error = management.apply(&prepared.id).await.unwrap_err();
+                    assert!(error.contains("no está aprobado"), "{error}");
+
+                    management.approve(&prepared.id).unwrap();
+                    let outcome = management.apply(&prepared.id).await.unwrap();
+                    assert!(outcome.restart_required);
+                    assert_eq!(settings.config().await.presentation_port, Some(9005));
+                    let persisted = std::fs::read_to_string(&path).unwrap();
+                    assert!(persisted.contains("presentation_port = 9005"));
+                    assert!(
+                        !serde_json::to_string(&settings.snapshot().await)
+                            .unwrap()
+                            .contains("0123456789abcdef0123456789abcdef")
+                    );
+
+                    management.rollback(&prepared.id).await.unwrap();
+                    assert_eq!(settings.config().await.presentation_port, None);
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                });
+            },
+        );
+    }
+
+    #[test]
     fn credentials_are_rejected_before_a_record_is_written() {
         with_temp_config(|path| {
             let runtime = runtime();

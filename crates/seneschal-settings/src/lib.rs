@@ -611,6 +611,27 @@ impl SettingsService {
                 );
             }
         }
+        if let Some(value) = patch.presentation_port {
+            consider("presentation_port", SettingTier::Restart);
+            if let Some(port) = value {
+                check(
+                    "presentation_port",
+                    validate_port(port, "Presentation Board port must be between 1 and 65535"),
+                );
+            }
+        }
+        if let Some(value) = &patch.presentation_host {
+            consider("presentation_host", SettingTier::Restart);
+            check(
+                "presentation_host",
+                if value.trim().parse::<std::net::IpAddr>().is_ok() {
+                    Ok(())
+                } else {
+                    Err("Presentation Board host must be an IP address such as 127.0.0.1 or 0.0.0.0"
+                        .to_string())
+                },
+            );
+        }
         if let Some(value) = patch.ws_port {
             consider("ws_port", SettingTier::Restart);
             if let Some(port) = value {
@@ -772,6 +793,12 @@ pub(crate) fn apply_patch_to_config(
     }
     if let Some(value) = patch.control_port {
         config.control_port = value;
+    }
+    if let Some(value) = patch.presentation_port {
+        config.presentation_port = value;
+    }
+    if let Some(value) = &patch.presentation_host {
+        config.presentation_host = value.trim().to_string();
     }
     if let Some(value) = patch.ws_port {
         config.ws_port = value;
@@ -961,6 +988,14 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
                 patch.audio_output_device.clone(),
             ),
             "control_port" => set_optional_u16(&mut document, "control_port", patch.control_port),
+            "presentation_port" => {
+                set_optional_u16(&mut document, "presentation_port", patch.presentation_port)
+            }
+            "presentation_host" => {
+                if let Some(value) = &patch.presentation_host {
+                    document["presentation_host"] = toml_edit::value(value.trim());
+                }
+            }
             "ws_port" => set_optional_u16(&mut document, "ws_port", patch.ws_port),
             _ => {}
         }
@@ -1362,6 +1397,74 @@ pub(crate) mod tests {
                     let errors = service.apply(&patch).await.unwrap_err();
                     assert!(errors.iter().any(|error| error.field == "llm_api_key"));
                     assert!(!path.exists());
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn presentation_settings_validate_persist_and_never_expose_token() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        temp_env::with_vars(
+            [
+                ("SENECHAL_CONFIG_FILE", Some(path_str.as_str())),
+                ("PRESENTATION_PORT", None),
+                ("PRESENTATION_HOST", None),
+                ("PRESENTATION_ACCESS_TOKEN", None),
+            ],
+            || {
+                runtime().block_on(async {
+                    let mut config = seneschal_common::config::Config::embedded_defaults();
+                    config.presentation_access_token = secret.to_string();
+                    let (service, _tts, _output, _hot, _rx) = service_with_config(&path, config);
+
+                    let invalid_host: SettingsPatch = serde_json::from_value(json!({
+                        "presentation_host": "not-an-ip"
+                    }))
+                    .unwrap();
+                    assert!(service.apply(&invalid_host).await.is_err());
+
+                    let invalid_port: SettingsPatch = serde_json::from_value(json!({
+                        "presentation_port": 0
+                    }))
+                    .unwrap();
+                    assert!(service.apply(&invalid_port).await.is_err());
+
+                    let patch: SettingsPatch = serde_json::from_value(json!({
+                        "presentation_port": 9005,
+                        "presentation_host": "0.0.0.0"
+                    }))
+                    .unwrap();
+                    let response = service.apply(&patch).await.unwrap();
+                    assert_eq!(response.tier, SettingTier::Restart);
+                    assert!(
+                        !serde_json::to_string(&response.snapshot)
+                            .unwrap()
+                            .contains(secret)
+                    );
+                    assert!(
+                        response
+                            .snapshot
+                            .fields
+                            .iter()
+                            .any(|field| field.key == "presentation_port")
+                    );
+                    assert!(
+                        !response
+                            .snapshot
+                            .fields
+                            .iter()
+                            .any(|field| field.key == "presentation_access_token")
+                    );
+                    let persisted = std::fs::read_to_string(&path).unwrap();
+                    assert!(persisted.contains("presentation_port = 9005"));
+                    assert!(persisted.contains("presentation_host = \"0.0.0.0\""));
+                    assert!(!persisted.contains(secret));
                 });
             },
         );

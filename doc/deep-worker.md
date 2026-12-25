@@ -184,7 +184,7 @@ deep_worker_url = "http://127.0.0.1:8006"
 deep_worker_model = "qwen3-dense"
 deep_worker_thinking = true
 deep_worker_thinking_mode = "external"
-deep_worker_max_tokens = 2048
+deep_worker_max_tokens = 8192
 deep_worker_temperature = 0.6
 deep_worker_max_iterations = 10
 deep_worker_timeout_ms = 300000
@@ -193,6 +193,24 @@ deep_worker_vision_enabled = false   # routes EYES to the worker endpoint; does 
 
 `DEEP_WORKER_URL` and `DEEP_WORKER_MODEL` are required when enabled;
 `DEEP_WORKER_THINKING_MODE` must be `external` or `inline`.
+
+## Presentation Board (issue #47)
+
+When `PRESENTATION_PORT` is configured, the binary creates one ephemeral
+`PresentationService` and the deep worker publishes into it:
+
+- every successful `TaskOutcome` automatically becomes a `text/plain` document
+  **before** Control truncates `AgentTaskCompleted` to 32 KiB;
+- a task that already used the concierge-only `present_content` tool keeps its
+  richest deliverable and does not receive the automatic text fallback;
+- failed, cancelled and timed-out tasks create no automatic document;
+- task correlation comes from the worker's task-local `TaskScope`, never from
+  an LLM-supplied `task_id`; another task cannot update it.
+
+The dedicated authenticated HTTP/SSE adapter and embedded viewer live in
+`seneschal-control` and never expose `/control/*`. The spoken announcement,
+voice history and barge-in behavior are unchanged. The store is in-memory and
+bounded; see [`design/47-presentation-board.md`](design/47-presentation-board.md).
 
 ## Zero-regression contracts
 
@@ -207,10 +225,23 @@ deep_worker_vision_enabled = false   # routes EYES to the worker endpoint; does 
 - The concierge history contains only the abbreviated delegation exchange,
   never worker internals or specialist tool calls.
 
+## Malformed tool arguments
+
+The worker validates each streamed tool call's arguments as JSON before it
+executes or replays them. If a generation is truncated (for example
+`finish_reason=length` while emitting a large `present_content` call), the
+incomplete call is discarded, never echoed back to the model server (which
+would reject the next request with `400 invalid tool arguments JSON`), and the
+worker receives a bounded corrective retry (at most two) asking for shorter
+valid arguments or a concise final answer. Valid sibling calls in the same
+parallel batch still execute. `DEEP_WORKER_MAX_TOKENS` defaults to `8192` to
+leave headroom for thinking + large tool arguments.
+
 ## Tests
 
 - Unit in `seneschal-worker`: task states/cancel/timeout, context rendering,
-  routing, foreground control, engine loop, thinking modes, delegate.
+  routing, foreground control, engine loop, thinking modes, delegate,
+  malformed/truncated tool-argument rejection and corrective retries.
 - Unit in `seneschal-extras`: catalogue add/replace/remove, awaitable
   delegation, relay diagnostics.
 - Context provider unit in `src/worker_context.rs`.

@@ -13,12 +13,25 @@ use seneschal_common::config::Config;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::tools::ToolRegistry;
 use seneschal_core::llm::{LlmProvider, RequestOptions, StreamToken};
+use seneschal_presentation::{DocumentOrigin, PresentationService};
 
 use crate::context::{
     ContextProviderSlot, TaskContextProvider, TaskContextSnapshot, render_system_context,
     render_task_message,
 };
 use crate::task::{CancelResult, TaskOutcome, TaskRegistry, TaskState, format_cancel_result};
+
+/// Maximum corrective retries after a model emits malformed tool JSON. The
+/// malformed call is never echoed to the server; retries are bounded so a
+/// model stuck on truncation fails cleanly.
+const MAX_MALFORMED_TOOL_RETRIES: usize = 2;
+
+fn malformed_tool_retry_prompt(tools: &[String]) -> String {
+    format!(
+        "La llamada anterior a {} no se ejecutó porque sus argumentos JSON estaban truncados o no eran válidos, y no se ha reenviado al servidor. Repite solo si sigue haciendo falta, con JSON válido y argumentos más breves; por ejemplo, para present_content resume el documento o publícalo en varias actualizaciones. Si ya tienes suficiente información, responde con la conclusión final hablada.",
+        tools.join(", ")
+    )
+}
 
 /// How the worker's thinking coexists with tool definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +149,9 @@ pub struct DeepWorkerEngine {
     /// Concurrency gate for external-origin tasks (Buzz). Voice delegations
     /// are never throttled by this limit.
     external_limit: Arc<Semaphore>,
+    /// Optional Presentation Board. When installed, successful tasks submit
+    /// their full text fallback unless they already published rich content.
+    presentation: Mutex<Option<Arc<PresentationService>>>,
 }
 
 impl DeepWorkerEngine {
@@ -159,6 +175,7 @@ impl DeepWorkerEngine {
             context_provider: Mutex::new(None),
             tasks: TaskRegistry::new(),
             external_limit: Arc::new(Semaphore::new(1)),
+            presentation: Mutex::new(None),
         });
         (engine, event_rx)
     }
@@ -188,6 +205,12 @@ impl DeepWorkerEngine {
         if target > current {
             self.external_limit.add_permits(target - current);
         }
+    }
+
+    /// Install the optional Presentation Board service. Called once during
+    /// startup before tasks are accepted.
+    pub fn set_presentation_service(&self, service: Arc<PresentationService>) {
+        *self.presentation.lock().unwrap() = Some(service);
     }
 
     /// Number of tasks that can still produce work.
@@ -276,27 +299,37 @@ impl DeepWorkerEngine {
                     });
                     return;
                 };
-                engine
-                    .run_task(
-                        spawned_task_id,
-                        task_prompt,
-                        task_label,
-                        announcement_prefix,
-                        cancel,
-                    )
-                    .await;
+                let scope_label = task_label.clone();
+                let scope_id = spawned_task_id.clone();
+                crate::task_context::scope_task(scope_id, scope_label, async move {
+                    engine
+                        .run_task(
+                            spawned_task_id,
+                            task_prompt,
+                            task_label,
+                            announcement_prefix,
+                            cancel,
+                        )
+                        .await;
+                })
+                .await;
             });
         } else {
+            let scope_label = task_label.clone();
+            let scope_id = spawned_task_id.clone();
             tokio::spawn(async move {
-                engine
-                    .run_task(
-                        spawned_task_id,
-                        task_prompt,
-                        task_label,
-                        announcement_prefix,
-                        cancel,
-                    )
-                    .await;
+                crate::task_context::scope_task(scope_id, scope_label, async move {
+                    engine
+                        .run_task(
+                            spawned_task_id,
+                            task_prompt,
+                            task_label,
+                            announcement_prefix,
+                            cancel,
+                        )
+                        .await;
+                })
+                .await;
             });
         }
         task_id
@@ -395,6 +428,29 @@ impl DeepWorkerEngine {
             "task complete (id={task_id}, state={terminal_state:?}, {} chars)",
             outcome.text.len()
         );
+        // Presentation Board: a successful task publishes its complete text
+        // result here, before Control's 32 KiB event truncation. A task that
+        // already published rich content keeps that deliverable instead.
+        if terminal_state == TaskState::Completed {
+            let service = self.presentation.lock().unwrap().clone();
+            if let Some(service) = service {
+                let origin = if announcement_prefix.is_some() {
+                    DocumentOrigin::ExternalTask
+                } else {
+                    DocumentOrigin::DeepWorker
+                };
+                if service
+                    .publish_auto_result(&task_id, &task_label, origin, &outcome.text)
+                    .is_some()
+                {
+                    info!(
+                        target: "presentation",
+                        task_id = %task_id,
+                        "automatic result published to Presentation Board"
+                    );
+                }
+            }
+        }
         // A completed external task carries its deterministic source envelope
         // so the spoken result identifies the Buzz channel and author. Errors
         // and timeouts keep their machine-readable prefixes so the pipeline's
@@ -473,6 +529,7 @@ impl DeepWorkerEngine {
 
         let tool_defs = self.tools.lock().unwrap().tool_definitions();
         let max = self.params.max_iterations;
+        let mut malformed_retries = 0usize;
 
         for iter in 0..max {
             if cancel.is_cancelled() {
@@ -542,12 +599,77 @@ impl DeepWorkerEngine {
                 continue;
             }
 
+            // A truncated generation (for example finish_reason=length while
+            // writing a large present_content document) can leave a tool call
+            // with incomplete JSON. Never execute it, and — critically — never
+            // echo those malformed arguments back to strict servers: they
+            // reject the whole next request with `400 invalid tool arguments
+            // JSON`. Keep only valid calls and ask the model to retry.
+            let mut valid_calls: Vec<(String, String)> = Vec::new();
+            let mut invalid_names: Vec<String> = Vec::new();
+            for (name, args) in tool_calls {
+                let normalized = if args.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    args
+                };
+                if serde_json::from_str::<serde_json::Value>(&normalized).is_ok() {
+                    valid_calls.push((name, normalized));
+                } else {
+                    invalid_names.push(name);
+                }
+            }
+            let corrective = !invalid_names.is_empty();
+            if corrective {
+                malformed_retries += 1;
+                warn!(
+                    target: "deep_worker",
+                    task_id = %task_id,
+                    tools = %invalid_names.join(", "),
+                    retry = malformed_retries,
+                    "discarding truncated or invalid tool arguments before replay"
+                );
+                if malformed_retries > MAX_MALFORMED_TOOL_RETRIES {
+                    return TaskOutcome::failed(format!(
+                        "Deep worker error: el modelo devolvió argumentos JSON truncados o inválidos para {} en {} intento(s); las llamadas no se ejecutaron ni se reenviaron.",
+                        invalid_names.join(", "),
+                        malformed_retries
+                    ));
+                }
+                if iter + 1 >= max {
+                    return TaskOutcome::failed(format!(
+                        "Deep worker error: argumentos JSON truncados o inválidos para {} sin iteraciones disponibles para reintentar.",
+                        invalid_names.join(", ")
+                    ));
+                }
+            }
+
+            if valid_calls.is_empty() && corrective {
+                let assistant_note = if llm_text.trim().is_empty() {
+                    format!(
+                        "[La llamada a {} no se ejecutó porque sus argumentos estaban truncados o no eran JSON válido.]",
+                        invalid_names.join(", ")
+                    )
+                } else {
+                    llm_text.trim().to_string()
+                };
+                messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": assistant_note,
+                }));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": malformed_tool_retry_prompt(&invalid_names),
+                }));
+                continue;
+            }
+
             let mut tool_results: Vec<String> = Vec::new();
 
-            // Execute every requested call sequentially (shared tool pool),
-            // then echo one assistant message with the full call list plus
-            // one tool result per call.
-            for (name, args) in &tool_calls {
+            // Execute every valid call sequentially (shared tool pool), then
+            // echo one assistant message with only those calls plus one tool
+            // result per executed call.
+            for (name, args) in &valid_calls {
                 self.emit(WorkerEvent::ToolCall {
                     task_id: task_id.to_string(),
                     tool_name: name.clone(),
@@ -598,7 +720,7 @@ impl DeepWorkerEngine {
                 "role": "assistant",
                 "content": content_value,
             });
-            let echoed: Vec<serde_json::Value> = tool_calls
+            let echoed: Vec<serde_json::Value> = valid_calls
                 .iter()
                 .enumerate()
                 .map(|(ci, (name, args))| {
@@ -616,6 +738,12 @@ impl DeepWorkerEngine {
                     "role": "tool",
                     "tool_call_id": format!("dw_{}_{}_{}", &task_id[..8.min(task_id.len())], iter, ci),
                     "content": result
+                }));
+            }
+            if corrective {
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": malformed_tool_retry_prompt(&invalid_names),
                 }));
             }
         }
@@ -1204,5 +1332,236 @@ mod tests {
             "second external task must wait for the single permit"
         );
         engine.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn successful_task_publishes_full_auto_text_to_presentation() {
+        let mock = MockProvider::new(vec![MockResponse::text("resultado completo")]);
+        let (engine, mut rx, _) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 2),
+        );
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        engine.set_presentation_service(Arc::clone(&service));
+        let task_id = engine.spawn_task("analiza el proyecto".to_string());
+
+        let (_, result, correlation) = next_result(&mut rx).await;
+        assert_eq!(result, "resultado completo");
+        assert_eq!(correlation, task_id);
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.documents.len(), 1);
+        let doc = service.get_document(&snapshot.documents[0].id).unwrap();
+        assert_eq!(doc.task_id, task_id);
+        assert_eq!(
+            doc.origin,
+            seneschal_presentation::DocumentOrigin::DeepWorker
+        );
+        assert_eq!(
+            doc.content,
+            seneschal_presentation::DocumentContent::Text("resultado completo".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn presentation_auto_text_is_not_truncated_at_32k() {
+        let body = "resultado ".repeat(5_000);
+        let mock = MockProvider::new(vec![MockResponse::text(body.clone())]);
+        let (engine, mut rx, _) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 2),
+        );
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        engine.set_presentation_service(Arc::clone(&service));
+        engine.spawn_task("informe grande".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert!(result.len() > 32 * 1024);
+        let doc = service.snapshot();
+        let stored = service.get_document(&doc.documents[0].id).unwrap();
+        assert_eq!(stored.byte_len(), body.trim().len());
+    }
+
+    #[tokio::test]
+    async fn explicit_presentation_survives_without_text_overwrite() {
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        let args = serde_json::json!({
+            "title": "Informe rico",
+            "type": "markdown",
+            "text": "# Sección\n\n- dato"
+        })
+        .to_string();
+        let mock = MockProvider::new(vec![
+            MockResponse::ToolCall {
+                name: "present_content".to_string(),
+                args,
+            },
+            MockResponse::text("Resumen hablado"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(crate::PresentContentTool::new(Arc::clone(&service)));
+        let (engine, mut rx, _) = build(mock, registry, params(false, ThinkingMode::External, 4));
+        engine.set_presentation_service(Arc::clone(&service));
+        let task_id = engine.spawn_task("prepara el informe".to_string());
+
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "Resumen hablado");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.documents.len(), 1);
+        assert_eq!(snapshot.documents[0].title, "Informe rico");
+        assert_eq!(
+            snapshot.documents[0].kind,
+            seneschal_presentation::ContentKind::Markdown
+        );
+        let doc = service.get_document(&snapshot.documents[0].id).unwrap();
+        assert_eq!(doc.task_id, task_id);
+        assert_eq!(
+            doc.origin,
+            seneschal_presentation::DocumentOrigin::Concierge
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_or_timed_out_tasks_do_not_publish_auto_documents() {
+        let mock = MockProvider::new(vec![MockResponse::Hang]);
+        let mut p = params(false, ThinkingMode::External, 2);
+        p.timeout = Duration::from_millis(80);
+        let (engine, mut rx, _) = build(mock, ToolRegistry::new(), p);
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        engine.set_presentation_service(Arc::clone(&service));
+        engine.spawn_task("tarea lenta".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert!(result.starts_with("Deep worker timeout"));
+        assert_eq!(service.document_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_are_not_replayed_and_trigger_a_corrective_retry() {
+        let mock = MockProvider::new(vec![
+            MockResponse::ToolCall {
+                name: "present_content".to_string(),
+                // Exactly the failure mode from the log: truncated mid-string.
+                args: r##"{"document_id":"doc_1","type":"markdown","text":"# guía truncada"##
+                    .to_string(),
+            },
+            MockResponse::text("No pude publicar el documento completo; resumen final."),
+        ]);
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        let mut registry = ToolRegistry::new();
+        registry.register(crate::PresentContentTool::new(Arc::clone(&service)));
+        let (engine, mut rx, provider) =
+            build(mock, registry, params(false, ThinkingMode::External, 4));
+        engine.set_presentation_service(Arc::clone(&service));
+
+        engine.spawn_task("publica una guía".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(
+            result,
+            "No pude publicar el documento completo; resumen final."
+        );
+        // The malformed present_content call never ran; only the automatic
+        // text fallback for the completed task is published.
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.documents.len(), 1);
+        assert_eq!(
+            snapshot.documents[0].origin,
+            seneschal_presentation::DocumentOrigin::DeepWorker
+        );
+
+        let messages = provider.last_messages.lock().unwrap().clone();
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.get("tool_calls").is_none()),
+            "malformed tool_calls must never be replayed: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("argumentos JSON estaban truncados")
+            }),
+            "corrective prompt missing: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_parallel_tool_calls_still_run_when_a_sibling_is_malformed() {
+        let mock = MockProvider::new(vec![
+            MockResponse::ToolCalls(vec![
+                ("noop".to_string(), "{}".to_string()),
+                (
+                    "present_content".to_string(),
+                    r##"{"type":"markdown","text":"cortado"##.to_string(),
+                ),
+            ]),
+            MockResponse::text("final tras corregir"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(NoopTool);
+        let (engine, mut rx, provider) =
+            build(mock, registry, params(false, ThinkingMode::External, 4));
+
+        engine.spawn_task("llamadas mixtas".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "final tras corregir");
+
+        let messages = provider.last_messages.lock().unwrap().clone();
+        let assistant = messages
+            .iter()
+            .find(|message| message.get("tool_calls").is_some())
+            .expect("valid sibling call is still echoed");
+        let calls = assistant["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "noop");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+        assert!(
+            messages.iter().any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("noop result")
+            }),
+            "valid tool must execute: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("present_content")
+            }),
+            "corrective prompt must name the dropped tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_malformed_tool_arguments_fail_cleanly_with_bounded_retries() {
+        let malformed = || MockResponse::ToolCall {
+            name: "present_content".to_string(),
+            args: r##"{"type":"markdown","text":"sin cerrar"##.to_string(),
+        };
+        let mock = MockProvider::new(vec![malformed(), malformed(), malformed()]);
+        let (engine, mut rx, provider) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 6),
+        );
+        engine.spawn_task("insiste con json roto".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert!(result.starts_with("Deep worker error:"), "{result}");
+        assert!(
+            result.contains("argumentos JSON truncados o inválidos"),
+            "{result}"
+        );
+        assert_eq!(
+            provider.calls.lock().unwrap().len(),
+            3,
+            "engine must stop after the bounded correction retries"
+        );
     }
 }

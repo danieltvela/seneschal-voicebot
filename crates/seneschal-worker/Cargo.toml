@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 seneschal-common = { path = "../seneschal-common" }
 seneschal-core = { path = "../seneschal-core" }
+seneschal-presentation = { path = "../seneschal-presentation" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 async-trait = "0.1"

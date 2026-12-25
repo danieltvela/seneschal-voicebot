@@ -108,7 +108,8 @@ Ready for daily use by non-developers.
 - [ ] **Plugin marketplace** — discoverable plugin registry, install via CLI, manifest signing
 - [ ] **MCP best practices guide** — documentation for MCP server authors targeting Seneschal
 - [ ] **Agent SDK** — Rust/Python libraries for building ACP-compatible agents
-- [ ] **Web dashboard** — browser-based control panel with conversation history, settings, plugin management
+- [x] **Presentation Board** — authenticated read-only `/presentation/` browser surface for deep-worker results and rich concierge content, with SSE updates, isolated previews and bounded ephemeral storage (issue #47; see [`doc/design/47-presentation-board.md`](doc/design/47-presentation-board.md))
+- [ ] **Web dashboard** — broader administrative browser control panel with conversation history, settings and plugin management (distinct from the read-only Presentation Board)
 
 ### M2.2: Multi-Platform
 - [ ] **Linux support** — full pipeline on Linux: Kokoro TTS, whisper-cpp-plus STT, PulseAudio/ALSA capture
