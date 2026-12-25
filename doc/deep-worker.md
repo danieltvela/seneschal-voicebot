@@ -204,6 +204,8 @@ When `PRESENTATION_PORT` is configured, the binary creates one ephemeral
 - a task that already used the concierge-only `present_content` tool keeps its
   richest deliverable and does not receive the automatic text fallback;
 - failed, cancelled and timed-out tasks create no automatic document;
+- tool calls leaked as plain text/XML in the final answer are rejected and
+  retried (or fail cleanly) rather than shown on the board or announced;
 - task correlation comes from the worker's task-local `TaskScope`, never from
   an LLM-supplied `task_id`; another task cannot update it.
 
@@ -227,6 +229,15 @@ bounded; see [`design/47-presentation-board.md`](design/47-presentation-board.md
 
 ## Malformed tool arguments
 
+The worker also detects tool-call syntax leaked into `content` as plain text
+(for example `<tool_calls><invoke name="quick_search">…`). This happens when a
+backend stops parsing tool syntax because tools were stripped for the forced
+final iteration. Such pseudo-calls are never executed, announced or published
+to the Presentation Board; the worker asks for either structured tool calls or
+a plain final answer, with at most two corrective retries. If the model keeps
+returning XML, the task fails cleanly with a `Deep worker error:` result and no
+automatic board document.
+
 The worker validates each streamed tool call's arguments as JSON before it
 executes or replays them. If a generation is truncated (for example
 `finish_reason=length` while emitting a large `present_content` call), the
@@ -241,7 +252,9 @@ leave headroom for thinking + large tool arguments.
 
 - Unit in `seneschal-worker`: task states/cancel/timeout, context rendering,
   routing, foreground control, engine loop, thinking modes, delegate,
-  malformed/truncated tool-argument rejection and corrective retries.
+  malformed/truncated tool-argument rejection and corrective retries, plus
+  detection of textual/XML tool calls leaked into final content (never
+  executed or published).
 - Unit in `seneschal-extras`: catalogue add/replace/remove, awaitable
   delegation, relay diagnostics.
 - Context provider unit in `src/worker_context.rs`.

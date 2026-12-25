@@ -21,16 +21,43 @@ use crate::context::{
 };
 use crate::task::{CancelResult, TaskOutcome, TaskRegistry, TaskState, format_cancel_result};
 
-/// Maximum corrective retries after a model emits malformed tool JSON. The
-/// malformed call is never echoed to the server; retries are bounded so a
-/// model stuck on truncation fails cleanly.
+/// Maximum corrective retries after a model emits malformed tool JSON or
+/// textual/XML pseudo-tool-calls instead of a final answer. Retries are
+/// bounded so a model stuck in that mode fails cleanly.
 const MAX_MALFORMED_TOOL_RETRIES: usize = 2;
+const MAX_TEXTUAL_TOOL_CALL_RETRIES: usize = 2;
 
 fn malformed_tool_retry_prompt(tools: &[String]) -> String {
     format!(
         "La llamada anterior a {} no se ejecutó porque sus argumentos JSON estaban truncados o no eran válidos, y no se ha reenviado al servidor. Repite solo si sigue haciendo falta, con JSON válido y argumentos más breves; por ejemplo, para present_content resume el documento o publícalo en varias actualizaciones. Si ya tienes suficiente información, responde con la conclusión final hablada.",
         tools.join(", ")
     )
+}
+
+/// Detect model tool-call syntax leaked into `content` instead of structured
+/// `tool_calls`. Some backends stop parsing tool syntax when tools are stripped
+/// for the forced final iteration, returning XML such as
+/// `<tool_calls><invoke name="quick_search">...</tool_calls>` as plain text.
+fn looks_like_textual_tool_call(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim_start();
+    trimmed.starts_with("<tool_calls")
+        || trimmed.starts_with("<tool_call")
+        || trimmed.starts_with("<|tool_call")
+        || trimmed.starts_with("<function_call")
+        || trimmed.starts_with("<function=")
+        || trimmed.starts_with("<invoke name=")
+        || (lower.contains("<tool_calls") && lower.contains("<invoke"))
+        || (lower.contains("<tool_call>") && lower.contains("<parameter"))
+        || lower.contains("<|tool_call|>")
+}
+
+fn textual_tool_call_retry_prompt(tools_available: bool) -> &'static str {
+    if tools_available {
+        "La respuesta anterior escribió una llamada a herramienta como texto/XML en content en lugar de emitir tool_calls estructurados y no se ejecutó. Si necesitas una herramienta, emite tool_calls estructurados válidos; si ya tienes suficiente información, responde ahora con la conclusión final en texto plano, sin XML."
+    } else {
+        "La respuesta anterior escribió una llamada a herramienta como texto/XML, pero ya no puedes usar herramientas en esta tarea. Responde ahora con la conclusión final en texto plano, sin XML ni llamadas a herramientas, usando los resultados ya obtenidos."
+    }
 }
 
 /// How the worker's thinking coexists with tool definitions.
@@ -530,8 +557,14 @@ impl DeepWorkerEngine {
         let tool_defs = self.tools.lock().unwrap().tool_definitions();
         let max = self.params.max_iterations;
         let mut malformed_retries = 0usize;
+        let mut textual_tool_call_retries = 0usize;
+        let mut extra_final_attempts = 0usize;
+        let mut iter = 0usize;
 
-        for iter in 0..max {
+        while iter < max || extra_final_attempts > 0 {
+            if iter >= max {
+                extra_final_attempts -= 1;
+            }
             if cancel.is_cancelled() {
                 return TaskOutcome::cancelled();
             }
@@ -592,10 +625,47 @@ impl DeepWorkerEngine {
             if tool_calls.is_empty() {
                 let text = llm_text.trim().to_string();
                 if !text.is_empty() {
+                    if looks_like_textual_tool_call(&text) {
+                        textual_tool_call_retries += 1;
+                        let tools_available = !tools_this.is_empty();
+                        warn!(
+                            target: "deep_worker",
+                            task_id = %task_id,
+                            retry = textual_tool_call_retries,
+                            tools_available,
+                            chars = text.len(),
+                            "discarding textual/XML pseudo-tool-call returned as content"
+                        );
+                        if textual_tool_call_retries > MAX_TEXTUAL_TOOL_CALL_RETRIES {
+                            return TaskOutcome::failed(format!(
+                                "Deep worker error: el modelo devolvió una llamada a herramienta como texto/XML en {} ocasión(es) en lugar de una respuesta final; no se ejecutó ni se publicó.",
+                                textual_tool_call_retries
+                            ));
+                        }
+                        if !tools_available {
+                            extra_final_attempts += 1;
+                        }
+                        messages.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": "[Se detectó una llamada a herramienta como texto XML en la respuesta; no se ejecutó.]",
+                        }));
+                        messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": textual_tool_call_retry_prompt(tools_available),
+                        }));
+                        iter += 1;
+                        continue;
+                    }
                     return TaskOutcome::completed(text);
                 }
                 // Empty answer without a tool call: keep looping (the model
                 // returned nothing); the forced final iteration exits below.
+                if iter + 1 >= max {
+                    return TaskOutcome::failed(format!(
+                        "Deep worker error: el bucle terminó sin respuesta final tras {max} iteraciones."
+                    ));
+                }
+                iter += 1;
                 continue;
             }
 
@@ -661,6 +731,7 @@ impl DeepWorkerEngine {
                     "role": "user",
                     "content": malformed_tool_retry_prompt(&invalid_names),
                 }));
+                iter += 1;
                 continue;
             }
 
@@ -746,6 +817,7 @@ impl DeepWorkerEngine {
                     "content": malformed_tool_retry_prompt(&invalid_names),
                 }));
             }
+            iter += 1;
         }
 
         TaskOutcome::failed(format!(
@@ -1536,6 +1608,131 @@ mod tests {
                         .contains("present_content")
             }),
             "corrective prompt must name the dropped tool"
+        );
+    }
+
+    #[test]
+    fn detects_textual_xml_tool_calls_without_flagging_normal_answers() {
+        assert!(looks_like_textual_tool_call(
+            "<tool_calls>\n<invoke name=\"quick_search\">\n<parameter name=\"query\">x</parameter>\n</invoke>\n</tool_calls>"
+        ));
+        assert!(looks_like_textual_tool_call(
+            "<tool_call>{\"name\":\"quick_search\"}</tool_call>"
+        ));
+        assert!(looks_like_textual_tool_call(
+            "Voy a buscar.\n<tool_calls><invoke name=\"read_file\">"
+        ));
+        assert!(!looks_like_textual_tool_call(
+            "La guía de Primeros Auxilios sube de 1 a 300 con vendas de lino."
+        ));
+        assert!(!looks_like_textual_tool_call(
+            "El formato XML usa la etiqueta `<tool_calls>` para envolver llamadas."
+        ));
+    }
+
+    #[tokio::test]
+    async fn textual_tool_call_on_final_iteration_retries_and_publishes_clean_final() {
+        let mock = MockProvider::new(vec![
+            MockResponse::ToolCall {
+                name: "noop".to_string(),
+                args: "{}".to_string(),
+            },
+            MockResponse::text(
+                "<tool_calls>\n<invoke name=\"quick_search\">\n<parameter name=\"max_results\">6</parameter>\n<parameter name=\"query\">más datos</parameter>\n</invoke>\n</tool_calls>",
+            ),
+            MockResponse::text("Conclusión final limpia con lo investigado."),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(NoopTool);
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        let (engine, mut rx, provider) =
+            build(mock, registry, params(false, ThinkingMode::External, 2));
+        engine.set_presentation_service(Arc::clone(&service));
+
+        engine.spawn_task("investiga el tema".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "Conclusión final limpia con lo investigado.");
+        assert_eq!(provider.calls.lock().unwrap().len(), 3);
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.documents.len(), 1);
+        let doc = service.get_document(&snapshot.documents[0].id).unwrap();
+        assert_eq!(
+            doc.content,
+            seneschal_presentation::DocumentContent::Text(
+                "Conclusión final limpia con lo investigado.".into()
+            )
+        );
+        let rendered_doc = format!("{:?}", doc.content);
+        assert!(
+            !rendered_doc.contains("<tool_calls") && !rendered_doc.contains("<invoke"),
+            "raw pseudo-tool-call must never reach the board: {rendered_doc}"
+        );
+
+        let messages = provider.last_messages.lock().unwrap().clone();
+        assert!(messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ya no puedes usar herramientas")
+        }));
+    }
+
+    #[tokio::test]
+    async fn textual_tool_call_with_tools_available_asks_for_structured_calls() {
+        let mock = MockProvider::new(vec![
+            MockResponse::text(
+                "<tool_calls><invoke name=\"quick_search\"><parameter name=\"query\">x</parameter></invoke></tool_calls>",
+            ),
+            MockResponse::text("Respuesta final válida."),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(NoopTool);
+        let (engine, mut rx, provider) =
+            build(mock, registry, params(false, ThinkingMode::External, 2));
+
+        engine.spawn_task("busca algo".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert_eq!(result, "Respuesta final válida.");
+        let messages = provider.last_messages.lock().unwrap().clone();
+        assert!(
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("tool_calls estructurados")
+            }),
+            "messages: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_textual_tool_call_fails_without_publishing_pseudo_call() {
+        let leak = || {
+            MockResponse::text(
+                "<tool_calls>\n<invoke name=\"quick_search\">\n<parameter name=\"query\">x</parameter>\n</invoke>\n</tool_calls>",
+            )
+        };
+        let mock = MockProvider::new(vec![leak(), leak(), leak()]);
+        let service = Arc::new(seneschal_presentation::PresentationService::default());
+        let (engine, mut rx, provider) = build(
+            mock,
+            ToolRegistry::new(),
+            params(false, ThinkingMode::External, 1),
+        );
+        engine.set_presentation_service(Arc::clone(&service));
+
+        engine.spawn_task("tarea con xml pegado".to_string());
+        let (_, result, _) = next_result(&mut rx).await;
+        assert!(result.starts_with("Deep worker error:"), "{result}");
+        assert!(result.contains("como texto/XML"), "{result}");
+        assert_eq!(provider.calls.lock().unwrap().len(), 3);
+        assert_eq!(
+            service.document_count(),
+            0,
+            "failed leaked tool call must not publish an automatic board document"
         );
     }
 

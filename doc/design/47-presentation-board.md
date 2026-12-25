@@ -50,9 +50,12 @@ The board is intentionally narrower than the administrative web dashboard in
    Tokio task-local `TaskScope` installed by the worker; an LLM-supplied
    `task_id` is ignored and a task cannot update another task's document.
    Successful task outcomes publish a full-text fallback unless the task
-   already published rich content. Failed, cancelled and timed-out tasks do not
-   publish automatic documents. The spoken result and voice history are
-   unchanged.
+   already published rich content. Tool calls emitted as plain text/XML (for
+   example after tools are stripped for the forced final iteration) are never
+   executed, published or forwarded as a result; the worker retries with a
+   corrective prompt and otherwise fails cleanly. Failed, cancelled and
+   timed-out tasks do not publish automatic documents. The spoken result and
+   voice history are unchanged.
 
 5. **Untrusted content never executes in the board origin.**
    - Plain text is HTML-escaped.
