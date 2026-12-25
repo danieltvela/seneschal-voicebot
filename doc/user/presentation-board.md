@@ -23,12 +23,21 @@ entregables más ricos antes de terminar la tarea:
   `type="file"` y una ruta relativa;
 - medios en una URL HTTP(S) pública directa mediante `type="remote_file"`:
   Rust los descarga y publica sin delegar en OpenCode/Hermes ni pasar base64
-  por el chat.
+  por el chat;
+- diagramas Mermaid mediante `type="mermaid"` y `source` con el código: Rust
+  los renderiza y guarda el código fuente para futuras ediciones.
 
 Para una URL directa a una imagen, audio, vídeo o PDF, el conserje usa
 `present_content type="remote_file"`. La descarga solo admite HTTP(S) público
 (bloquea localhost, rangos privados y redirecciones peligrosas), respeta el
 límite de tamaño del tablero y toma el MIME del servidor.
+
+Para diagramas Mermaid, el conserje usa `present_content type="mermaid"` con el
+código en `source`. El tablero guarda ese código junto al documento, de modo
+que una petición posterior de cambios puede listar los documentos
+(`action="list"`), leer el código guardado (`action="read"`), modificarlo y
+republicar con el mismo `document_id` sin depender de archivos temporales ni de
+OpenCode.
 
 Para imágenes, audio, vídeo o PDF ya descargados o generados por un
 especialista, el conserje usa la zona de archivos de la tarea
@@ -40,8 +49,10 @@ Esto elimina la cadena de compresión para encajar la imagen en el límite de
 lectura y en el presupuesto de salida del modelo.
 
 Si una misma tarea publica contenido explícito, el texto final no lo
-sobreescribe. Los errores, cancelaciones y tiempos agotados no generan
-documentos automáticos.
+sobreescribe. Los documentos explícitos pueden actualizarse desde tareas
+posteriores con `document_id`: el conserje consulta la lista y la fuente guardada
+y publica una nueva versión del mismo documento. Los errores, cancelaciones y
+tiempos agotados no generan documentos automáticos.
 
 ## Acceso desde el navegador
 

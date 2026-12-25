@@ -48,7 +48,16 @@ The board is intentionally narrower than the administrative web dashboard in
    managed binary blob with declared MIME type. Exactly one content source is
    accepted. The concierge-only `present_content` tool publishes through a
    Tokio task-local `TaskScope` installed by the worker; an LLM-supplied
-   `task_id` is ignored and a task cannot update another task's document.
+   `task_id` is ignored. Automatic result fallbacks stay owned by the task that
+   produced them; explicit concierge documents (`origin=concierge`) are
+   user-facing artifacts that a later follow-up task may list/read and update
+   by `document_id`, incrementing version/revision. A document can carry a
+   bounded textual `source` (Mermaid code, original HTML, attribution/recipe)
+   saved with its metadata: `present_content action="list"` returns ids/titles/
+   source availability, `action="read"` returns content metadata plus source,
+   and `publish` with `document_id` updates it (omitting `source` preserves the
+   old one; empty string clears it). This makes edits independent of staging
+   files, which are task-ephemeral.
    Successful task outcomes publish a full-text fallback unless the task
    already published rich content. Tool calls emitted as plain text (XML or
    DeepSeek DSML, including multiple calls in one leaked block) with tools
@@ -91,7 +100,13 @@ The board is intentionally narrower than the administrative web dashboard in
      validated IPv4-preferred address, caps the body at `max_blob_bytes` (16
      MiB), and uses the server's Content-Type (falling back to the URL
      extension). The existing `type="url"` remains an external link card and
-     is never fetched. This removes the old image compression chain
+     is never fetched.
+   - Native Mermaid publication uses `present_content type="mermaid"` with
+     `source` (Mermaid code): Rust base64url-encodes it, downloads the PNG
+     from mermaid.ink using the same bounded/Ssrf-safe downloader, publishes
+     the blob and stores the Mermaid source in the document for later edits.
+     No OpenCode or manual base64 is needed; a follow-up task can `read` the
+     source, change it and republish with the same `document_id`. This removes the old image compression chain
      (`read_file` 16 KiB cap + 33 % base64 expansion + model output budget).
 
 6. **Ephemeral bounded storage.**

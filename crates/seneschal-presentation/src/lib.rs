@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_URL_BYTES: usize = 2048;
+/// Optional textual source/recipe kept with a document so a later task can
+/// reopen and edit it without relying on ephemeral staging files.
+pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresentationLimits {
@@ -122,10 +125,15 @@ impl ContentInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishRequest {
-    /// Existing document owned by the current task to update. `None` creates.
+    /// Existing document to update. Explicit concierge documents may be
+    /// updated by a later task; automatic results stay task-owned.
     pub document_id: Option<String>,
     /// Optional title. A new document inherits the task label when omitted.
     pub title: Option<String>,
+    /// Optional textual source (Mermaid code, original HTML/attribution…)
+    /// kept with the document for later `read`/edit operations. On update
+    /// `None` preserves the existing source; `Some("")` clears it.
+    pub source: Option<String>,
     pub content: ContentInput,
 }
 
@@ -134,6 +142,7 @@ impl PublishRequest {
         Self {
             document_id: None,
             title: None,
+            source: None,
             content,
         }
     }
@@ -147,6 +156,11 @@ impl PublishRequest {
         self.document_id = Some(id.into());
         self
     }
+
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
 }
 
 /// Request to publish a file already staged by this task's filesystem helper.
@@ -155,6 +169,7 @@ impl PublishRequest {
 pub struct StagedFileRequest {
     pub document_id: Option<String>,
     pub title: Option<String>,
+    pub source: Option<String>,
     pub path: String,
 }
 
@@ -163,6 +178,7 @@ impl StagedFileRequest {
         Self {
             document_id: None,
             title: None,
+            source: None,
             path: path.into(),
         }
     }
@@ -174,6 +190,11 @@ impl StagedFileRequest {
 
     pub fn document_id(mut self, id: impl Into<String>) -> Self {
         self.document_id = Some(id.into());
+        self
+    }
+
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
         self
     }
 }
@@ -233,6 +254,9 @@ pub struct DocumentMetadata {
     pub kind: ContentKind,
     pub mime_type: String,
     pub byte_len: usize,
+    /// Whether an editable textual source/recipe is stored with the document.
+    pub has_source: bool,
+    pub source_bytes: usize,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -244,10 +268,15 @@ pub struct Document {
     pub revision: u64,
     pub task_id: String,
     pub task_label: String,
+    /// Most recent task that published or updated this document. Used so a
+    /// follow-up task that edits an existing document is still recognized as
+    /// having produced explicit content (no duplicate automatic fallback).
+    pub last_task_id: String,
     pub origin: DocumentOrigin,
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+    pub source: Option<String>,
     pub content: DocumentContent,
 }
 
@@ -264,6 +293,8 @@ impl Document {
             kind: self.content.kind(),
             mime_type: self.content.mime_type().to_string(),
             byte_len: self.content.byte_len(),
+            has_source: self.source.is_some(),
+            source_bytes: self.source.as_ref().map_or(0, String::len),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
         }
@@ -271,6 +302,18 @@ impl Document {
 
     pub fn byte_len(&self) -> usize {
         self.content.byte_len()
+    }
+
+    /// Total bytes charged against the board's memory budget.
+    pub fn memory_bytes(&self) -> usize {
+        self.byte_len() + self.source.as_ref().map_or(0, String::len)
+    }
+
+    /// Explicit concierge documents are user-facing artifacts that a later
+    /// follow-up task may edit by id. Automatic result fallbacks stay owned by
+    /// the task that produced them.
+    pub fn editable_by_any_task(&self) -> bool {
+        self.origin == DocumentOrigin::Concierge
     }
 }
 
@@ -479,6 +522,9 @@ impl PresentationService {
         if let Some(document_id) = request.document_id {
             publish_request = publish_request.document_id(document_id);
         }
+        if let Some(source) = request.source {
+            publish_request = publish_request.source(source);
+        }
         let document = self.publish_for_task(task_id, task_label, origin, publish_request)?;
         let _ = std::fs::remove_file(&canonical);
         Ok(document)
@@ -573,7 +619,7 @@ impl PresentationService {
             .unwrap()
             .documents
             .iter()
-            .any(|doc| doc.task_id == task_id)
+            .any(|doc| doc.task_id == task_id || doc.last_task_id == task_id)
     }
 
     /// Create or update a document owned by `task_id`.
@@ -593,6 +639,7 @@ impl PresentationService {
         let task_label = normalize_task_label(task_label);
         let content = self.validate_content(task_id, request.content)?;
         let requested_title = request.title.as_deref().map(normalize_title).transpose()?;
+        let source_update = validate_source(request.source)?;
         let now = chrono::Utc::now().to_rfc3339();
 
         let mut state = self.state.write().unwrap();
@@ -607,13 +654,19 @@ impl PresentationService {
                     PublishError::NotFound(format!("document '{document_id}' not found"))
                 })?;
             let existing = &state.documents[index];
-            if existing.task_id != task_id {
+            if existing.task_id != task_id && !existing.editable_by_any_task() {
                 return Err(PublishError::Forbidden(
-                    "a task may only update documents it owns".to_string(),
+                    "only the originating task or a later concierge call may update a non-editable result"
+                        .to_string(),
                 ));
             }
-            let old_len = existing.byte_len();
-            let new_len = content.byte_len();
+            let old_len = existing.memory_bytes();
+            let new_source_len = match &source_update {
+                Some(Some(source)) => source.len(),
+                Some(None) => 0,
+                None => existing.source.as_ref().map_or(0, String::len),
+            };
+            let new_len = content.byte_len() + new_source_len;
             let projected_total = state.total_bytes - old_len + new_len;
             if new_len > self.limits.max_total_bytes {
                 return Err(PublishError::TooLarge {
@@ -639,7 +692,7 @@ impl PresentationService {
                                 .documents
                                 .iter()
                                 .find(|doc| &doc.id == id)
-                                .map(Document::byte_len)
+                                .map(Document::memory_bytes)
                         })
                         .sum::<usize>()
                     > self.limits.max_total_bytes
@@ -671,8 +724,12 @@ impl PresentationService {
                 existing.revision = revision;
                 existing.title = requested_title.unwrap_or_else(|| existing.title.clone());
                 existing.updated_at = now;
+                existing.last_task_id = task_id.to_string();
                 existing.content = content;
-                (existing.clone(), existing.byte_len())
+                if let Some(source_update) = source_update {
+                    existing.source = source_update;
+                }
+                (existing.clone(), existing.memory_bytes())
             };
             state.total_bytes = state.total_bytes - old_len + updated_len;
             events.push(PresentationEvent::DocumentPublished {
@@ -684,7 +741,9 @@ impl PresentationService {
             return Ok(document);
         }
 
-        let new_len = content.byte_len();
+        let new_source = source_update.flatten();
+        let new_source_len = new_source.as_ref().map_or(0, String::len);
+        let new_len = content.byte_len() + new_source_len;
         if new_len > self.limits.max_total_bytes || self.limits.max_documents == 0 {
             return Err(PublishError::TooLarge {
                 message: format!(
@@ -705,7 +764,7 @@ impl PresentationService {
             }
             victims.push(document.id.clone());
             projected_count -= 1;
-            projected_bytes = projected_bytes.saturating_sub(document.byte_len());
+            projected_bytes = projected_bytes.saturating_sub(document.memory_bytes());
         }
         if projected_count >= self.limits.max_documents
             || projected_bytes + new_len > self.limits.max_total_bytes
@@ -738,13 +797,15 @@ impl PresentationService {
             revision,
             task_id: task_id.to_string(),
             task_label: task_label.clone(),
+            last_task_id: task_id.to_string(),
             origin,
             title,
             created_at: now.clone(),
             updated_at: now,
+            source: new_source,
             content,
         };
-        state.total_bytes += document.byte_len();
+        state.total_bytes += document.memory_bytes();
         events.push(PresentationEvent::DocumentPublished {
             revision,
             document: document.metadata(),
@@ -840,7 +901,7 @@ impl PresentationService {
                 continue;
             }
             victims.push(document.id.clone());
-            need = need.saturating_sub(document.byte_len());
+            need = need.saturating_sub(document.memory_bytes());
         }
         victims
     }
@@ -854,7 +915,7 @@ impl PresentationService {
         if let Some(index) = state.documents.iter().position(|doc| doc.id == id)
             && let Some(removed) = state.documents.remove(index)
         {
-            state.total_bytes = state.total_bytes.saturating_sub(removed.byte_len());
+            state.total_bytes = state.total_bytes.saturating_sub(removed.memory_bytes());
             state.revision += 1;
             events.push(PresentationEvent::DocumentEvicted {
                 revision: state.revision,
@@ -911,6 +972,32 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf, PublishError> {
         ));
     }
     Ok(clean)
+}
+
+/// Validate optional editable source. `Ok(None)` absent, `Ok(Some(None))`
+/// explicit clear, `Ok(Some(Some(text)))` stored source.
+fn validate_source(raw: Option<String>) -> Result<Option<Option<String>>, PublishError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.as_bytes().contains(&0) {
+        return Err(PublishError::Invalid(
+            "source cannot contain NUL bytes".to_string(),
+        ));
+    }
+    if raw.len() > MAX_SOURCE_BYTES {
+        return Err(PublishError::TooLarge {
+            message: format!(
+                "source is {} bytes; limit is {} bytes",
+                raw.len(),
+                MAX_SOURCE_BYTES
+            ),
+        });
+    }
+    if raw.trim().is_empty() {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(raw)))
 }
 
 fn normalize_title(raw: &str) -> Result<String, PublishError> {
@@ -1065,13 +1152,13 @@ mod tests {
     }
 
     #[test]
-    fn another_task_cannot_update_the_document() {
+    fn automatic_result_cannot_be_updated_by_another_task() {
         let service = service();
         let doc = service
             .publish_for_task(
                 "task-1",
                 "Uno",
-                DocumentOrigin::Concierge,
+                DocumentOrigin::DeepWorker,
                 PublishRequest::new(ContentInput::Text("original".into())),
             )
             .unwrap();
@@ -1088,6 +1175,120 @@ mod tests {
             service.get_document(&doc.id).unwrap().content,
             DocumentContent::Text("original".into())
         );
+    }
+
+    #[test]
+    fn later_task_can_update_concierge_document_and_source_is_preserved_or_cleared() {
+        let service = service();
+        let doc = service
+            .publish_for_task(
+                "task-1",
+                "Uno",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Blob {
+                    mime: "image/png".into(),
+                    bytes: vec![1, 2, 3],
+                })
+                .title("Diagrama")
+                .source("flowchart TD\nA-->B"),
+            )
+            .unwrap();
+        assert!(doc.metadata().has_source);
+        assert_eq!(doc.source.as_deref(), Some("flowchart TD\nA-->B"));
+
+        // Follow-up task updates content without source: existing source kept.
+        let updated = service
+            .publish_for_task(
+                "task-2",
+                "Dos",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Blob {
+                    mime: "image/png".into(),
+                    bytes: vec![4, 5, 6],
+                })
+                .document_id(&doc.id),
+            )
+            .unwrap();
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.source.as_deref(), Some("flowchart TD\nA-->B"));
+        assert_eq!(updated.title, "Diagrama");
+        assert_eq!(updated.task_id, "task-1");
+        assert_eq!(updated.last_task_id, "task-2");
+        // The follow-up task produced explicit content; no duplicate auto text.
+        assert!(service.has_documents_for_task("task-2"));
+        assert!(
+            service
+                .publish_auto_result("task-2", "Dos", DocumentOrigin::DeepWorker, "resumen")
+                .is_none()
+        );
+
+        // Explicit empty source clears it.
+        let cleared = service
+            .publish_for_task(
+                "task-3",
+                "Tres",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Blob {
+                    mime: "image/png".into(),
+                    bytes: vec![7],
+                })
+                .document_id(&doc.id)
+                .source(""),
+            )
+            .unwrap();
+        assert_eq!(cleared.version, 3);
+        assert!(cleared.source.is_none());
+        assert!(!cleared.metadata().has_source);
+    }
+
+    #[test]
+    fn source_is_bounded_and_memory_accounting_counts_it() {
+        let service = PresentationService::new(PresentationLimits {
+            max_documents: 2,
+            max_text_bytes: 100,
+            max_blob_bytes: 100,
+            max_total_bytes: 30,
+        });
+        let first = service
+            .publish_for_task(
+                "task",
+                "label",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Text("12345".into())).source("abcdefghij"), // 15 bytes total
+            )
+            .unwrap();
+        let second = service
+            .publish_for_task(
+                "task",
+                "label",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Text("67890".into())).source("abcdefghij"), // 15 bytes total => 30
+            )
+            .unwrap();
+        assert_eq!(service.document_count(), 2);
+        // Third 15-byte doc evicts the oldest; source bytes count too.
+        let third = service
+            .publish_for_task(
+                "task",
+                "label",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Text("zzzzz".into())).source("abcdefghij"),
+            )
+            .unwrap();
+        assert!(service.get_document(&first.id).is_none());
+        assert!(service.get_document(&second.id).is_some());
+        assert!(service.get_document(&third.id).is_some());
+
+        let too_large = service
+            .publish_for_task(
+                "task",
+                "label",
+                DocumentOrigin::Concierge,
+                PublishRequest::new(ContentInput::Text("ok".into()))
+                    .source("x".repeat(MAX_SOURCE_BYTES + 1)),
+            )
+            .unwrap_err();
+        assert!(matches!(too_large, PublishError::TooLarge { .. }));
     }
 
     #[test]

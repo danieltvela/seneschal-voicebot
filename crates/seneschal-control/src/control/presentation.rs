@@ -325,6 +325,8 @@ struct DocumentView {
     content_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     embed_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 fn document_view(document: &Document) -> DocumentView {
@@ -336,6 +338,7 @@ fn document_view(document: &Document) -> DocumentView {
         url: None,
         content_url: None,
         embed_url: None,
+        source: document.source.clone(),
     };
     match &document.content {
         DocumentContent::Text(text) => {

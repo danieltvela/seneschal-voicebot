@@ -7,6 +7,7 @@ edition = "2024"
 seneschal-common = { path = "../seneschal-common" }
 seneschal-core = { path = "../seneschal-core" }
 seneschal-presentation = { path = "../seneschal-presentation" }
+base64 = "0.22"
 mime_guess = "2"
 reqwest = { version = "0.12", features = ["stream"] }
 tokio = { version = "1", features = ["full"] }

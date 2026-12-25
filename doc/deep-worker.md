@@ -207,7 +207,14 @@ When `PRESENTATION_PORT` is configured, the binary creates one ephemeral
 - tool calls leaked as plain text/XML in the final answer are rejected and
   retried (or fail cleanly) rather than shown on the board or announced;
 - task correlation comes from the worker's task-local `TaskScope`, never from
-  an LLM-supplied `task_id`; another task cannot update it;
+  an LLM-supplied `task_id`; automatic result documents remain task-owned,
+  while explicit concierge documents are editable from later follow-up tasks
+  via `present_content` `action="list"`/`action="read"` and `document_id`.
+  Documents can store a bounded `source` (Mermaid code/recipe/attribution)
+  so edits do not depend on previous staging files;
+- Mermaid diagrams publish natively with `present_content type="mermaid"` and
+  `source`; Rust encodes and fetches the PNG from mermaid.ink and stores the
+  source for later changes;
 - for media at a direct public HTTP(S) URL, `present_content`
   `type="remote_file"` downloads it natively in Rust (no OpenCode/Hermes and
   no bytes in the LLM context). The downloader enforces public HTTP(S) only,
