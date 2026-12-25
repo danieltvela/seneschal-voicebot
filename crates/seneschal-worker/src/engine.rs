@@ -554,7 +554,7 @@ impl DeepWorkerEngine {
         {
             task_message.push_str(&format!(
                 "\n\n[ZONA DE ARCHIVOS DEL TABLERO PARA ESTA TAREA]\n{}\n\
-                 Para publicar una imagen, audio, vídeo o PDF ya descargado sin pasar bytes ni base64 por el chat, pide al especialista que guarde el archivo en esta carpeta y usa `present_content` con type=\"file\" y `path` relativo (por ejemplo \"foto.jpg\"). No leas el binario con read_file ni lo codifiques en base64.",
+                 Si tienes una URL HTTP(S) directa a una imagen, audio, vídeo o PDF, usa `present_content` con type=\"remote_file\" y `url`: Rust lo descarga y lo publica directamente, sin delegar en OpenCode/Hermes ni pasar bytes o base64 por el chat. Si el archivo ya está en disco o lo va a generar un especialista, pide que lo guarde EXACTAMENTE en esta carpeta (no cambies ni recortes la ruta) y usa `present_content` con type=\"file\" y `path` relativo (por ejemplo \"foto.jpg\"). No leas binarios con read_file ni los codifiques en base64.",
                 staging_dir.display()
             ));
         }

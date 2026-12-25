@@ -19,6 +19,7 @@ data/speaker.emb
 data/*.db
 data/dev/*.db
 data/pro/*.db
+data/*/presentation-staging/
 data/*.emb
 
 # Management runtime records (pending changes, audit log, rollback copies)

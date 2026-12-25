@@ -20,14 +20,24 @@ entregables más ricos antes de terminar la tarea:
 - enlaces HTTP(S);
 - medios pequeños en base64 (imágenes, audio, vídeo o PDF);
 - archivos locales en la zona de intercambio de la tarea mediante
-  `type="file"` y una ruta relativa.
+  `type="file"` y una ruta relativa;
+- medios en una URL HTTP(S) pública directa mediante `type="remote_file"`:
+  Rust los descarga y publica sin delegar en OpenCode/Hermes ni pasar base64
+  por el chat.
 
-Para imágenes, audio, vídeo o PDF descargados, el conserje usa la zona de
-archivos de la tarea (`data/{env}/presentation-staging/<id-de-tarea>`) en lugar
-de leer el binario o convertirlo a base64 dentro del prompt. El especialista
-guarda el archivo original en esa carpeta, Rust valida la ruta y lo publica
-directamente en el tablero. Esto evita la cadena de compresión para encajar la
-imagen en el límite de lectura y en el presupuesto de salida del modelo.
+Para una URL directa a una imagen, audio, vídeo o PDF, el conserje usa
+`present_content type="remote_file"`. La descarga solo admite HTTP(S) público
+(bloquea localhost, rangos privados y redirecciones peligrosas), respeta el
+límite de tamaño del tablero y toma el MIME del servidor.
+
+Para imágenes, audio, vídeo o PDF ya descargados o generados por un
+especialista, el conserje usa la zona de archivos de la tarea
+(`data/{env}/presentation-staging/<id-de-tarea>`) en lugar de leer el binario o
+convertirlo a base64 dentro del prompt. El especialista guarda el archivo
+original en esa carpeta y Rust valida la ruta y lo publica directamente en el
+tablero. Al arrancar se limpian restos de staging de ejecuciones anteriores.
+Esto elimina la cadena de compresión para encajar la imagen en el límite de
+lectura y en el presupuesto de salida del modelo.
 
 Si una misma tarea publica contenido explícito, el texto final no lo
 sobreescribe. Los errores, cancelaciones y tiempos agotados no generan

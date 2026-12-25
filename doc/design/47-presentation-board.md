@@ -72,17 +72,27 @@ The board is intentionally narrower than the administrative web dashboard in
    - Managed blobs have a bounded size. Only allowlisted image/audio/video/PDF
      MIME types are served inline with `nosniff`; everything else is served as
      an attachment. Single-range requests are supported for media playback.
-   - Local media can be published from a per-task staging directory
+   - Local media can also be published from a per-task staging directory
      (`data/{env}/presentation-staging/<task_id>` next to the SQLite DB) via
      `present_content type="file"`. The worker receives the task directory in
      its task message and tells its specialist to save the downloaded file
-     there; Rust reads the bytes directly, derives MIME from the extension and
-     never sends binary/base64 data through the LLM context. Only relative
-     paths that canonicalize inside the task directory are accepted (absolute
-     paths, `..` and symlink escapes are rejected). The file is removed after
-     successful publication and the task directory is cleaned on any terminal
-     state. This removes the old compression chain (`read_file` 16 KiB cap +
-     33 % base64 expansion + model output budget).
+     there (copying the path exactly); Rust reads the bytes directly, derives
+     MIME from the extension and never sends binary/base64 data through the LLM
+     context. Only relative paths that canonicalize inside the task directory
+     are accepted (absolute paths, `..` and symlink escapes are rejected). The
+     file is removed after successful publication and the task directory is
+     cleaned on any terminal state; startup clears stale staging entries left
+     by a previous process.
+   - Direct remote media uses `present_content type="remote_file"` with a
+     public HTTP(S) `url`: Rust downloads it natively without OpenCode/Hermes
+     or base64 through the prompt. The downloader allows only HTTP(S), rejects
+     URL credentials and loopback/private/link-local/CGNAT/documentation/multicast
+     resolved addresses, revalidates redirect targets (max 5), pins the first
+     validated IPv4-preferred address, caps the body at `max_blob_bytes` (16
+     MiB), and uses the server's Content-Type (falling back to the URL
+     extension). The existing `type="url"` remains an external link card and
+     is never fetched. This removes the old image compression chain
+     (`read_file` 16 KiB cap + 33 % base64 expansion + model output budget).
 
 6. **Ephemeral bounded storage.**
    Defaults: 64 documents, 2 MiB text/Markdown/HTML per document, 16 MiB blob

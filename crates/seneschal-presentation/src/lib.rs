@@ -484,6 +484,29 @@ impl PresentationService {
         Ok(document)
     }
 
+    /// Remove every entry under the staging root. Safe to call at daemon
+    /// startup because no previous-process task can still own a staging file.
+    pub fn cleanup_all_staging(&self) {
+        let Some(root) = self.staging_root.as_ref() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if file_type.is_file() || file_type.is_symlink() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Best-effort removal of one task's staging directory after the task has
     /// reached a terminal state. Never removes anything outside the root.
     pub fn cleanup_task_staging(&self, task_id: &str) {
@@ -1411,5 +1434,25 @@ mod tests {
         assert!(two.join("y.jpg").exists());
         service.cleanup_task_staging("../task-two");
         assert!(two.join("y.jpg").exists());
+
+        // Startup cleanup removes every stale entry, including files/dirs left
+        // by previous-process mistakes, without following symlinks.
+        std::fs::write(root.join("stray.txt"), b"stale").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside-dir");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape-link")).unwrap();
+        }
+        service.cleanup_all_staging();
+        assert!(!one.exists());
+        assert!(!two.exists());
+        assert!(!root.join("stray.txt").exists());
+        #[cfg(unix)]
+        {
+            assert!(temp.path().join("outside-dir/keep.txt").exists());
+            assert!(std::fs::symlink_metadata(root.join("escape-link")).is_err());
+        }
     }
 }

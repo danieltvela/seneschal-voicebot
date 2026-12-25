@@ -631,12 +631,14 @@ async fn async_main() -> Result<()> {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("presentation-staging");
-            Arc::new(
-                seneschal_presentation::PresentationService::with_staging_root(
-                    seneschal_presentation::PresentationLimits::default(),
-                    staging_root,
-                ),
-            )
+            let service = seneschal_presentation::PresentationService::with_staging_root(
+                seneschal_presentation::PresentationLimits::default(),
+                staging_root,
+            );
+            // Staging is process-ephemeral; clear leftovers from a prior run
+            // (including abandoned/hallucinated task folders).
+            service.cleanup_all_staging();
+            Arc::new(service)
         });
 
     // ── Proactive event channel ───────────────────────────────────────────────

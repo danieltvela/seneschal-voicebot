@@ -208,13 +208,20 @@ When `PRESENTATION_PORT` is configured, the binary creates one ephemeral
   retried (or fail cleanly) rather than shown on the board or announced;
 - task correlation comes from the worker's task-local `TaskScope`, never from
   an LLM-supplied `task_id`; another task cannot update it;
+- for media at a direct public HTTP(S) URL, `present_content`
+  `type="remote_file"` downloads it natively in Rust (no OpenCode/Hermes and
+  no bytes in the LLM context). The downloader enforces public HTTP(S) only,
+  blocks loopback/private/link-local/CGNAT/multicast resolved addresses,
+  revalidates redirects, pins a validated address, caps at `max_blob_bytes`
+  and preserves the server MIME;
 - for local media, the task message includes a task-owned staging directory
   under `<db-dir>/presentation-staging/<task_id>`. The concierge asks its
-  specialist to save the downloaded file there and calls `present_content`
-  with `type="file"` and a path relative to that directory. Rust reads the
-  file directly (no `read_file`, no base64 through the model), rejects
-  traversal/absolute/symlink escapes, removes the file after publication and
-  cleans the task directory at terminal state.
+  specialist to save the downloaded file there (if a specialist is genuinely
+  needed) and calls `present_content` with `type="file"` and a path relative
+  to that directory. Rust reads the file directly (no `read_file`, no base64
+  through the model), rejects traversal/absolute/symlink escapes, removes the
+  file after publication and cleans the task directory at terminal state;
+  startup clears stale staging entries from previous runs.
 
 The dedicated authenticated HTTP/SSE adapter and embedded viewer live in
 `seneschal-control` and never expose `/control/*`. The spoken announcement,

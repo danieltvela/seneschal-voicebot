@@ -15,6 +15,7 @@
 pub mod agent_delegate;
 pub mod context;
 pub mod engine;
+mod media_fetch;
 pub mod present_content;
 pub mod run_deep_task;
 pub mod task;
