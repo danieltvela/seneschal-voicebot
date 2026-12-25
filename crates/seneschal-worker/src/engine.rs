@@ -36,20 +36,34 @@ fn malformed_tool_retry_prompt(tools: &[String]) -> String {
 
 /// Detect model tool-call syntax leaked into `content` instead of structured
 /// `tool_calls`. Some backends stop parsing tool syntax when tools are stripped
-/// for the forced final iteration, returning XML such as
-/// `<tool_calls><invoke name="quick_search">...</tool_calls>` as plain text.
+/// for the forced final iteration, returning XML or DeepSeek DSML (written with
+/// fullwidth vertical bars) as plain text.
 fn looks_like_textual_tool_call(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let trimmed = lower.trim_start();
-    trimmed.starts_with("<tool_calls")
-        || trimmed.starts_with("<tool_call")
-        || trimmed.starts_with("<|tool_call")
-        || trimmed.starts_with("<function_call")
-        || trimmed.starts_with("<function=")
-        || trimmed.starts_with("<invoke name=")
-        || (lower.contains("<tool_calls") && lower.contains("<invoke"))
-        || (lower.contains("<tool_call>") && lower.contains("<parameter"))
-        || lower.contains("<|tool_call|>")
+    let lower = text.to_lowercase();
+    let normalized = lower
+        .replace('｜', "|")
+        .replace('＜', "<")
+        .replace('＞', ">");
+    let compact: String = normalized
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+
+    let starts_marker = compact.starts_with("<tool_calls")
+        || compact.starts_with("<tool_call")
+        || compact.starts_with("<function_call")
+        || compact.starts_with("<function=")
+        || compact.starts_with("<invokename=")
+        || compact.starts_with("<|tool_call");
+    let dsml_marker = compact.contains("<|dsml|")
+        && (compact.contains("invoke")
+            || compact.contains("call")
+            || compact.contains("parameter")
+            || compact.contains("function"));
+    let paired_markers = (compact.contains("<tool_calls") && compact.contains("<invoke"))
+        || (compact.contains("<tool_call") && compact.contains("<parameter"))
+        || (compact.contains("<function_call") && compact.contains("<function"));
+    starts_marker || dsml_marker || paired_markers || compact.contains("<|tool_call|>")
 }
 
 fn textual_tool_call_retry_prompt(tools_available: bool) -> &'static str {
@@ -1611,6 +1625,19 @@ mod tests {
         );
     }
 
+    fn dsml_pseudo_tool_calls() -> String {
+        "<DSML calls>\n\
+         <DSML invoke name=\"quick_search\">\n\
+         <DSML parameter name=\"max_results\" string=\"false\">6</DSML parameter>\n\
+         <DSML parameter name=\"query\" string=\"true\">first aid WoW Forever</DSML parameter>\n\
+         </DSML invoke>\n\
+         <DSML invoke name=\"quick_search\">\n\
+         <DSML parameter name=\"query\" string=\"true\">bandages potions</DSML parameter>\n\
+         </DSML invoke>\n\
+         </DSML calls>"
+            .replace("DSML", "\u{ff5c}DSML\u{ff5c}")
+    }
+
     #[test]
     fn detects_textual_xml_tool_calls_without_flagging_normal_answers() {
         assert!(looks_like_textual_tool_call(
@@ -1622,6 +1649,7 @@ mod tests {
         assert!(looks_like_textual_tool_call(
             "Voy a buscar.\n<tool_calls><invoke name=\"read_file\">"
         ));
+        assert!(looks_like_textual_tool_call(&dsml_pseudo_tool_calls()));
         assert!(!looks_like_textual_tool_call(
             "La guía de Primeros Auxilios sube de 1 a 300 con vendas de lino."
         ));
@@ -1637,9 +1665,7 @@ mod tests {
                 name: "noop".to_string(),
                 args: "{}".to_string(),
             },
-            MockResponse::text(
-                "<tool_calls>\n<invoke name=\"quick_search\">\n<parameter name=\"max_results\">6</parameter>\n<parameter name=\"query\">más datos</parameter>\n</invoke>\n</tool_calls>",
-            ),
+            MockResponse::text(dsml_pseudo_tool_calls()),
             MockResponse::text("Conclusión final limpia con lo investigado."),
         ]);
         let mut registry = ToolRegistry::new();
@@ -1665,7 +1691,10 @@ mod tests {
         );
         let rendered_doc = format!("{:?}", doc.content);
         assert!(
-            !rendered_doc.contains("<tool_calls") && !rendered_doc.contains("<invoke"),
+            !rendered_doc.contains("<tool_calls")
+                && !rendered_doc.contains("<invoke")
+                && !rendered_doc.contains("DSML")
+                && !rendered_doc.contains('\u{ff5c}'),
             "raw pseudo-tool-call must never reach the board: {rendered_doc}"
         );
 

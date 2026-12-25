@@ -229,14 +229,18 @@ bounded; see [`design/47-presentation-board.md`](design/47-presentation-board.md
 
 ## Malformed tool arguments
 
-The worker also detects tool-call syntax leaked into `content` as plain text
-(for example `<tool_calls><invoke name="quick_search">…`). This happens when a
-backend stops parsing tool syntax because tools were stripped for the forced
-final iteration. Such pseudo-calls are never executed, announced or published
-to the Presentation Board; the worker asks for either structured tool calls or
-a plain final answer, with at most two corrective retries. If the model keeps
-returning XML, the task fails cleanly with a `Deep worker error:` result and no
-automatic board document.
+The worker also detects tool-call syntax leaked into `content` as plain text:
+XML (`<tool_calls><invoke name="quick_search">…`), DeepSeek DSML tokens such
+as `<｜DSML｜ call>` (fullwidth vertical bars and internal whitespace are
+normalized), and other common function-call tags. This happens when a backend
+stops parsing tool syntax because tools were stripped for the forced final
+iteration; parallel structured calls received while tools are present already
+emit one `StreamToken::ToolCall` per `index` and execute normally. Leaked
+pseudo-calls (including multi-call blocks) are never executed, announced or
+published to the Presentation Board; the worker asks for either structured
+tool calls or a plain final answer, with at most two corrective retries. If the
+model keeps returning markup, the task fails cleanly with a
+`Deep worker error:` result and no automatic board document.
 
 The worker validates each streamed tool call's arguments as JSON before it
 executes or replays them. If a generation is truncated (for example
