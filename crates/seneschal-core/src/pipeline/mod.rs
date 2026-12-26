@@ -4,6 +4,7 @@ pub mod frames;
 pub mod fsm;
 pub mod llm_task;
 pub mod sen_task;
+pub mod speculation;
 pub mod state;
 pub mod tts_task;
 pub mod turn_assembler;
@@ -18,6 +19,10 @@ pub use frames::{CONTROLLED_TURN_BASE, DispatchOrigin, PipelineFrame, PlaybackFe
 pub use fsm::{PauseReason, PipelineState};
 pub use llm_task::{llm_task, truncate_chars};
 pub use sen_task::sen_task;
+pub use speculation::{
+    CachedAudio, PreSynthCache, SpeculationCue, SpeculationStore, StablePrefix,
+    StablePrefixTracker, lexical_key, lexical_tokens,
+};
 pub use state::PipelineEvents;
 pub use tts_task::{RemoteTtsTx, tts_task};
 pub use turn_assembler::{

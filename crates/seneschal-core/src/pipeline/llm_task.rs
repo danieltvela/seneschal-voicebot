@@ -513,16 +513,6 @@ pub async fn llm_task(
         // (assistant_text / llm_post_finished flags removed; channel carries this now)
 
         let tool_defs = tools.lock().unwrap().tool_definitions();
-        info!(
-            target: "pipeline",
-            "LLM request: {} tool(s) available: {:?}",
-            tool_defs.len(),
-            tool_defs
-                .iter()
-                .filter_map(|t| t["function"]["name"].as_str())
-                .collect::<Vec<_>>()
-        );
-        let mut messages = llm_session.lock().unwrap().all_messages_api();
         let mut final_response = String::new();
         // Sanitized tool-call exchanges committed only after playback settles.
         let mut history_exchanges: Vec<serde_json::Value> = Vec::new();
@@ -535,205 +525,113 @@ pub async fn llm_task(
         let mut cancelled = false;
         let mut first_token_logged = false;
 
-        'pipeline: {
-            'tool_loop: for iter in 0..MAX_TOOL_ITERATIONS {
-                let request_options = RequestOptions::new()
-                    .with_temperature(llm_temperature)
-                    .with_thinking(llm_thinking);
+        // Phase 2 private speculation: a completed shadow answer with an exact
+        // lexical match to the authoritative final can be promoted without a
+        // second LLM request. It was produced without executing tools and has
+        // no side effects until this point. Text/system/tool-continuation
+        // frames never consume or invalidate a pending voice speculation.
+        let speculative_answer = if !is_system_notification && !tool_continuation && !is_text_input
+        {
+            events.speculation.take_ready_for_final(&text)
+        } else {
+            None
+        };
+        if speculative_answer.is_none()
+            && !is_system_notification
+            && !tool_continuation
+            && !is_text_input
+        {
+            // A real final that does not promote speculation invalidates any
+            // orphaned pre-synthesized clause from an older snapshot.
+            events.pre_synth.discard_all();
+        }
+        if let Some(answer) = speculative_answer {
+            let answer = answer.trim_start_matches('\n').to_string();
+            if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
+                info!(
+                    target: "pipeline",
+                    "[pipe={}] Speculative answer dropped — turn cancelled before promotion",
+                    pipeline_id
+                );
+                continue;
+            }
+            info!(
+                target: "pipeline",
+                "[pipe={}] Speculative answer promoted ({} chars)",
+                pipeline_id,
+                answer.len()
+            );
+            // There is no fresh LLM request in this path; clear the timestamp
+            // so the sentence/first-audio log does not attribute stale
+            // previous-turn LLM time to the promoted answer.
+            *t_llm_post_send.lock().unwrap() = None;
+            turn_text.push_str(&answer);
+            final_response = answer.clone();
+            let _ = llm_tx
+                .send(PipelineFrame::LLMToken {
+                    utterance_id: pipeline_id,
+                    token: answer.clone(),
+                })
+                .await;
+            if let Some(ref tx) = tui_tx {
+                tx.send(TuiEvent::AssistantToken(answer.clone())).ok();
+            }
+            if let Some(ref ctrl) = control_broadcast {
+                ctrl.send(ControlEvent::LlmToken {
+                    utterance_id: pipeline_id,
+                    token: answer,
+                });
+            }
+            let _ = llm_tx
+                .send(PipelineFrame::LLMResponseDone {
+                    utterance_id: pipeline_id,
+                    full_text: final_response.clone(),
+                    end_of_turn: true,
+                })
+                .await;
+            events.llm_post_finished.notify_one();
+            committed = true;
+        } else {
+            info!(
+                target: "pipeline",
+                "LLM request: {} tool(s) available: {:?}",
+                tool_defs.len(),
+                tool_defs
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str())
+                    .collect::<Vec<_>>()
+            );
+            let mut messages = llm_session.lock().unwrap().all_messages_api();
 
-                info!(target: "performance", "LLM request [pipe={}]", pipeline_id);
+            'pipeline: {
+                'tool_loop: for iter in 0..MAX_TOOL_ITERATIONS {
+                    let request_options = RequestOptions::new()
+                        .with_temperature(llm_temperature)
+                        .with_thinking(llm_thinking);
 
-                let mut llm_text = String::new();
-                let mut tool_call: Option<(String, String)> = None;
+                    info!(target: "performance", "LLM request [pipe={}]", pipeline_id);
 
-                // Always send the full tool schema for KV-cache stability (#191).
-                let active_tools: Vec<serde_json::Value> = tool_defs.clone();
-                // Race the HTTP request (time-to-first-byte) against barge-in so
-                // a request the user just sent is cancelled immediately, not
-                // when the first token eventually arrives. Scoped so the future
-                // (which borrows `messages`) is dropped before the tool loop
-                // mutates `messages`.
-                let stream_result = {
-                    // Anchor TTFT before DNS/connect/upload and the wait for
-                    // response headers, not after the stream is established.
-                    *t_llm_post_send.lock().unwrap() = Some(Instant::now());
-                    let stream_fut = llm_client.stream(&messages, &active_tools, request_options);
-                    tokio::pin!(stream_fut);
-                    'request: loop {
-                        // A barge-in queued while the actor was idle belongs to
-                        // the utterance that produced this turn, not to a new
-                        // interruption. Only ids for `pipeline_id` cancel it.
-                        if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
-                            cancelled = true;
-                            break 'pipeline;
-                        }
-                        tokio::select! {
-                            biased;
-                            cancel = cancel_rx.recv() => {
-                                let cancel_id = cancel.ok();
-                                if let Some(id) = cancel_id
-                                    && !cancels_turn(id, pipeline_id)
-                                {
-                                    if id != u64::MAX {
-                                        pending_cancels.push_back(id);
-                                    }
-                                    continue 'request;
-                                }
-                                cancelled = true;
-                                break 'pipeline;
-                            }
-                            r = &mut stream_fut => break 'request r,
-                        }
-                    }
-                };
+                    let mut llm_text = String::new();
+                    let mut tool_call: Option<(String, String)> = None;
 
-                let (token_rx, stream_handle) = match stream_result {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        error!(target: "llm", "LLM error: {}", error);
-                        if let Some(ref tx) = tui_tx {
-                            tx.send(TuiEvent::Error(format!("LLM error: {error}"))).ok();
-                        }
-                        let error_text =
-                            "Lo siento, no pude conectar con el modelo de lenguaje.".to_string();
-                        let _ = sentences_tx
-                            .send(super::frames::PipelineFrame::SentenceReady {
-                                utterance_id: pipeline_id,
-                                sentence: error_text.clone(),
-                            })
-                            .await;
-                        let _ = sentences_tx
-                            .send(super::frames::PipelineFrame::LLMResponseDone {
-                                utterance_id: pipeline_id,
-                                full_text: String::new(),
-                                end_of_turn: true,
-                            })
-                            .await;
-                        events.llm_post_finished.notify_one();
-                        // The spoken fallback is part of the turn: show it in
-                        // both chat clients and close their assistant row.
-                        let full_text = format!("{turn_text}{error_text}");
-                        if let Some(ref tx) = tui_tx {
-                            tx.send(TuiEvent::AssistantToken(error_text.clone())).ok();
-                        }
-                        if let Some(ref ctrl) = control_broadcast {
-                            ctrl.send(ControlEvent::LlmToken {
-                                utterance_id: pipeline_id,
-                                token: error_text,
-                            });
-                        }
-                        close_turn_ui(
-                            &mut ui_closed,
-                            tui_tx.as_ref(),
-                            control_broadcast.as_ref(),
-                            pipeline_id,
-                            &full_text,
-                        );
-                        break 'pipeline;
-                    }
-                };
-
-                let mut token_rx = token_rx;
-
-                loop {
-                    tokio::select! {
-                        token = token_rx.recv() => {
-                            match token {
-                                Some(StreamToken::Content(t)) => {
-                                    let t = if llm_text.is_empty() {
-                                        t.trim_start_matches('\n').to_string()
-                                    } else {
-                                        t
-                                    };
-                                    if t.is_empty() { continue; }
-                                    if !first_token_logged {
-                                        first_token_logged = true;
-                                        if let Some(t0) = t_llm_post_send.lock().unwrap().as_ref() {
-                                            info!(target: "performance", "[+{}ms] LLM request → first token (TTFT)", t0.elapsed().as_millis());
-                                        }
-                                    }
-                                    llm_text.push_str(&t);
-                                    turn_text.push_str(&t);
-                                    let _ = llm_tx.send(super::frames::PipelineFrame::LLMToken {
-                                        utterance_id: pipeline_id,
-                                        token: t.clone(),
-                                    }).await;
-                                    if let Some(ref tx) = tui_tx {
-                                        tx.send(TuiEvent::AssistantToken(t.clone())).ok();
-                                    }
-                                    if let Some(ref ctrl) = control_broadcast {
-                                        ctrl.send(ControlEvent::LlmToken {
-                                            utterance_id: pipeline_id,
-                                            token: t,
-                                        });
-                                    }
-                                }
-                                Some(StreamToken::ToolCall { name, args }) => {
-                                    info!(target: "pipeline", "ToolCall received: name={} args={}", name, args);
-                                    tool_call = Some((name, args));
-                                    break;
-                                }
-                                Some(StreamToken::Reasoning(_)) => {
-                                    // Server reasoning channel: never locuted.
-                                }
-                                None => {
-                                    let _ = llm_tx.send(super::frames::PipelineFrame::LLMResponseDone {
-                                        utterance_id: pipeline_id,
-                                        full_text: llm_text.clone(),
-                                        end_of_turn: true,
-                                    }).await;
-                                    events.llm_post_finished.notify_one();
-                                    close_turn_ui(
-                                        &mut ui_closed,
-                                        tui_tx.as_ref(),
-                                        control_broadcast.as_ref(),
-                                        pipeline_id,
-                                        &turn_text,
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                        cancel = cancel_rx.recv() => {
-                            if let Ok(id) = cancel
-                                && !cancels_turn(id, pipeline_id)
-                            {
-                                if id != u64::MAX {
-                                    pending_cancels.push_back(id);
-                                }
-                                continue;
-                            }
-                            cancelled = true;
-                            drop(token_rx);
-                            stream_handle.abort();
-                            break;
-                        }
-                    }
-                }
-
-                if cancelled {
-                    // Streaming was interrupted before the TTS frame closed
-                    // this turn. Do not persist `llm_text`: the playback
-                    // feedback collector below records only sentences that
-                    // completed before the barge-in.
-                    close_turn_ui(
-                        &mut ui_closed,
-                        tui_tx.as_ref(),
-                        control_broadcast.as_ref(),
-                        pipeline_id,
-                        &turn_text,
-                    );
-                    break 'pipeline;
-                }
-
-                match tool_call {
-                    Some((name, args)) => {
-                        if tools.lock().unwrap().is_background(&name) {
-                            // Barge-in cancels a *pending* background dispatch
-                            // (e.g. a `run_deep_task` launch the user
-                            // interrupted before it was sent). A task the deep
-                            // worker already spawned keeps running: the worker
-                            // engine never subscribes to barge-in.
+                    // Always send the full tool schema for KV-cache stability (#191).
+                    let active_tools: Vec<serde_json::Value> = tool_defs.clone();
+                    // Race the HTTP request (time-to-first-byte) against barge-in so
+                    // a request the user just sent is cancelled immediately, not
+                    // when the first token eventually arrives. Scoped so the future
+                    // (which borrows `messages`) is dropped before the tool loop
+                    // mutates `messages`.
+                    let stream_result = {
+                        // Anchor TTFT before DNS/connect/upload and the wait for
+                        // response headers, not after the stream is established.
+                        *t_llm_post_send.lock().unwrap() = Some(Instant::now());
+                        let stream_fut =
+                            llm_client.stream(&messages, &active_tools, request_options);
+                        tokio::pin!(stream_fut);
+                        'request: loop {
+                            // A barge-in queued while the actor was idle belongs to
+                            // the utterance that produced this turn, not to a new
+                            // interruption. Only ids for `pipeline_id` cancel it.
                             if drain_active_cancels(
                                 &mut cancel_rx,
                                 &mut pending_cancels,
@@ -742,221 +640,42 @@ pub async fn llm_task(
                                 cancelled = true;
                                 break 'pipeline;
                             }
-                            // The narration (llm_text) was already streamed
-                            // token-by-token to the sentence splitter above
-                            // (StreamToken::Content → LLMToken). Re-sending the
-                            // whole thing as a single LLMToken here would
-                            // enqueue it a SECOND time (issue #218: doble TTS).
-                            // So:
-                            //   - narration present → only flush the splitter
-                            //     (LLMResponseDone); an unpunctuated remainder
-                            //     is spoken exactly once, nothing is repeated.
-                            //   - no narration → emit the default fallback ack
-                            //     as a single LLMToken (it was never spoken)
-                            //     then flush.
-                            let had_narration = !should_emit_ack_token(&llm_text);
-                            let ack_text = if had_narration {
-                                llm_text.clone()
-                            } else {
-                                "Procesando en segundo plano, le aviso al terminar.".to_string()
-                            };
-                            if !had_narration {
-                                let _ = llm_tx
-                                    .send(super::frames::PipelineFrame::LLMToken {
-                                        utterance_id: pipeline_id,
-                                        token: ack_text.clone(),
-                                    })
-                                    .await;
-                                // The fallback ack was never streamed as content:
-                                // publish it to both chat clients too.
-                                if let Some(ref tx) = tui_tx {
-                                    tx.send(TuiEvent::AssistantToken(ack_text.clone())).ok();
+                            tokio::select! {
+                                biased;
+                                cancel = cancel_rx.recv() => {
+                                    let cancel_id = cancel.ok();
+                                    if let Some(id) = cancel_id
+                                        && !cancels_turn(id, pipeline_id)
+                                    {
+                                        if id != u64::MAX {
+                                            pending_cancels.push_back(id);
+                                        }
+                                        continue 'request;
+                                    }
+                                    cancelled = true;
+                                    break 'pipeline;
                                 }
-                                if let Some(ref ctrl) = control_broadcast {
-                                    ctrl.send(ControlEvent::LlmToken {
-                                        utterance_id: pipeline_id,
-                                        token: ack_text.clone(),
-                                    });
-                                }
+                                r = &mut stream_fut => break 'request r,
                             }
-                            let _ = llm_tx
-                                .send(super::frames::PipelineFrame::LLMResponseDone {
+                        }
+                    };
+
+                    let (token_rx, stream_handle) = match stream_result {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            error!(target: "llm", "LLM error: {}", error);
+                            if let Some(ref tx) = tui_tx {
+                                tx.send(TuiEvent::Error(format!("LLM error: {error}"))).ok();
+                            }
+                            let error_text =
+                                "Lo siento, no pude conectar con el modelo de lenguaje."
+                                    .to_string();
+                            let _ = sentences_tx
+                                .send(super::frames::PipelineFrame::SentenceReady {
                                     utterance_id: pipeline_id,
-                                    full_text: ack_text.clone(),
-                                    // The ack closes the spoken turn: the background
-                                    // result arrives later as a brand-new turn.
-                                    end_of_turn: true,
+                                    sentence: error_text.clone(),
                                 })
                                 .await;
-                            events.llm_post_finished.notify_one();
-
-                            // Background work intentionally stays silent: the
-                            // spoken acknowledgement is the only feedback.
-                            // (A periodic 440 Hz filler competed with TTS and
-                            // stopped on the immediate delegation placeholder.)
-
-                            // Execute the tool directly: background tools spawn the real
-                            // work internally and return a delegation placeholder
-                            // immediately, so awaiting is cheap.
-                            // Unique tool_call_id per delegation (issue #221): pipeline_id
-                            // is fixed per actor and iter resets per turn, so the old
-                            // `bg_{pipeline_id}_{iter}_{name}` reused the same id across
-                            // every delegation in a session — a dozen assistant/tool pairs
-                            // sharing one id in a single prompt violates the OpenAI tool-call
-                            // spec and confuses the model about which call a result belongs to.
-                            let tc_id =
-                                format!("bg_{}_{}", pipeline_id, uuid::Uuid::new_v4().simple());
-                            let tool_arc = tools.lock().unwrap().get_tool_arc(&name);
-                            let placeholder = match tool_arc {
-                                Some(tool) => tool.run(&args).await,
-                                None => format!("Unknown tool: {name}"),
-                            };
-                            info!(
-                                target: "pipeline",
-                                "Background tool `{}` finished ({} chars): {:?} [tc_id={}]",
-                                name, placeholder.len(), placeholder, tc_id
-                            );
-
-                            // Persist the exchange with the FULL tool-call pattern
-                            // (assistant(tool_calls) + tool(result)) so the model
-                            // keeps *calling* `run_hermes` instead of narrating
-                            // delegations. But the persisted `arguments` are
-                            // ABBREVIATED (issue #221): the full rewritten task
-                            // (300-600+ chars) was being carried into every
-                            // subsequent prompt, and the model read its own
-                            // previous rewrites as evidence — producing
-                            // "la búsqueda falló, señor" self-blame and defensive
-                            // re-delegations. A ~120-char description is enough
-                            // to preserve the call pattern without the
-                            // contamination.
-                            let persisted_args = abbreviate_tool_args(&args, 120);
-                            // The ack is added later as an Assistant row only if
-                            // the TTS confirms it was actually spoken. Keeping
-                            // tool-call content null prevents the unspoken ack
-                            // from leaking back through ToolExchanges.
-                            let tool_call_msg = serde_json::json!({
-                                "role": "assistant",
-                                "content": serde_json::Value::Null,
-                                "tool_calls": [{
-                                    "id": tc_id,
-                                    "type": "function",
-                                    "function": {"name": &name, "arguments": persisted_args}
-                                }]
-                            });
-                            let tool_result_msg = serde_json::json!({
-                                "role": "tool",
-                                "tool_call_id": tc_id,
-                                "content": placeholder
-                            });
-                            history_exchanges.extend([tool_call_msg, tool_result_msg]);
-                            turn_commit_counter.fetch_add(1, Ordering::SeqCst);
-
-                            // Track subtask + notify main loop (stops filler, updates TUI).
-                            // main.rs skips session/DB persistence for bg_* ids — already
-                            // persisted above.
-                            let description =
-                                format!("{}: {}", name, args.chars().take(80).collect::<String>());
-                            let tracker = tools.lock().unwrap().subtask_tracker.clone();
-                            tracker.add(tc_id.clone(), name.clone(), description);
-                            if placeholder.starts_with("Error:")
-                                || placeholder.starts_with("Unknown tool:")
-                            {
-                                tracker.fail(&tc_id, placeholder.clone());
-                            } else {
-                                tracker.complete(&tc_id, placeholder.clone());
-                            }
-                            proactive_tx
-                                .send(ProactiveEvent::AgentResult {
-                                    task: name.clone(),
-                                    result: placeholder,
-                                    tool_call_id: Some(tc_id),
-                                    correlation_id: String::new(),
-                                })
-                                .await
-                                .ok();
-
-                            // The background result is a brand-new turn: close
-                            // this narration row now so it cannot be merged
-                            // with the future answer. Include tokens from
-                            // earlier foreground iterations when present.
-                            // Session/DB persistence is deferred until playback
-                            // settles below.
-                            let ui_text = if had_narration {
-                                turn_text.clone()
-                            } else {
-                                format!("{turn_text}{ack_text}")
-                            };
-                            close_turn_ui(
-                                &mut ui_closed,
-                                tui_tx.as_ref(),
-                                control_broadcast.as_ref(),
-                                pipeline_id,
-                                &ui_text,
-                            );
-                            committed = true;
-                            break 'pipeline;
-                        }
-
-                        let tool_for_exec = tools.lock().unwrap().get_tool_arc(&name);
-                        let is_silent = tool_for_exec
-                            .as_ref()
-                            .map(|t| t.is_silent())
-                            .unwrap_or(false);
-                        // Barge-in abandons a running main-agent tool call. The
-                        // deep worker is the deliberate exception: its work is
-                        // detached and never cancelled by barge-in (only the
-                        // pre-dispatch check in the background branch guards a
-                        // launch that had not happened yet).
-                        let result = match tool_for_exec {
-                            Some(tool) => {
-                                let run = tool.run(&args);
-                                tokio::pin!(run);
-                                'tool: loop {
-                                    tokio::select! {
-                                        biased;
-                                        cancel = cancel_rx.recv() => {
-                                            if let Ok(id) = cancel
-                                                && !cancels_turn(id, pipeline_id)
-                                            {
-                                                if id != u64::MAX {
-                                                    pending_cancels.push_back(id);
-                                                }
-                                                continue 'tool;
-                                            }
-                                            cancelled = true;
-                                            break 'pipeline;
-                                        }
-                                        r = &mut run => break 'tool r,
-                                    }
-                                }
-                            }
-                            None => format!("Unknown tool: {name}"),
-                        };
-                        info!(target: "pipeline", "Tool[{}] `{}` → {}", iter, name, result);
-
-                        // Inject prompt-build system message exactly once, when "start" action is called.
-                        if name == "set_prompt_build"
-                            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&args)
-                            && parsed["action"].as_str() == Some("start")
-                        {
-                            llm_session.lock().unwrap().add_system_turn(
-                                "[PROMPT-BUILD MODE ACTIVE] You are in prompt-build mode. \
-                                 User messages are instructions to modify the prompt. \
-                                 After changes, call set_prompt_build(action: \"update\"). \
-                                 After saving/copying/sending the prompt, call set_prompt_build(action: \"cancel\"). \
-                                 The current prompt text is in your tool call history."
-                            );
-                        }
-
-                        // Silent tools (e.g. NOOP) suppress all response output.
-                        if is_silent {
-                            info!(
-                                target: "pipeline",
-                                "Tool `{}` is silent — suppressing response", name,
-                            );
-                            // Close the spoken turn explicitly: no sentence will
-                            // follow, so the TTS actor must still return to Idle
-                            // and unblock the announcement window.
                             let _ = sentences_tx
                                 .send(super::frames::PipelineFrame::LLMResponseDone {
                                     utterance_id: pipeline_id,
@@ -965,103 +684,466 @@ pub async fn llm_task(
                                 })
                                 .await;
                             events.llm_post_finished.notify_one();
+                            // The spoken fallback is part of the turn: show it in
+                            // both chat clients and close their assistant row.
+                            let full_text = format!("{turn_text}{error_text}");
+                            if let Some(ref tx) = tui_tx {
+                                tx.send(TuiEvent::AssistantToken(error_text.clone())).ok();
+                            }
+                            if let Some(ref ctrl) = control_broadcast {
+                                ctrl.send(ControlEvent::LlmToken {
+                                    utterance_id: pipeline_id,
+                                    token: error_text,
+                                });
+                            }
                             close_turn_ui(
                                 &mut ui_closed,
                                 tui_tx.as_ref(),
                                 control_broadcast.as_ref(),
                                 pipeline_id,
-                                &turn_text,
+                                &full_text,
                             );
-                            committed = false;
                             break 'pipeline;
                         }
+                    };
 
-                        if let Some(ref tx) = tui_tx {
-                            tx.send(TuiEvent::ToolCall {
-                                name: name.clone(),
-                                result: result.clone(),
-                            })
-                            .ok();
-                        }
-                        if let Some(ref ctrl) = control_broadcast {
-                            ctrl.send(ControlEvent::ToolCall {
-                                name: name.clone(),
-                                result: result.clone(),
-                            });
-                        }
+                    let mut token_rx = token_rx;
 
-                        // Flush sentence splitter between pre-tool narration and post-tool response
-                        let _ = llm_tx
-                            .send(PipelineFrame::LLMResponseDone {
-                                utterance_id: pipeline_id,
-                                full_text: String::new(),
-                                // Mid-turn: the tool result continues this spoken
-                                // turn, so the TTS FSM must NOT return to Idle.
-                                end_of_turn: false,
-                            })
-                            .await;
-
-                        let tool_call_id = format!("call_{}_{}", name, iter);
-                        let content_value = if llm_text.trim().is_empty() {
-                            serde_json::Value::Null
-                        } else {
-                            serde_json::Value::String(llm_text.clone())
-                        };
-                        messages.push(serde_json::json!({
-                            "role": "assistant",
-                            "content": content_value,
-                            "tool_calls": [{
-                                "id": tool_call_id,
-                                "type": "function",
-                                "function": {"name": name, "arguments": args}
-                            }]
-                        }));
-                        messages.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": result
-                        }));
-                        // Persist the protocol exchange without the generated
-                        // narration; spoken text is committed once as the
-                        // Assistant row after TTS settlement.
-                        history_exchanges.push(serde_json::json!({
-                            "role": "assistant",
-                            "content": serde_json::Value::Null,
-                            "tool_calls": [{
-                                "id": tool_call_id,
-                                "type": "function",
-                                "function": {"name": name, "arguments": args}
-                            }]
-                        }));
-                        history_exchanges.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": result
-                        }));
-
-                        if drain_active_cancels(&mut cancel_rx, &mut pending_cancels, pipeline_id) {
-                            cancelled = true;
-                            break 'pipeline;
+                    loop {
+                        tokio::select! {
+                            token = token_rx.recv() => {
+                                match token {
+                                    Some(StreamToken::Content(t)) => {
+                                        let t = if llm_text.is_empty() {
+                                            t.trim_start_matches('\n').to_string()
+                                        } else {
+                                            t
+                                        };
+                                        if t.is_empty() { continue; }
+                                        if !first_token_logged {
+                                            first_token_logged = true;
+                                            if let Some(t0) = t_llm_post_send.lock().unwrap().as_ref() {
+                                                info!(target: "performance", "[+{}ms] LLM request → first token (TTFT)", t0.elapsed().as_millis());
+                                            }
+                                        }
+                                        llm_text.push_str(&t);
+                                        turn_text.push_str(&t);
+                                        let _ = llm_tx.send(super::frames::PipelineFrame::LLMToken {
+                                            utterance_id: pipeline_id,
+                                            token: t.clone(),
+                                        }).await;
+                                        if let Some(ref tx) = tui_tx {
+                                            tx.send(TuiEvent::AssistantToken(t.clone())).ok();
+                                        }
+                                        if let Some(ref ctrl) = control_broadcast {
+                                            ctrl.send(ControlEvent::LlmToken {
+                                                utterance_id: pipeline_id,
+                                                token: t,
+                                            });
+                                        }
+                                    }
+                                    Some(StreamToken::ToolCall { name, args }) => {
+                                        info!(target: "pipeline", "ToolCall received: name={} args={}", name, args);
+                                        tool_call = Some((name, args));
+                                        break;
+                                    }
+                                    Some(StreamToken::Reasoning(_)) => {
+                                        // Server reasoning channel: never locuted.
+                                    }
+                                    None => {
+                                        let _ = llm_tx.send(super::frames::PipelineFrame::LLMResponseDone {
+                                            utterance_id: pipeline_id,
+                                            full_text: llm_text.clone(),
+                                            end_of_turn: true,
+                                        }).await;
+                                        events.llm_post_finished.notify_one();
+                                        close_turn_ui(
+                                            &mut ui_closed,
+                                            tui_tx.as_ref(),
+                                            control_broadcast.as_ref(),
+                                            pipeline_id,
+                                            &turn_text,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            cancel = cancel_rx.recv() => {
+                                if let Ok(id) = cancel
+                                    && !cancels_turn(id, pipeline_id)
+                                {
+                                    if id != u64::MAX {
+                                        pending_cancels.push_back(id);
+                                    }
+                                    continue;
+                                }
+                                cancelled = true;
+                                drop(token_rx);
+                                stream_handle.abort();
+                                break;
+                            }
                         }
                     }
-                    None => {
-                        final_response = llm_text;
-                        break 'tool_loop;
+
+                    if cancelled {
+                        // Streaming was interrupted before the TTS frame closed
+                        // this turn. Do not persist `llm_text`: the playback
+                        // feedback collector below records only sentences that
+                        // completed before the barge-in.
+                        close_turn_ui(
+                            &mut ui_closed,
+                            tui_tx.as_ref(),
+                            control_broadcast.as_ref(),
+                            pipeline_id,
+                            &turn_text,
+                        );
+                        break 'pipeline;
+                    }
+
+                    match tool_call {
+                        Some((name, args)) => {
+                            if tools.lock().unwrap().is_background(&name) {
+                                // Barge-in cancels a *pending* background dispatch
+                                // (e.g. a `run_deep_task` launch the user
+                                // interrupted before it was sent). A task the deep
+                                // worker already spawned keeps running: the worker
+                                // engine never subscribes to barge-in.
+                                if drain_active_cancels(
+                                    &mut cancel_rx,
+                                    &mut pending_cancels,
+                                    pipeline_id,
+                                ) {
+                                    cancelled = true;
+                                    break 'pipeline;
+                                }
+                                // The narration (llm_text) was already streamed
+                                // token-by-token to the sentence splitter above
+                                // (StreamToken::Content → LLMToken). Re-sending the
+                                // whole thing as a single LLMToken here would
+                                // enqueue it a SECOND time (issue #218: doble TTS).
+                                // So:
+                                //   - narration present → only flush the splitter
+                                //     (LLMResponseDone); an unpunctuated remainder
+                                //     is spoken exactly once, nothing is repeated.
+                                //   - no narration → emit the default fallback ack
+                                //     as a single LLMToken (it was never spoken)
+                                //     then flush.
+                                let had_narration = !should_emit_ack_token(&llm_text);
+                                let ack_text = if had_narration {
+                                    llm_text.clone()
+                                } else {
+                                    "Procesando en segundo plano, le aviso al terminar.".to_string()
+                                };
+                                if !had_narration {
+                                    let _ = llm_tx
+                                        .send(super::frames::PipelineFrame::LLMToken {
+                                            utterance_id: pipeline_id,
+                                            token: ack_text.clone(),
+                                        })
+                                        .await;
+                                    // The fallback ack was never streamed as content:
+                                    // publish it to both chat clients too.
+                                    if let Some(ref tx) = tui_tx {
+                                        tx.send(TuiEvent::AssistantToken(ack_text.clone())).ok();
+                                    }
+                                    if let Some(ref ctrl) = control_broadcast {
+                                        ctrl.send(ControlEvent::LlmToken {
+                                            utterance_id: pipeline_id,
+                                            token: ack_text.clone(),
+                                        });
+                                    }
+                                }
+                                let _ = llm_tx
+                                    .send(super::frames::PipelineFrame::LLMResponseDone {
+                                        utterance_id: pipeline_id,
+                                        full_text: ack_text.clone(),
+                                        // The ack closes the spoken turn: the background
+                                        // result arrives later as a brand-new turn.
+                                        end_of_turn: true,
+                                    })
+                                    .await;
+                                events.llm_post_finished.notify_one();
+
+                                // Background work intentionally stays silent: the
+                                // spoken acknowledgement is the only feedback.
+                                // (A periodic 440 Hz filler competed with TTS and
+                                // stopped on the immediate delegation placeholder.)
+
+                                // Execute the tool directly: background tools spawn the real
+                                // work internally and return a delegation placeholder
+                                // immediately, so awaiting is cheap.
+                                // Unique tool_call_id per delegation (issue #221): pipeline_id
+                                // is fixed per actor and iter resets per turn, so the old
+                                // `bg_{pipeline_id}_{iter}_{name}` reused the same id across
+                                // every delegation in a session — a dozen assistant/tool pairs
+                                // sharing one id in a single prompt violates the OpenAI tool-call
+                                // spec and confuses the model about which call a result belongs to.
+                                let tc_id =
+                                    format!("bg_{}_{}", pipeline_id, uuid::Uuid::new_v4().simple());
+                                let tool_arc = tools.lock().unwrap().get_tool_arc(&name);
+                                let placeholder = match tool_arc {
+                                    Some(tool) => tool.run(&args).await,
+                                    None => format!("Unknown tool: {name}"),
+                                };
+                                info!(
+                                    target: "pipeline",
+                                    "Background tool `{}` finished ({} chars): {:?} [tc_id={}]",
+                                    name, placeholder.len(), placeholder, tc_id
+                                );
+
+                                // Persist the exchange with the FULL tool-call pattern
+                                // (assistant(tool_calls) + tool(result)) so the model
+                                // keeps *calling* `run_hermes` instead of narrating
+                                // delegations. But the persisted `arguments` are
+                                // ABBREVIATED (issue #221): the full rewritten task
+                                // (300-600+ chars) was being carried into every
+                                // subsequent prompt, and the model read its own
+                                // previous rewrites as evidence — producing
+                                // "la búsqueda falló, señor" self-blame and defensive
+                                // re-delegations. A ~120-char description is enough
+                                // to preserve the call pattern without the
+                                // contamination.
+                                let persisted_args = abbreviate_tool_args(&args, 120);
+                                // The ack is added later as an Assistant row only if
+                                // the TTS confirms it was actually spoken. Keeping
+                                // tool-call content null prevents the unspoken ack
+                                // from leaking back through ToolExchanges.
+                                let tool_call_msg = serde_json::json!({
+                                    "role": "assistant",
+                                    "content": serde_json::Value::Null,
+                                    "tool_calls": [{
+                                        "id": tc_id,
+                                        "type": "function",
+                                        "function": {"name": &name, "arguments": persisted_args}
+                                    }]
+                                });
+                                let tool_result_msg = serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc_id,
+                                    "content": placeholder
+                                });
+                                history_exchanges.extend([tool_call_msg, tool_result_msg]);
+                                turn_commit_counter.fetch_add(1, Ordering::SeqCst);
+
+                                // Track subtask + notify main loop (stops filler, updates TUI).
+                                // main.rs skips session/DB persistence for bg_* ids — already
+                                // persisted above.
+                                let description = format!(
+                                    "{}: {}",
+                                    name,
+                                    args.chars().take(80).collect::<String>()
+                                );
+                                let tracker = tools.lock().unwrap().subtask_tracker.clone();
+                                tracker.add(tc_id.clone(), name.clone(), description);
+                                if placeholder.starts_with("Error:")
+                                    || placeholder.starts_with("Unknown tool:")
+                                {
+                                    tracker.fail(&tc_id, placeholder.clone());
+                                } else {
+                                    tracker.complete(&tc_id, placeholder.clone());
+                                }
+                                proactive_tx
+                                    .send(ProactiveEvent::AgentResult {
+                                        task: name.clone(),
+                                        result: placeholder,
+                                        tool_call_id: Some(tc_id),
+                                        correlation_id: String::new(),
+                                    })
+                                    .await
+                                    .ok();
+
+                                // The background result is a brand-new turn: close
+                                // this narration row now so it cannot be merged
+                                // with the future answer. Include tokens from
+                                // earlier foreground iterations when present.
+                                // Session/DB persistence is deferred until playback
+                                // settles below.
+                                let ui_text = if had_narration {
+                                    turn_text.clone()
+                                } else {
+                                    format!("{turn_text}{ack_text}")
+                                };
+                                close_turn_ui(
+                                    &mut ui_closed,
+                                    tui_tx.as_ref(),
+                                    control_broadcast.as_ref(),
+                                    pipeline_id,
+                                    &ui_text,
+                                );
+                                committed = true;
+                                break 'pipeline;
+                            }
+
+                            let tool_for_exec = tools.lock().unwrap().get_tool_arc(&name);
+                            let is_silent = tool_for_exec
+                                .as_ref()
+                                .map(|t| t.is_silent())
+                                .unwrap_or(false);
+                            // Barge-in abandons a running main-agent tool call. The
+                            // deep worker is the deliberate exception: its work is
+                            // detached and never cancelled by barge-in (only the
+                            // pre-dispatch check in the background branch guards a
+                            // launch that had not happened yet).
+                            let result = match tool_for_exec {
+                                Some(tool) => {
+                                    let run = tool.run(&args);
+                                    tokio::pin!(run);
+                                    'tool: loop {
+                                        tokio::select! {
+                                            biased;
+                                            cancel = cancel_rx.recv() => {
+                                                if let Ok(id) = cancel
+                                                    && !cancels_turn(id, pipeline_id)
+                                                {
+                                                    if id != u64::MAX {
+                                                        pending_cancels.push_back(id);
+                                                    }
+                                                    continue 'tool;
+                                                }
+                                                cancelled = true;
+                                                break 'pipeline;
+                                            }
+                                            r = &mut run => break 'tool r,
+                                        }
+                                    }
+                                }
+                                None => format!("Unknown tool: {name}"),
+                            };
+                            info!(target: "pipeline", "Tool[{}] `{}` → {}", iter, name, result);
+
+                            // Inject prompt-build system message exactly once, when "start" action is called.
+                            if name == "set_prompt_build"
+                                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&args)
+                                && parsed["action"].as_str() == Some("start")
+                            {
+                                llm_session.lock().unwrap().add_system_turn(
+                                "[PROMPT-BUILD MODE ACTIVE] You are in prompt-build mode. \
+                                 User messages are instructions to modify the prompt. \
+                                 After changes, call set_prompt_build(action: \"update\"). \
+                                 After saving/copying/sending the prompt, call set_prompt_build(action: \"cancel\"). \
+                                 The current prompt text is in your tool call history."
+                            );
+                            }
+
+                            // Silent tools (e.g. NOOP) suppress all response output.
+                            if is_silent {
+                                info!(
+                                    target: "pipeline",
+                                    "Tool `{}` is silent — suppressing response", name,
+                                );
+                                // Close the spoken turn explicitly: no sentence will
+                                // follow, so the TTS actor must still return to Idle
+                                // and unblock the announcement window.
+                                let _ = sentences_tx
+                                    .send(super::frames::PipelineFrame::LLMResponseDone {
+                                        utterance_id: pipeline_id,
+                                        full_text: String::new(),
+                                        end_of_turn: true,
+                                    })
+                                    .await;
+                                events.llm_post_finished.notify_one();
+                                close_turn_ui(
+                                    &mut ui_closed,
+                                    tui_tx.as_ref(),
+                                    control_broadcast.as_ref(),
+                                    pipeline_id,
+                                    &turn_text,
+                                );
+                                committed = false;
+                                break 'pipeline;
+                            }
+
+                            if let Some(ref tx) = tui_tx {
+                                tx.send(TuiEvent::ToolCall {
+                                    name: name.clone(),
+                                    result: result.clone(),
+                                })
+                                .ok();
+                            }
+                            if let Some(ref ctrl) = control_broadcast {
+                                ctrl.send(ControlEvent::ToolCall {
+                                    name: name.clone(),
+                                    result: result.clone(),
+                                });
+                            }
+
+                            // Flush sentence splitter between pre-tool narration and post-tool response
+                            let _ = llm_tx
+                                .send(PipelineFrame::LLMResponseDone {
+                                    utterance_id: pipeline_id,
+                                    full_text: String::new(),
+                                    // Mid-turn: the tool result continues this spoken
+                                    // turn, so the TTS FSM must NOT return to Idle.
+                                    end_of_turn: false,
+                                })
+                                .await;
+
+                            let tool_call_id = format!("call_{}_{}", name, iter);
+                            let content_value = if llm_text.trim().is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                serde_json::Value::String(llm_text.clone())
+                            };
+                            messages.push(serde_json::json!({
+                                "role": "assistant",
+                                "content": content_value,
+                                "tool_calls": [{
+                                    "id": tool_call_id,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args}
+                                }]
+                            }));
+                            messages.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": result
+                            }));
+                            // Persist the protocol exchange without the generated
+                            // narration; spoken text is committed once as the
+                            // Assistant row after TTS settlement.
+                            history_exchanges.push(serde_json::json!({
+                                "role": "assistant",
+                                "content": serde_json::Value::Null,
+                                "tool_calls": [{
+                                    "id": tool_call_id,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args}
+                                }]
+                            }));
+                            history_exchanges.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": result
+                            }));
+
+                            if drain_active_cancels(
+                                &mut cancel_rx,
+                                &mut pending_cancels,
+                                pipeline_id,
+                            ) {
+                                cancelled = true;
+                                break 'pipeline;
+                            }
+                        }
+                        None => {
+                            final_response = llm_text;
+                            break 'tool_loop;
+                        }
                     }
                 }
-            }
 
-            if final_response.is_empty() || cancelled {
-                break 'pipeline;
-            }
+                if final_response.is_empty() || cancelled {
+                    break 'pipeline;
+                }
 
-            info!(
-                target: "pipeline",
-                "[pipe={}] Assistant generated ({} chars); awaiting playback before history commit",
-                pipeline_id, final_response.len()
-            );
-            committed = true;
-        }
+                info!(
+                    target: "pipeline",
+                    "[pipe={}] Assistant generated ({} chars); awaiting playback before history commit",
+                    pipeline_id, final_response.len()
+                );
+                committed = true;
+            }
+        } // if speculative promotion
 
         // Every turn closes its assistant row exactly once. Paths that already
         // emitted `AssistantDone`/`LlmDone` are no-ops; the remaining early

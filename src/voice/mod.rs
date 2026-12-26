@@ -18,6 +18,7 @@
 pub mod controller;
 pub mod eot;
 pub mod policy;
+pub mod speculation;
 
 #[cfg(test)]
 mod tests;
@@ -112,6 +113,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
     let (playback_feedback_tx, playback_feedback_rx) =
         mpsc::unbounded_channel::<seneschal_core::pipeline::PlaybackFeedback>();
     let (voice_tx, voice_rx) = mpsc::channel::<VoiceInput>(64);
+    let (speculation_tx, speculation_rx) = mpsc::channel(16);
 
     let tts_has_device = deps.audio_output.has_device();
     let tui_for_llm = deps.tui_tx.clone();
@@ -208,6 +210,35 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
         });
     }
 
+    // ── Private speculation worker ────────────────────────────────────────────
+    // Prepars the LLM response and first TTS clause while the user finishes
+    // speaking. It is invisible to TUI/Control/history/tools until the LLM
+    // actor promotes it on an exact lexical final match.
+    {
+        let events = Arc::clone(&deps.events);
+        let llm_client = Arc::clone(&deps.llm_client);
+        let llm_session = Arc::clone(&deps.llm_session);
+        let tools = Arc::clone(&deps.tools);
+        let tts = Arc::clone(&deps.tts);
+        let config = deps.config.clone();
+        let temperature = deps.llm_temperature;
+        let thinking = deps.llm_thinking;
+        tokio::spawn(async move {
+            speculation::speculation_task(
+                events,
+                speculation_rx,
+                llm_client,
+                llm_session,
+                tools,
+                tts,
+                config,
+                temperature,
+                thinking,
+            )
+            .await;
+        });
+    }
+
     // ── Controller stage: STT events → one transcript per accepted turn ──────
     let playback_duck = deps.audio_output.duck_flag();
     let controller = VoiceController::new(VoiceControllerDeps {
@@ -230,6 +261,7 @@ pub fn start(deps: VoicePipelineDeps) -> VoicePipelineHandle {
         last_speech_at: Arc::clone(&deps.last_speech_at),
         non_user_streak: Arc::clone(&deps.non_user_streak),
         source_sample_rate: deps.source_sample_rate,
+        speculation_tx: Some(speculation_tx),
     });
     tokio::spawn(controller.run(voice_rx));
 

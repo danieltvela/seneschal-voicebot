@@ -4058,7 +4058,13 @@ fn build_runtime_capabilities(
         interruption_mode: config.interruption_mode.clone(),
         turn_commit_grace_ms: config.turn_commit_grace_ms,
         turn_max_hold_ms: config.turn_max_hold_ms,
-        partial_interruption: config.stt_provider != "nemotron" && config.stt_live_enabled,
+        partial_interruption: if config.stt_provider == "nemotron" {
+            config.stt_realtime_partials
+        } else {
+            config.stt_live_enabled
+        },
+        speculation_enabled: config.speculation_enabled,
+        clause_streaming_tts: true,
         backchannels_enabled: false,
         voice_capture_enabled: voice_capture::is_enabled(),
         deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {

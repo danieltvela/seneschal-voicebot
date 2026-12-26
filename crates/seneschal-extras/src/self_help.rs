@@ -204,6 +204,12 @@ pub struct RuntimeCapabilities {
     /// True when the active STT path emits live partials usable to classify
     /// interruption before the final (e.g. Parakeet with live enabled).
     pub partial_interruption: bool,
+    /// True when the streaming cascade is allowed to prepare private
+    /// speculative LLM/TTS work from stable partials.
+    pub speculation_enabled: bool,
+    /// True when TTS text is emitted at clause boundaries instead of waiting
+    /// for a full sentence.
+    pub clause_streaming_tts: bool,
     /// Backchannels/re-engage are disabled in the effective runtime.
     pub backchannels_enabled: bool,
     /// Local diagnostic audio/event capture is enabled by `VOICE_CAPTURE_DIR`.
@@ -490,10 +496,12 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     output.push_str(&format!("STT: {}\n", format_provider(&capabilities.stt)));
     output.push_str(&format!("TTS: {}\n", format_provider(&capabilities.tts)));
     output.push_str(&format!(
-        "Turnos: perfil={}; interrupción={}; parciales={}; backchannels={}; gracia={}ms; max_hold={}ms; presupuesto=desde fin de habla\n",
+        "Turnos: perfil={}; interrupción={}; parciales={}; especulación={}; tts_por_cláusulas={}; backchannels={}; gracia={}ms; max_hold={}ms; presupuesto=desde fin de habla\n",
         empty_as_dash(&capabilities.turn_policy),
         empty_as_dash(&capabilities.interruption_mode),
         enabled_label(capabilities.partial_interruption),
+        enabled_label(capabilities.speculation_enabled),
+        enabled_label(capabilities.clause_streaming_tts),
         enabled_label(capabilities.backchannels_enabled),
         capabilities.turn_commit_grace_ms,
         capabilities.turn_max_hold_ms,
@@ -783,9 +791,11 @@ mod tests {
             },
             turn_policy: "conversation".into(),
             interruption_mode: "adaptive".into(),
-            turn_commit_grace_ms: 2_000,
-            turn_max_hold_ms: 4_000,
+            turn_commit_grace_ms: 800,
+            turn_max_hold_ms: 2_000,
             partial_interruption: true,
+            speculation_enabled: true,
+            clause_streaming_tts: true,
             backchannels_enabled: false,
             voice_capture_enabled: false,
             deep_worker: None,

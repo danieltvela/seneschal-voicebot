@@ -475,6 +475,7 @@ mod tests {
             language: "es".to_string(),
             connect_timeout: Duration::from_secs(2),
             http_timeout: Duration::from_secs(2),
+            realtime_partials: false,
             preroll_ms: DEFAULT_PREROLL_MS,
             hold_ms: DEFAULT_HOLD_MS,
             onset_peak: DEFAULT_ONSET_PEAK,

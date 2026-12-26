@@ -317,6 +317,26 @@ impl TurnPolicy {
         eot_p: Option<f32>,
         timing: TurnFinalTiming,
     ) -> TurnAction {
+        self.on_final_at_with_stable(seq, text, audio, is_active, eot_p, timing, false)
+    }
+
+    /// Register an authoritative final with one extra causal signal: whether
+    /// the streaming partials already matched the final lexically before the
+    /// acoustic close. Because the VAD has already waited its silence timeout,
+    /// a confirmed stable partial is strong evidence of a completed turn and
+    /// skips the extra commit grace (unless the optional audio EOT scorer says
+    /// the turn is still very likely incomplete).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_final_at_with_stable(
+        &mut self,
+        seq: u64,
+        text: String,
+        audio: Arc<Vec<f32>>,
+        is_active: bool,
+        eot_p: Option<f32>,
+        timing: TurnFinalTiming,
+        stable_partial_confirmed: bool,
+    ) -> TurnAction {
         let profile = self.config.profile;
 
         {
@@ -363,6 +383,17 @@ impl TurnPolicy {
             self.deadline_is_max = false;
             self.deadline_uses_command_bounds = command_bounds;
             return TurnAction::None;
+        }
+
+        let low_eot = matches!(latest.eot_p, Some(p) if p <= self.config.eot_p_low);
+        if stable_partial_confirmed && !low_eot {
+            self.deadline = None;
+            self.deadline_is_max = false;
+            self.deadline_uses_command_bounds = command_bounds;
+            return match self.take_pending() {
+                Some(turn) => TurnAction::Dispatch(turn),
+                None => TurnAction::None,
+            };
         }
 
         let (delay, deadline_is_max) = self.delay_decision(latest.eot_p);
@@ -1036,6 +1067,58 @@ mod tests {
         policy.on_start(1, now);
         assert_eq!(policy.bounds(), (300, 1_500));
         assert!(policy.deadline_uses_command_bounds() || policy.profile() == TurnProfile::Command);
+    }
+
+    #[test]
+    fn partial_confirmed_final_dispatches_without_extra_grace() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, now);
+        let action = policy.on_final_at_with_stable(
+            1,
+            "hola".to_string(),
+            Arc::new(vec![0.0; 1_600]),
+            true,
+            Some(0.9),
+            TurnFinalTiming {
+                closed_at: Some(now),
+                speech_end_at: Some(now),
+                final_at: now,
+            },
+            true,
+        );
+        let turn = match action {
+            TurnAction::Dispatch(turn) => turn,
+            other => panic!("expected immediate Dispatch, got {other:?}"),
+        };
+        assert_eq!(turn.text(), "hola");
+        assert!(policy.deadline().is_none());
+    }
+
+    #[test]
+    fn partial_confirmation_does_not_override_a_low_audio_eot_score() {
+        let now = Instant::now();
+        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
+        policy.on_start(1, now);
+        let action = policy.on_final_at_with_stable(
+            1,
+            "quiero contarte".to_string(),
+            Arc::new(vec![0.0; 1_600]),
+            true,
+            Some(0.1),
+            TurnFinalTiming {
+                closed_at: Some(now),
+                speech_end_at: Some(now),
+                final_at: now,
+            },
+            true,
+        );
+        match action {
+            TurnAction::Wait { deadline } => {
+                assert_eq!(deadline, now + Duration::from_millis(3_000));
+            }
+            other => panic!("expected low-EOT Wait, got {other:?}"),
+        }
     }
 
     #[test]

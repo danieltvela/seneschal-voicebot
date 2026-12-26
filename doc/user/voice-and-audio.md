@@ -41,11 +41,48 @@ Ajustes relevantes:
 El cierre acústico no es el cierre del turno. El presupuesto de commit se mide
 desde el final real del habla, contabilizando el cierre del VAD y el ASR. Con
 Parakeet (`STT_PROVIDER=parakeet` y `STT_LIVE_ENABLED=1`) se emiten parciales
-en vivo que el controlador usa para clasificar interrupciones; nunca se envían
-al LLM ni se guardan como turno. Si el decodificado final devuelve texto vacío
-pero había un parcial en vivo con contenido, se usa ese parcial como texto
-final para no perder el cierre de la frase. El resto de proveedores locales
-conservan la misma ruta de segmentos.
+en vivo para clasificar interrupciones y alimentar el seguimiento de prefijo
+estable; nunca se guardan como turno. Si el decodificado final devuelve texto
+vacío pero había un parcial en vivo con contenido, se usa ese parcial como
+texto final para no perder el cierre de la frase.
+
+### Cascada en streaming
+
+El pipeline combina streaming continuo con commit autoritativo del turno:
+
+- **Parciales en vivo**: con `STT_PROVIDER=nemotron`, el runtime abre una
+  conexión WebSocket de solo lectura contra
+  `{STT_URL}/v1/audio/transcriptions/realtime` (`STT_REALTIME_PARTIALS=1`)
+  para recibir hipótesis parciales. Si el servicio no soporta streaming
+  (por ejemplo un modelo SALM) o no está disponible, la conexión se desactiva
+  o se reintenta y el resultado REST final sigue siendo la única fuente
+  autoritativa. Los proveedores locales legacy (Parakeet/Whisper) siguen
+  usando sus decodificaciones parciales con `STT_LIVE_INTERVAL_MS=300`.
+- **Final confirmado por parciales**: si la última hipótesis parcial coincide
+  léxicamente con el final autoritativo y el VAD ya cerró por silencio, el
+  turno se despacha sin esperar la gracia extra (`TURN_COMMIT_GRACE_MS=800`
+  por defecto desde el fin real del habla, `TURN_MAX_HOLD_MS=2000`). Un EOT
+  de audio con confianza baja sigue mandando esperar.
+- **Especulación privada**: con `SPECULATION_ENABLED=1`, al estabilizarse unos
+  parciales (pausa de `SPECULATION_STALL_MS`) o en el cierre acústico, un
+  worker privado puede preparar la respuesta del LLM y la primera cláusula
+  del TTS. Ese trabajo no se muestra, no se reproduce, no ejecuta herramientas
+  y no entra en la historia; solo se promueve si el final tiene exactamente
+  las mismas palabras (ignorando puntuación, mayúsculas y espacios). Una
+  llamada a herramienta, un timeout o cualquier cambio léxico lo descartan.
+- **TTS por cláusulas**: el texto del LLM se trocea en una primera cláusula
+  corta (separador de coma o fin de frase) y después en frases completas, sin
+  partir números ni horas. Si la primera cláusula de una respuesta
+  especulativa promovida ya se sintetizó en privado, se reproduce sin volver a
+  sintetizarla.
+- **Sin AEC**: este modo está pensado para hardware con cancelación de eco o
+  auriculares. El proyecto no implementa AEC por software; con altavoces
+  abiertos el eco puede entrar por el micrófono y confundir al VAD/STT.
+
+La instantánea de `seneschal_help` (`action=capabilities`) muestra si los
+parciales, la especulación y el TTS por cláusulas están activos. Los ajustes
+`SPECULATION_*` son de reinicio, no secretos y se pueden desactivar con
+`SPECULATION_ENABLED=0` para volver al comportamiento sin especulación.
 
 ## Salida y TTS
 

@@ -41,7 +41,7 @@ use seneschal_core::audio::buffer::AudioBuffer;
 use seneschal_core::audio::filler::FillerController;
 use seneschal_core::pipeline::{
     AnnouncementWindow, CONTROLLED_TURN_BASE, DispatchOrigin, PipelineEvents, PipelineFrame,
-    PipelineState,
+    PipelineState, SpeculationCue, StablePrefixTracker, lexical_key,
 };
 use seneschal_core::stt::{NoSpeechGate, SpeechEvent};
 use seneschal_extras::analysis::identity::{IdentityAnalyzer, IdentityResult};
@@ -97,6 +97,9 @@ pub struct VoiceControllerDeps {
     pub non_user_streak: Arc<Mutex<u8>>,
     /// Sample rate of the PCM delivered in [`VoiceInput::Audio`].
     pub source_sample_rate: u32,
+    /// Optional sink for private speculation cues. `None` disables
+    /// speculation in unit fixtures that only exercise controller state.
+    pub speculation_tx: Option<mpsc::Sender<SpeculationCue>>,
 }
 
 /// Final transcript waiting for the user to stop speaking before dispatch.
@@ -182,6 +185,17 @@ pub struct VoiceController {
     /// single ambiguous word keeps playback ducked until another partial or
     /// the authoritative final confirms or discards it.
     pending_interruptions: BTreeMap<u64, bool>,
+
+    // ── Streaming cascade / private speculation ──────────────────────────────
+    /// Current segment's stable-prefix tracker fed by live partials.
+    partial_tracker: Option<StablePrefixTracker>,
+    /// Timer that fires after a partial-stability pause to start speculation.
+    speculation_deadline: Option<Instant>,
+    /// Last stable prefix key already sent for speculation in this segment.
+    last_speculation_key: Option<String>,
+    /// Sink for private speculation cues (the worker also checks the assistant
+    /// is idle before launching anything).
+    speculation_tx: Option<mpsc::Sender<SpeculationCue>>,
 }
 
 impl VoiceController {
@@ -201,6 +215,8 @@ impl VoiceController {
             max_hold_ms = deps.config.turn_max_hold_ms,
             eot_scorer = eot_scorer.is_some(),
             interruption_mode = %deps.config.interruption_mode,
+            speculation = deps.config.speculation_enabled,
+            speculation_stall_ms = deps.config.speculation_stall_ms,
             "Conversational turn policy configured"
         );
         Self {
@@ -241,6 +257,10 @@ impl VoiceController {
             eot_scorer,
             playback_duck: deps.playback_duck,
             pending_interruptions: BTreeMap::new(),
+            partial_tracker: None,
+            speculation_deadline: None,
+            last_speculation_key: None,
+            speculation_tx: deps.speculation_tx,
         }
     }
 
@@ -355,6 +375,9 @@ impl VoiceController {
                 self.active_segment_seq = segment_seq;
                 self.t_speech_start = Some(Instant::now());
                 *self.last_speech_at.lock().unwrap() = Instant::now();
+                self.partial_tracker = Some(StablePrefixTracker::new(segment_seq));
+                self.speculation_deadline = None;
+                self.last_speculation_key = None;
                 self.speech_open = true;
                 // A renewed onset continues the held logical turn and cancels
                 // any pending commit deadline: the user is speaking again.
@@ -450,6 +473,12 @@ impl VoiceController {
                     // close, not at the later ASR final.
                     *self.t_vad_end.lock().unwrap() = Some(closed_at);
                 }
+                // The acoustic close is strong (if not sufficient) evidence of
+                // end-of-turn. Start private downstream work immediately with
+                // the stable partial prefix; it becomes audible/persistent only
+                // after the authoritative final lexically confirms it.
+                self.speculation_deadline = None;
+                self.maybe_emit_speculation();
                 self.start_early_eot(segment_seq, &audio);
             }
 
@@ -477,6 +506,8 @@ impl VoiceController {
                 if segment_seq == self.active_segment_seq {
                     *self.t_vad_end.lock().unwrap() = Some(now);
                 }
+                self.speculation_deadline = None;
+                self.maybe_emit_speculation();
                 self.start_early_eot(segment_seq, &audio);
             }
 
@@ -489,6 +520,19 @@ impl VoiceController {
                 let closed_at = self.utterance_closed_at.remove(&segment_seq);
                 let speech_end_at = self.utterance_speech_end_at.remove(&segment_seq);
                 let text = quality.text.trim().to_string();
+                // Partial-confirmed EOT: the latest streaming hypothesis had
+                // already stabilized at least one word and matches the
+                // authoritative final lexically. VAD close already waited its
+                // silence timeout, so this skips the extra commit grace.
+                let stable_confirmed = is_active
+                    && self.partial_tracker.as_ref().is_some_and(|tracker| {
+                        tracker.segment_seq() == segment_seq && tracker.confirms_final(&text)
+                    });
+                if is_active {
+                    self.partial_tracker = None;
+                    self.speculation_deadline = None;
+                    self.last_speculation_key = None;
+                }
 
                 if is_active {
                     self.speech_open = false;
@@ -640,7 +684,7 @@ impl VoiceController {
                     "Final transcript added to logical turn"
                 );
                 let final_at = Instant::now();
-                let action = self.turn_policy.on_final_at(
+                let action = self.turn_policy.on_final_at_with_stable(
                     segment_seq,
                     text,
                     Arc::clone(&audio),
@@ -651,6 +695,7 @@ impl VoiceController {
                         speech_end_at,
                         final_at,
                     },
+                    stable_confirmed,
                 );
                 self.turn_deadline = self.turn_policy.deadline();
 
@@ -717,6 +762,9 @@ impl VoiceController {
                 self.eot_tasks.remove(&segment_seq);
                 self.speaker_tasks.remove(&segment_seq);
                 if is_active {
+                    self.partial_tracker = None;
+                    self.speculation_deadline = None;
+                    self.last_speculation_key = None;
                     self.speech_open = false;
                     self.legacy_audio.clear();
                     self.t_speech_start = None;
@@ -753,11 +801,103 @@ impl VoiceController {
                 }
             }
 
-            // Parakeet/legacy partials are used only to classify an
-            // interruption while the assistant is active. They never become a
-            // turn, never reach the LLM and are not stored as history.
-            SpeechEvent::Speech(partial) => self.handle_partial(&partial),
+            // Live partials feed the stable-prefix tracker for early EOT and
+            // private speculation; they never become a turn, history or a
+            // direct LLM/TTS input by themselves.
+            SpeechEvent::Speech(partial) => {
+                self.track_partial(&partial);
+                self.schedule_speculation_after_partial();
+                self.handle_partial(&partial);
+            }
             SpeechEvent::Shadow(_) => {}
+        }
+    }
+
+    /// Feed a live partial into the active segment's stable-prefix tracker.
+    fn track_partial(&mut self, partial: &seneschal_core::stt::PartialTranscript) {
+        if self.active_segment_seq == 0 || partial.segment_seq != self.active_segment_seq {
+            return;
+        }
+        let tracker = self
+            .partial_tracker
+            .get_or_insert_with(|| StablePrefixTracker::new(partial.segment_seq));
+        if tracker.segment_seq() != partial.segment_seq {
+            *tracker = StablePrefixTracker::new(partial.segment_seq);
+            self.last_speculation_key = None;
+        }
+        tracker.update(partial.revision, &partial.text);
+    }
+
+    /// True when the assistant is speaking or a committed turn is in flight;
+    /// speculation must never compete with an active response.
+    fn assistant_is_active(&self) -> bool {
+        matches!(
+            *self.state_rx.borrow(),
+            PipelineState::Thinking { .. } | PipelineState::Speaking { .. }
+        ) || self.pending_turn_id.is_some()
+            || self.announcement_window.lock().unwrap().has_active_audio()
+    }
+
+    /// Arm the partial-stability timer after a partial update. If no newer
+    /// partial arrives within `SPECULATION_STALL_MS`, the controller treats
+    /// the pause as likely end-of-turn and asks for private preparation.
+    fn schedule_speculation_after_partial(&mut self) {
+        if !self.config.speculation_enabled || self.speculation_tx.is_none() {
+            self.speculation_deadline = None;
+            return;
+        }
+        let Some(tracker) = self.partial_tracker.as_ref() else {
+            return;
+        };
+        let stable = tracker.stable();
+        if stable.word_count < self.config.speculation_min_words || self.assistant_is_active() {
+            self.speculation_deadline = None;
+            return;
+        }
+        let stall = Duration::from_millis(self.config.speculation_stall_ms.max(1));
+        self.speculation_deadline = Some(Instant::now() + stall);
+    }
+
+    /// Send a speculation cue for the current stable prefix when one is due.
+    /// Deduplicated per segment/stable key; the worker enforces its own
+    /// timeout and the LLM actor promotes only an exact lexical final match.
+    fn maybe_emit_speculation(&mut self) {
+        self.speculation_deadline = None;
+        if !self.config.speculation_enabled {
+            return;
+        }
+        let Some(tx) = self.speculation_tx.as_ref() else {
+            return;
+        };
+        if self.assistant_is_active() {
+            return;
+        }
+        let Some(tracker) = self.partial_tracker.as_ref() else {
+            return;
+        };
+        let stable = tracker.stable();
+        let latest = tracker.latest_text().trim().to_string();
+        if stable.word_count < self.config.speculation_min_words || latest.is_empty() {
+            return;
+        }
+        let key = lexical_key(&latest);
+        if key.is_empty() || self.last_speculation_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let seq = tracker.segment_seq();
+        let cue = SpeculationCue {
+            segment_seq: seq,
+            text: latest,
+        };
+        if tx.try_send(cue).is_ok() {
+            info!(
+                target: "performance",
+                seq,
+                stable_words = stable.word_count,
+                key = %key,
+                "Private speculation cue emitted"
+            );
+            self.last_speculation_key = Some(key);
         }
     }
 
@@ -961,14 +1101,24 @@ impl VoiceController {
         }
     }
 
-    /// The only controller timer is the turn commit deadline.
+    /// Earliest of the turn commit deadline and the partial-stability timer.
     fn next_timer_deadline(&self) -> Option<Instant> {
-        self.turn_deadline
+        match (self.turn_deadline, self.speculation_deadline) {
+            (Some(turn), Some(spec)) => Some(turn.min(spec)),
+            (turn, spec) => turn.or(spec),
+        }
     }
 
-    /// Service the commit timer. Called from the `run` select loop and directly
-    /// by the timer tests.
+    /// Service the commit and partial-stability timers. Called from the `run`
+    /// select loop and directly by the timer tests.
     pub async fn handle_timer(&mut self) {
+        let now = Instant::now();
+        if self
+            .speculation_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.maybe_emit_speculation();
+        }
         if self
             .turn_deadline
             .is_some_and(|deadline| deadline <= Instant::now())
@@ -1289,6 +1439,13 @@ impl VoiceController {
             self.play_cancel.store(true, Ordering::SeqCst);
         }
         self.events.barge_in_tx.send(cancel_id).ok();
+        // Private work prepared against the interrupted conversation snapshot
+        // must not survive a floor-taking interruption. An idle acoustic onset
+        // (no active turn/audio) does not invalidate an upcoming turn's cue.
+        if target.is_some() || has_active_audio {
+            self.events.speculation.discard_all();
+            self.events.pre_synth.discard_all();
+        }
         self.set_duck(false);
         let mut window = self.announcement_window.lock().unwrap();
         window.interrupt();
@@ -1444,6 +1601,7 @@ mod tests {
         announcement: Arc<Mutex<AnnouncementWindow>>,
         conv_mode: SharedConversationMode,
         ambient: Arc<Mutex<AmbientBuffer>>,
+        speculation_rx: mpsc::Receiver<SpeculationCue>,
     }
 
     fn config() -> Config {
@@ -1463,6 +1621,7 @@ mod tests {
 
     fn fixture_with_config(config: Config) -> Fixture {
         let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let (speculation_tx, speculation_rx) = mpsc::channel(16);
         let events = Arc::new(PipelineEvents::new());
         let barge_rx = events.barge_in_tx.subscribe();
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
@@ -1498,6 +1657,7 @@ mod tests {
             last_speech_at: Arc::new(Mutex::new(Instant::now())),
             non_user_streak: Arc::new(Mutex::new(0)),
             source_sample_rate: 16_000,
+            speculation_tx: Some(speculation_tx),
         });
         Fixture {
             controller,
@@ -1511,6 +1671,7 @@ mod tests {
             announcement,
             conv_mode,
             ambient,
+            speculation_rx,
         }
     }
 
@@ -2595,5 +2756,75 @@ mod tests {
             recv_transcript(&mut f.transcript_rx).await.as_deref(),
             Some("déjame pensar ya lo tengo")
         );
+    }
+
+    #[tokio::test]
+    async fn partial_stability_emits_private_speculation_cue_at_acoustic_close() {
+        let mut f = fixture();
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::Speech(
+                seneschal_core::stt::PartialTranscript::new(1, 1, "hola que"),
+            ))
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::Speech(
+                seneschal_core::stt::PartialTranscript::new(1, 2, "hola que tal"),
+            ))
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1_600]),
+                trailing_silence: 0,
+            })
+            .await;
+        let cue = tokio::time::timeout(Duration::from_millis(100), f.speculation_rx.recv())
+            .await
+            .expect("cue emitted")
+            .expect("channel open");
+        assert_eq!(cue.segment_seq, 1);
+        assert_eq!(cue.text, "hola que tal");
+    }
+
+    #[tokio::test]
+    async fn stable_partial_matching_final_dispatches_without_commit_grace() {
+        let mut f = fixture_with_config(conversation_config());
+        f.controller
+            .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::Speech(
+                seneschal_core::stt::PartialTranscript::new(1, 1, "hola que"),
+            ))
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::Speech(
+                seneschal_core::stt::PartialTranscript::new(1, 2, "hola que tal"),
+            ))
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::UtteranceReady {
+                segment_seq: 1,
+                audio: Arc::new(vec![0.1; 1_600]),
+                trailing_silence: 0,
+            })
+            .await;
+        f.controller
+            .handle_speech(SpeechEvent::SpeechEnd {
+                segment_seq: 1,
+                quality: quality("Hola que tal."),
+            })
+            .await;
+        let text = tokio::time::timeout(
+            Duration::from_millis(100),
+            recv_transcript(&mut f.transcript_rx),
+        )
+        .await
+        .expect("transcript dispatched immediately")
+        .expect("transcript");
+        assert_eq!(text, "Hola que tal.");
     }
 }

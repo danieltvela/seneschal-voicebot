@@ -21,6 +21,12 @@ concierge o a especialistas externos.
 - `STT_PROVIDER`: `nemotron` por defecto; también `whisper`, `parakeet`,
   `speech` y `openai` cuando la compilación los incluye.
 - `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`, `STT_API_KEY`.
+- `STT_REALTIME_PARTIALS` (por defecto activo): parciales WebSocket de
+  `nemotron-asr`; el final REST sigue siendo autoritativo.
+- `SPECULATION_ENABLED`, `SPECULATION_MIN_WORDS`, `SPECULATION_STALL_MS`,
+  `SPECULATION_TIMEOUT_MS`, `SPECULATION_PRE_SYNTH`: preparación privada de
+  la respuesta y de la primera cláusula TTS para bajar la latencia sin
+  reproducir nada antes del final confirmado.
 - `STT_UPLOAD_MAX_TAIL_MS` limita opcionalmente el silencio final del WAV de
   Nemotron sin recortar el PCM interno.
 - `WHISPER_MODEL`, `PARAKEET_MODEL_DIR` para proveedores legacy.

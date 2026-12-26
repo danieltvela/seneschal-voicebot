@@ -65,6 +65,7 @@ fn config(base_url: String, language: &str) -> AsrConfig {
         language: language.to_string(),
         connect_timeout: Duration::from_secs(5),
         http_timeout: Duration::from_secs(15),
+        realtime_partials: false,
         preroll_ms: 300,
         hold_ms: 800,
         onset_peak: 0.02,

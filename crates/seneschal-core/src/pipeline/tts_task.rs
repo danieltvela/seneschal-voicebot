@@ -195,6 +195,10 @@ pub async fn tts_task(
                 // external agents) were never announced.
                 announcement_window.lock().unwrap().start_playback();
 
+                // Phase 2: a promoted speculative answer may already have its
+                // first clause synthesized privately. Use it only when this
+                // exact clause is still present (lexical key match + TTL).
+                let pre_synth = events.pre_synth.take(&sentence);
                 let outcome = exec_sentence(
                     &tts,
                     &audio_output,
@@ -207,6 +211,7 @@ pub async fn tts_task(
                         has_audio_device,
                         utterance_id,
                     },
+                    pre_synth,
                 )
                 .await;
 
@@ -323,6 +328,7 @@ async fn exec_sentence(
     remote_tts_tx: &RemoteTtsTx,
     events: &Arc<PipelineEvents>,
     args: &TtsEngineStreamArgs<'_>,
+    pre_synth: Option<crate::pipeline::speculation::CachedAudio>,
 ) -> SentenceOutcome {
     // Subscribe *before* synthesis so a barge-in that lands while the model is
     // synthesizing is never lost (the subscription must exist when the
@@ -331,21 +337,31 @@ async fn exec_sentence(
     // any audio is played.
     let mut cancel_rx = events.barge_in_tx.subscribe();
 
-    let synth_result = {
-        let engine_guard = tts.read().await;
-        let synth = engine_guard.synthesize_stream(args.sentence);
-        tokio::pin!(synth);
-        'synth: loop {
-            tokio::select! {
-                biased;
-                cancel = cancel_rx.recv() => {
-                    let cancel_id = cancel.ok().unwrap_or(0);
-                    if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
-                        continue 'synth;
+    let synth_result = match pre_synth {
+        Some(cached) => {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(cached.samples.as_ref().clone());
+            Ok(crate::tts::TtsStreamHandle {
+                rx,
+                sample_rate: cached.sample_rate,
+            })
+        }
+        None => {
+            let engine_guard = tts.read().await;
+            let synth = engine_guard.synthesize_stream(args.sentence);
+            tokio::pin!(synth);
+            'synth: loop {
+                tokio::select! {
+                    biased;
+                    cancel = cancel_rx.recv() => {
+                        let cancel_id = cancel.ok().unwrap_or(0);
+                        if cancel_id != 0 && !cancel_matches(cancel_id, args.utterance_id) {
+                            continue 'synth;
+                        }
+                        return SentenceOutcome::Cancelled(cancel_id);
                     }
-                    return SentenceOutcome::Cancelled(cancel_id);
+                    r = &mut synth => break 'synth r,
                 }
-                r = &mut synth => break 'synth r,
             }
         }
     };
@@ -1316,6 +1332,86 @@ mod state_tests {
             vec![PlaybackFeedback::TurnSettled { utterance_id: 1 }]
         );
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_synthesized_first_clause_skips_tts_engine() {
+        let events = Arc::new(PipelineEvents::new());
+        events.pre_synth.put("Hola.", vec![0.1, 0.1, 0.1], 22050);
+        let (state_tx, mut state_rx) = watch::channel(PipelineState::Thinking { utterance_id: 1 });
+        let (tx, rx) = mpsc::channel::<PipelineFrame>(16);
+        let (mock, captured) = MockTts::new();
+        let (feedback_tx, mut feedback_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(tts_task(
+            Arc::clone(&events),
+            Arc::new(state_tx),
+            Arc::new(Mutex::new(None)),
+            rx,
+            Arc::new(tokio::sync::RwLock::new(TtsEngine::Mock(mock))),
+            Arc::new(AudioOutput::null()),
+            22050,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            None,
+            Arc::new(Mutex::new(AnnouncementWindow::new())),
+            Arc::new(tokio::sync::Mutex::new(None)),
+            feedback_tx,
+        ));
+
+        send(
+            &tx,
+            PipelineFrame::SentenceReady {
+                utterance_id: 1,
+                sentence: "Hola.".into(),
+            },
+        )
+        .await;
+        send(
+            &tx,
+            PipelineFrame::LLMResponseDone {
+                utterance_id: 1,
+                full_text: "Hola.".into(),
+                end_of_turn: true,
+            },
+        )
+        .await;
+
+        let mut played = false;
+        let mut settled = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !(played && settled) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "tts task did not settle in time");
+            match tokio::time::timeout(remaining, feedback_rx.recv()).await {
+                Ok(Some(PlaybackFeedback::SentencePlayed {
+                    utterance_id: 1,
+                    sentence,
+                })) => {
+                    assert_eq!(sentence, "Hola.");
+                    played = true;
+                }
+                Ok(Some(PlaybackFeedback::TurnSettled { utterance_id: 1 })) => settled = true,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            played && settled,
+            "expected sentence + turn settle feedback"
+        );
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "cached clause must not call TTS synthesis again"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !matches!(*state_rx.borrow(), PipelineState::Idle) {
+            assert!(tokio::time::Instant::now() < deadline, "FSM did not idle");
+            state_rx.changed().await.unwrap();
+        }
         handle.abort();
     }
 }

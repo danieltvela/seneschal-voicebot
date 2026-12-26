@@ -30,7 +30,8 @@ Mic → normalise mono 16 kHz → local VadSegmenter
 ```
 
 - The local VAD owns both acoustic boundaries. The server-side VAD/endpointer
-  is not consulted.
+  is not consulted for turn boundaries; realtime partials are a best-effort
+  side channel and never cancel local VAD/ASR.
 - `SpeechStart` fires on the first above-threshold probe (acoustic onset), before
   confirmation and before any network work.
 - `UtteranceReady` carries the complete PCM for that segment, including real
@@ -44,18 +45,24 @@ Mic → normalise mono 16 kHz → local VadSegmenter
   shared encoder/predictor state, so there is no per-utterance stream reset,
   `clear`/`commit` exchange, keepalive, late final from another transport or
   cross-utterance contamination.
-- Legacy local providers (including Parakeet with `STT_LIVE_ENABLED=1`) may
-  emit live partials while the user speaks. The controller consumes them only
-  to classify an adaptive interruption while the assistant is active. Playback
-  is ducked at onset; an explicit stop phrase or a partial with three or more
-  words cancels immediately, while a one/two-word fragment waits for another
-  partial or the authoritative final. Empty/filler finals restore playback.
-  Partials never reach the LLM, are stored in history or commit a turn by
-  themselves. A live snapshot that covers every spoken sample may be reused as
-  the authoritative `SpeechEnd` text, and if the full final decode returns
-  empty the last non-empty live snapshot for that segment is promoted to the
-  final instead of silently dropping the utterance. Nemotron emits no
-  partials.
+- Live partials come from legacy local providers (Parakeet/Whisper with
+  `STT_LIVE_ENABLED=1`) or from the Nemotron service's realtime WebSocket side
+  channel (`STT_REALTIME_PARTIALS=1`; best effort, disabled automatically when
+  the server reports `streaming_unsupported`). The controller uses them for
+  adaptive interruption classification, `StablePrefixTracker` and private
+  speculation. Playback is ducked at onset; an explicit stop phrase or a
+  partial with three or more words cancels immediately, while a one/two-word
+  fragment waits for another partial or the authoritative final. Empty/filler
+  finals restore playback. Partials never become turns, durable history or
+  direct LLM/TTS input: a speculative response is promoted only after the
+  authoritative final matches its prompt lexically, and pre-synthesized PCM is
+  consumed only for the matching clause. A live snapshot that covers every
+  spoken sample may be reused as the authoritative `SpeechEnd` text, and if
+  the full final decode returns empty the last non-empty live snapshot for that
+  segment is promoted to the final instead of silently dropping the utterance.
+  A partial whose latest hypothesis matches the authoritative final may also
+  let the controller skip the extra commit grace (unless the optional audio EOT
+  scorer says low confidence).
 - Each local Silero probe below peak `0.1` is independently boosted toward `0.5`
   before the VAD model. This normalization is only for the detector; the segment
   PCM and downstream recognizer keep the original capture level (except for the
@@ -173,6 +180,11 @@ becomes a transcript, dispatches a turn or changes the final/abort contract.
 | `STT_NORMALIZE_MAX_GAIN` | `500` | Gain cap. |
 | `STT_LEADING_SILENCE_MS` | `200` | Digital silence prepended to the upload; fixes the first-word alignment on abrupt onsets. |
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence in the REST upload. The shared `UtteranceReady` PCM remains complete for barge-in, EOT and speaker verification. |
+| `STT_REALTIME_PARTIALS` | `1` | Best-effort realtime WebSocket partials for Nemotron; never replaces the REST final. |
+| `STT_LIVE_INTERVAL_MS` | `300` | Legacy live partial cadence. |
+| `TURN_COMMIT_GRACE_MS` | `800` | Conversation commit budget after speech end; a partial-confirmed final skips it. |
+| `TURN_MAX_HOLD_MS` | `2000` | Maximum hold for low-confidence EOT. |
+| `SPECULATION_ENABLED` | `1` | Private speculative LLM/TTS preparation; never audible or durable before a matching final. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |
 | `VAD_SILENCE_MS` | `600` | Effective close is `max(800, VAD_SILENCE_MS + 300)` ms. |

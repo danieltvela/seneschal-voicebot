@@ -2,6 +2,7 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 static SENTENCE_END: OnceLock<Regex> = OnceLock::new();
+static CLAUSE_END: OnceLock<Regex> = OnceLock::new();
 
 fn sentence_end_re() -> &'static Regex {
     SENTENCE_END.get_or_init(|| {
@@ -10,6 +11,15 @@ fn sentence_end_re() -> &'static Regex {
         // intentionally not boundaries: splitting on them restarts TTS
         // prosody mid-clause and sounds choppy.
         Regex::new(r"[.!?]+(?:\s|\n)").unwrap()
+    })
+}
+
+fn clause_end_re() -> &'static Regex {
+    CLAUSE_END.get_or_init(|| {
+        // Strong prosodic boundary used only after enough words have
+        // accumulated. A comma without trailing whitespace (3,1415) is never a
+        // boundary.
+        Regex::new(r",(?:\s|\n)").unwrap()
     })
 }
 
@@ -79,6 +89,92 @@ impl Default for SentenceSplitter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// First clause emitted once enough words are available. Short enough to make
+/// the first TTS request cheap, long enough to avoid choppy one-word prosody.
+const FIRST_CLAUSE_MIN_WORDS: usize = 3;
+
+/// Streaming chunker used by the TTS path.
+///
+/// It emits a complete sentence as soon as the existing sentence boundary is
+/// available, and allows one early comma-terminated clause for the first
+/// chunk so the speaker starts before the first full sentence completes.
+/// After that first chunk, only sentence boundaries are used so a long answer
+/// does not reset TTS prosody on every comma. A token without punctuation is
+/// never cut mid-word.
+pub struct StreamingTextChunker {
+    buffer: String,
+    emitted_any: bool,
+}
+
+impl StreamingTextChunker {
+    pub fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            emitted_any: false,
+        }
+    }
+
+    pub fn push_all(&mut self, token: &str) -> Vec<String> {
+        self.buffer.push_str(token);
+        let mut chunks = Vec::new();
+        while let Some(chunk) = self.next_ready() {
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    fn next_ready(&mut self) -> Option<String> {
+        let sentence_end = sentence_end_re().find(&self.buffer).map(|m| m.end());
+        if let Some(end) = sentence_end {
+            let chunk = self.buffer[..end].trim().to_string();
+            self.buffer = self.buffer[end..].to_string();
+            if !chunk.is_empty() {
+                self.emitted_any = true;
+                return Some(chunk);
+            }
+            return self.next_ready();
+        }
+
+        if self.emitted_any {
+            return None;
+        }
+        if let Some(mat) = clause_end_re().find(&self.buffer) {
+            let end = mat.end();
+            let prefix = self.buffer[..end].trim();
+            if lexical_word_count(prefix) >= FIRST_CLAUSE_MIN_WORDS {
+                let chunk = prefix.to_string();
+                self.buffer = self.buffer[end..].to_string();
+                self.emitted_any = true;
+                return Some(chunk);
+            }
+        }
+        None
+    }
+
+    pub fn flush(&mut self) -> Option<String> {
+        let remaining = self.buffer.trim().to_string();
+        self.buffer.clear();
+        if remaining.is_empty() {
+            None
+        } else {
+            self.emitted_any = true;
+            Some(remaining)
+        }
+    }
+}
+
+impl Default for StreamingTextChunker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lexical_word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
 }
 
 #[cfg(test)]
@@ -179,5 +275,60 @@ mod tests {
         );
         assert!(s.push_all(" parte.").is_empty());
         assert_eq!(s.flush().as_deref(), Some("Tercera parte."));
+    }
+}
+
+#[cfg(test)]
+mod streaming_chunker_tests {
+    use super::StreamingTextChunker;
+
+    #[test]
+    fn first_clause_starts_before_a_full_sentence() {
+        let mut c = StreamingTextChunker::new();
+        let first = c.push_all("Claro que sí, te ayudo");
+        assert_eq!(first, vec!["Claro que sí,".to_string()]);
+        let rest = c.flush().expect("remaining clause");
+        assert_eq!(rest, "te ayudo");
+    }
+
+    #[test]
+    fn later_clauses_stay_with_their_sentence() {
+        let mut c = StreamingTextChunker::new();
+        assert_eq!(
+            c.push_all("Claro que sí, te ayudo "),
+            vec!["Claro que sí,".to_string()]
+        );
+        assert_eq!(
+            c.push_all("con eso, y luego seguimos. "),
+            vec!["te ayudo con eso, y luego seguimos.".to_string()]
+        );
+    }
+
+    #[test]
+    fn short_comma_clause_does_not_split() {
+        let mut c = StreamingTextChunker::new();
+        assert!(c.push_all("Hola, ").is_empty());
+        assert!(c.push_all("¿cómo estás").is_empty());
+        assert_eq!(c.push_all("? "), vec!["Hola, ¿cómo estás?".to_string()]);
+    }
+
+    #[test]
+    fn decimal_and_time_commas_without_space_are_untouched() {
+        let mut c = StreamingTextChunker::new();
+        let chunks = c.push_all("Son las 10:30 y el valor es 3,1415 hoy. ");
+        assert_eq!(
+            chunks,
+            vec!["Son las 10:30 y el valor es 3,1415 hoy.".to_string()]
+        );
+    }
+
+    #[test]
+    fn sentences_are_still_emitted_at_sentence_boundaries() {
+        let mut c = StreamingTextChunker::new();
+        assert_eq!(
+            c.push_all("Primera. Segunda? Tercera"),
+            vec!["Primera.".to_string(), "Segunda?".to_string()]
+        );
+        assert_eq!(c.flush().as_deref(), Some("Tercera"));
     }
 }

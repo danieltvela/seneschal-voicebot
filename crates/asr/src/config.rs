@@ -40,6 +40,10 @@ pub struct AsrConfig {
     pub connect_timeout: Duration,
     /// Timeout for `/ready`, `/v1/models` and one transcription request.
     pub http_timeout: Duration,
+    /// Best-effort realtime WebSocket partials from the Nemotron service
+    /// (`STT_REALTIME_PARTIALS`, default true). The authoritative final still
+    /// comes from the one-shot REST request.
+    pub realtime_partials: bool,
 
     // ── Local VAD ─────────────────────────────────────────────────────────
     /// Real-audio pre-roll prepended to a confirmed segment.
@@ -110,6 +114,7 @@ impl AsrConfig {
             },
             connect_timeout: Duration::from_secs(5),
             http_timeout: Duration::from_millis(config.stt_timeout_ms.max(1_000)),
+            realtime_partials: config.stt_realtime_partials,
             preroll_ms: config.vad_preroll_ms,
             // One closing knob: the configured silence plus the historical
             // safety margin that avoids cutting a fading final syllable.

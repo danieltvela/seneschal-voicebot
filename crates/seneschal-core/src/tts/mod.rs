@@ -16,7 +16,7 @@ pub use kokoro::KokoroTts;
 pub use openai::{OpenAiTts, OpenAiTtsConfig};
 #[cfg(feature = "phonon")]
 pub use phonon::{PhononTts, PhononVoiceInfo};
-pub use sentence::SentenceSplitter;
+pub use sentence::{SentenceSplitter, StreamingTextChunker};
 
 use tokio::sync::mpsc;
 

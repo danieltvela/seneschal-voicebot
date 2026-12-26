@@ -126,6 +126,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures-util",
  "hound",
  "reqwest 0.12.28",
  "seneschal-common",
@@ -134,6 +135,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "wiremock",
 ]

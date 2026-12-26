@@ -650,6 +650,161 @@ async fn barge_in_commits_only_completed_sentences_to_history() {
 }
 
 #[tokio::test]
+async fn ready_speculation_with_matching_final_promotes_without_second_llm_request() {
+    let h = harness(vec![], empty_tools()).await;
+    let key = seneschal_core::pipeline::lexical_key("buenos días");
+    h.events.speculation.begin(&key, 1);
+    assert!(
+        h.events
+            .speculation
+            .complete(&key, 1, "Respuesta rápida.".into())
+    );
+
+    h.send_utterance(1, "buenos días").await;
+    h.wait_until("speculative answer played and committed", |h| {
+        h.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "Respuesta rápida.")
+            && h.messages().iter().any(|m| {
+                m["role"] == "assistant" && m["content"].as_str() == Some("Respuesta rápida.")
+            })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.llm.stream_calls.load(Ordering::SeqCst),
+        0,
+        "promoted speculation must skip the second LLM request"
+    );
+}
+
+#[tokio::test]
+async fn mismatched_speculation_is_discarded_and_normal_llm_runs() {
+    let h = harness(
+        vec![Script::Tokens(vec![StreamToken::Content(
+            "Respuesta normal.".into(),
+        )])],
+        empty_tools(),
+    )
+    .await;
+    let key = seneschal_core::pipeline::lexical_key("buenos días");
+    h.events.speculation.begin(&key, 1);
+    assert!(
+        h.events
+            .speculation
+            .complete(&key, 1, "Respuesta especulativa.".into())
+    );
+
+    h.send_utterance(1, "buenas tardes").await;
+    h.wait_until("normal answer committed", |h| {
+        h.messages()
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"].as_str() == Some("Respuesta normal."))
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.llm.stream_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !h.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("especulativa")),
+        "discarded speculation must never reach TTS"
+    );
+}
+
+#[tokio::test]
+async fn speculation_worker_generates_private_answer_that_the_final_promotes() {
+    let h = harness(
+        vec![Script::Tokens(vec![StreamToken::Content(
+            "Respuesta privada.".into(),
+        )])],
+        empty_tools(),
+    )
+    .await;
+
+    h.input_tx
+        .send(VoiceInput::Speech(SpeechEvent::SpeechStart {
+            segment_seq: 1,
+        }))
+        .await
+        .unwrap();
+    h.input_tx
+        .send(VoiceInput::Speech(SpeechEvent::Speech(
+            seneschal_core::stt::PartialTranscript::new(1, 1, "hola que"),
+        )))
+        .await
+        .unwrap();
+    h.input_tx
+        .send(VoiceInput::Speech(SpeechEvent::Speech(
+            seneschal_core::stt::PartialTranscript::new(1, 2, "hola que tal"),
+        )))
+        .await
+        .unwrap();
+    h.input_tx
+        .send(VoiceInput::Speech(SpeechEvent::UtteranceReady {
+            segment_seq: 1,
+            audio: Arc::new(vec![0.1; 1_600]),
+            trailing_silence: 0,
+        }))
+        .await
+        .unwrap();
+
+    h.wait_until("speculation request started", |h| {
+        h.llm.stream_calls.load(Ordering::SeqCst) == 1
+    })
+    .await
+    .unwrap();
+    h.wait_until("speculative answer ready", |h| {
+        h.events.speculation.is_ready_for_final("hola que tal")
+    })
+    .await
+    .unwrap();
+    assert!(
+        !matches!(*h.state_rx.borrow(), PipelineState::Speaking { .. }),
+        "speculation must not reach playback before the final"
+    );
+    assert!(
+        !h.messages().iter().any(|m| m["role"] == "assistant"),
+        "speculation must not touch session history"
+    );
+    assert_eq!(
+        h.captured.lock().unwrap().len(),
+        1,
+        "the first clause should be pre-synthesized once, privately"
+    );
+
+    h.input_tx
+        .send(VoiceInput::Speech(SpeechEvent::SpeechEnd {
+            segment_seq: 1,
+            quality: rejection_quality("hola que tal."),
+        }))
+        .await
+        .unwrap();
+
+    h.wait_until("speculative answer promoted and committed", |h| {
+        h.messages().iter().any(|m| {
+            m["role"] == "assistant" && m["content"].as_str() == Some("Respuesta privada.")
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.llm.stream_calls.load(Ordering::SeqCst),
+        1,
+        "only the speculative request should have called the LLM"
+    );
+    assert_eq!(
+        h.captured.lock().unwrap().len(),
+        1,
+        "the cached first clause must not be synthesized a second time"
+    );
+}
+
+#[tokio::test]
 async fn tui_text_input_still_answers() {
     let mut h = harness(
         vec![Script::Tokens(vec![StreamToken::Content(

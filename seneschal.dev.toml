@@ -38,8 +38,10 @@ vad_post_roll_ms = 200
 # LLM waits only for the remainder. STT_LIVE_ENABLED=0 restores the old
 # batch-at-close behavior.
 stt_live_enabled = true
-stt_live_interval_ms = 1000
+stt_live_interval_ms = 300
 stt_live_window_ms = 15000
+# Consume realtime WebSocket partials from the Nemotron service (best effort).
+stt_realtime_partials = true
 
 # ── Turn-taking / end-of-turn ────────────────────────────────────────────────
 # `conversation` merges thinking pauses into one logical turn; `command` keeps
@@ -47,12 +49,11 @@ stt_live_window_ms = 15000
 # dispatches every acoustic segment immediately.
 turn_policy = "conversation"
 # Window after an end-of-turn final in which the user may resume talking.
-# Total budget anchored at the real speech end (VAD/ASR time counts). A
-# high-confidence EOT does not bypass it; lower TURN_EOT_P_HIGH only when the
-# scorer is validated on real recordings.
-turn_commit_grace_ms = 2000
+# Total budget anchored at the real speech end (VAD/ASR time counts). 800 ms
+# follows the published full-duplex timeout / voice-agent endpointing window.
+turn_commit_grace_ms = 800
 # Hard cap on holding a turn open. The turn is committed when it expires.
-turn_max_hold_ms = 5000
+turn_max_hold_ms = 2000
 turn_explicit_wait_ms = 12000
 turn_eot_p_high = 0.70
 turn_eot_p_low = 0.35
@@ -74,6 +75,16 @@ turn_adaptive_alpha = 0.3
 turn_adaptive_margin_ms = 200
 # Deprecated: speech-end anchoring is always in effect.
 turn_overlap_asr_grace = false
+
+# ── Streaming cascade: private speculation (Phases 1/2) ─────────────────────
+# Prepare the LLM response and first TTS clause while the user finishes a turn.
+# Output stays private until the authoritative final has exactly the same
+# lexical words; tool calls are discarded and never executed.
+speculation_enabled = true
+speculation_min_words = 2
+speculation_stall_ms = 450
+speculation_timeout_ms = 3000
+speculation_pre_synth = true
 
 # ── Language ──────────────────────────────────────────────────────────────────
 # Drives i18n (startup/announcement prompts) + agent language hint.

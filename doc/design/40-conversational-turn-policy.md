@@ -60,7 +60,7 @@ and ASR latency already consume the commit budget.
 |---|---|
 | `legacy` | One acoustic segment = one turn (historical behavior). |
 | `command` | Explicit short profile: grace ≤ 300 ms, max hold ≤ 1500 ms. |
-| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (2000 ms), max hold `TURN_MAX_HOLD_MS` (5000 ms). |
+| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (800 ms), max hold `TURN_MAX_HOLD_MS` (2000 ms). |
 | `dictation` | Grace ≥ 1500 ms, max hold ≥ 4000 ms. |
 
 There is no automatic "direct request" classification by keywords. A normal
@@ -75,7 +75,9 @@ built with `--features eot-smart-turn`, the controller scores each closed
 segment with Smart Turn v3.2 (started at the acoustic close):
 
 - `p >= TURN_EOT_P_HIGH`: use `TURN_COMMIT_GRACE_MS` measured from
-  `speech_end_at`; high confidence never bypasses the grace.
+  `speech_end_at`; high confidence never bypasses the grace by itself. A
+  final whose latest streaming partial matches lexically may dispatch
+  immediately (see the partial-confirmed note below).
 - `p <= TURN_EOT_P_LOW`: wait up to `TURN_MAX_HOLD_MS` measured from
   `speech_end_at`.
 - between: wait halfway between `TURN_COMMIT_GRACE_MS` and
@@ -87,6 +89,17 @@ source builds and the installer/desktop model manager still requires it.
 Until the scorer has a corpus-validated calibration, a high score only avoids
 the longer maximum hold; it does not trigger an instant answer to an
 intra-turn pause. The scorer remains read-only evidence for future tuning.
+
+### Partial-confirmed EOT
+
+When live partials are available (`STT_REALTIME_PARTIALS` for Nemotron or the
+legacy live path), the controller keeps a `StablePrefixTracker`. If the latest
+partial hypothesis matches the authoritative final lexically (case,
+punctuation and whitespace ignored; accents are lexical) and the local VAD has
+already closed by silence, the turn dispatches without the extra commit grace,
+provided the optional audio EOT scorer is not low-confidence. This is the only
+place partials can shorten a turn decision; they still cannot create a turn or
+enter history without the final.
 
 ### Explicit wait
 
@@ -137,11 +150,18 @@ fields remain parseable for compatibility and default to disabled.
 - `crates/seneschal-common/src/config.rs` — config fields and env parsing.
 - `seneschal.pro.toml` / `seneschal.dev.toml` — defaults.
 
-## Out of scope (next iteration)
+## Streaming cascade extension
 
-- **Speculative LLM generation before commit** (still needs a provisional-turn
-  protocol).
-- **Acoustic echo cancellation (AEC)**: use headphones when open speakers
-  re-enter the microphone; adaptive ducking reduces but does not remove echo.
-- **Persistent output stream / prefetch of the next TTS sentence**.
+Phase 1/2 of the streaming cascade is documented in
+[`48-streaming-cascade.md`](48-streaming-cascade.md): live partials, stable
+prefix tracking, partial-confirmed EOT, clause-level TTS and private
+speculation with private pre-synthesis. Speculation is invisible until an exact
+lexical final match; a new cue or barge-in discards in-flight work.
+
+## Out of scope
+
+- **Acoustic echo cancellation (AEC)**: the project targets hardware AEC or
+  headphones; adaptive ducking reduces but does not remove echo.
+- **Native full-duplex speech-to-speech** models: the cascade remains the
+  production architecture.
 - **Corpus-validated Smart Turn calibration** (see `doc/eot-evaluation.md`).

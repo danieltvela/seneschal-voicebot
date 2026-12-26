@@ -6,10 +6,10 @@ use tracing::info;
 
 use super::state::PipelineEvents;
 use crate::pipeline::frames::PipelineFrame;
-use crate::tts::SentenceSplitter;
+use crate::tts::StreamingTextChunker;
 
-/// SEN task: receives LLM tokens via typed channel, splits them into sentences,
-/// and forwards complete sentences to tts_task via a second typed channel.
+/// SEN task: receives LLM tokens via typed channel, splits them into streamable
+/// clauses/sentences, and forwards them to tts_task via a second typed channel.
 pub async fn sen_task(
     events: Arc<PipelineEvents>,
     mut llm_rx: mpsc::Receiver<PipelineFrame>,
@@ -18,7 +18,7 @@ pub async fn sen_task(
     t_llm_post_send: Arc<Mutex<Option<Instant>>>,
 ) {
     let mut cancel_rx = events.barge_in_tx.subscribe();
-    let mut splitter = SentenceSplitter::new();
+    let mut splitter = StreamingTextChunker::new();
     let mut first_sentence_logged = false;
     // Turn currently buffered in the splitter. A stale onset broadcast (its id
     // no longer matches) must not clear the new turn's buffered tokens.
@@ -87,7 +87,7 @@ pub async fn sen_task(
                 if current_utterance != Some(utterance_id) {
                     // The previous turn's splitter remainder belongs to a
                     // cancelled/ended turn; never concatenate it with a new one.
-                    splitter = SentenceSplitter::new();
+                    splitter = StreamingTextChunker::new();
                     first_sentence_logged = false;
                     current_utterance = Some(utterance_id);
                 }
@@ -123,7 +123,7 @@ pub async fn sen_task(
                 ..
             }) => {
                 if current_utterance != Some(utterance_id) {
-                    splitter = SentenceSplitter::new();
+                    splitter = StreamingTextChunker::new();
                     current_utterance = Some(utterance_id);
                 }
                 if let Some(sentence) = splitter.flush() {
@@ -169,7 +169,7 @@ fn frame_turn_id(frame: &PipelineFrame) -> Option<u64> {
 fn apply_cancel_for_turn(
     cancel: Result<u64, broadcast::error::RecvError>,
     current: &mut Option<u64>,
-    splitter: &mut SentenceSplitter,
+    splitter: &mut StreamingTextChunker,
     first_sentence_logged: &mut bool,
     llm_rx: &mut mpsc::Receiver<PipelineFrame>,
     deferred_frames: &mut VecDeque<PipelineFrame>,
@@ -205,7 +205,7 @@ fn apply_cancel_for_turn(
     }
 
     if matches_current {
-        *splitter = SentenceSplitter::new();
+        *splitter = StreamingTextChunker::new();
         *first_sentence_logged = false;
         *current = None;
     }

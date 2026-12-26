@@ -29,6 +29,7 @@ use seneschal_core::stt::{SpeechAbortReason, SpeechEvent, SttProvider, Transcrip
 
 use crate::client::NemotronClient;
 use crate::config::{AsrConfig, SAMPLE_RATE};
+use crate::realtime::{PartialControl, spawn_realtime_partials};
 
 /// One closed acoustic utterance. The PCM is shared with downstream speaker
 /// verification and never reconstructed from event-adjacent chunks.
@@ -70,6 +71,9 @@ pub struct NemotronRuntimeProvider {
     client: NemotronClient,
     transcriber: Arc<dyn Transcriber>,
     session: Option<mpsc::UnboundedSender<Vec<f32>>>,
+    /// Best-effort microphone fan-out for realtime partials. `None` when the
+    /// side channel is disabled or unavailable.
+    partial_audio_tx: Option<mpsc::Sender<Vec<f32>>>,
     connected: Arc<AtomicUsize>,
     inflight: Arc<AtomicUsize>,
 }
@@ -97,6 +101,7 @@ impl NemotronRuntimeProvider {
             client,
             transcriber,
             session: None,
+            partial_audio_tx: None,
             connected: Arc::new(AtomicUsize::new(0)),
             inflight: Arc::new(AtomicUsize::new(0)),
         })
@@ -116,8 +121,37 @@ impl NemotronRuntimeProvider {
         let transcriber = Arc::clone(&self.transcriber);
         let connected = Arc::clone(&self.connected);
         let inflight = Arc::clone(&self.inflight);
+
+        let partial_ctl_tx = if cfg.realtime_partials {
+            // Bounded: realtime partials are best-effort; dropping audio here
+            // can never block the microphone path or the authoritative VAD/REST
+            // pipeline.
+            let (partial_audio_tx, partial_audio_rx) = mpsc::channel::<Vec<f32>>(64);
+            let (partial_ctl_tx, partial_ctl_rx) = mpsc::unbounded_channel();
+            spawn_realtime_partials(
+                cfg.clone(),
+                partial_audio_rx,
+                partial_ctl_rx,
+                event_tx.clone(),
+            );
+            self.partial_audio_tx = Some(partial_audio_tx);
+            Some(partial_ctl_tx)
+        } else {
+            self.partial_audio_tx = None;
+            None
+        };
+
         tokio::spawn(async move {
-            run_pipeline(cfg, audio_rx, event_tx, transcriber, connected, inflight).await;
+            run_pipeline(
+                cfg,
+                audio_rx,
+                partial_ctl_tx,
+                event_tx,
+                transcriber,
+                connected,
+                inflight,
+            )
+            .await;
         });
         self.session = Some(audio_tx);
     }
@@ -144,7 +178,13 @@ impl SttProvider for NemotronRuntimeProvider {
             .expect("ensure_session just populated the audio queue");
         session
             .send(audio.to_vec())
-            .map_err(|_| anyhow::anyhow!("Nemotron VAD worker stopped"))
+            .map_err(|_| anyhow::anyhow!("Nemotron VAD worker stopped"))?;
+        if let Some(partial_tx) = &self.partial_audio_tx {
+            // Best-effort fan-out; a full channel means the realtime side
+            // channel is slower than the microphone and simply drops chunks.
+            let _ = partial_tx.try_send(audio.to_vec());
+        }
+        Ok(())
     }
 
     fn transcribe_complete(&self, audio: &[f32]) -> Result<TranscriptionQuality> {
@@ -167,6 +207,7 @@ impl SttProvider for NemotronRuntimeProvider {
 async fn run_pipeline(
     cfg: AsrConfig,
     audio_rx: mpsc::UnboundedReceiver<Vec<f32>>,
+    partial_ctl_tx: Option<mpsc::UnboundedSender<PartialControl>>,
     event_tx: mpsc::Sender<SpeechEvent>,
     transcriber: Arc<dyn Transcriber>,
     connected: Arc<AtomicUsize>,
@@ -195,6 +236,7 @@ async fn run_pipeline(
         segmenter,
         audio_rx,
         utterance_tx,
+        partial_ctl_tx,
         vad_event_tx,
     ));
     let asr = tokio::spawn(run_asr_worker(
@@ -220,6 +262,7 @@ pub(crate) async fn run_vad_loop<D>(
     mut segmenter: VadSegmenter<D>,
     mut audio_rx: mpsc::UnboundedReceiver<Vec<f32>>,
     utterance_tx: mpsc::Sender<Utterance>,
+    partial_ctl_tx: Option<mpsc::UnboundedSender<PartialControl>>,
     event_tx: mpsc::Sender<SpeechEvent>,
 ) where
     D: SpeechDetector,
@@ -235,8 +278,16 @@ pub(crate) async fn run_vad_loop<D>(
                     {
                         return;
                     }
+                    if let Some(ctl) = &partial_ctl_tx {
+                        // After SpeechStart is queued, so the controller has the
+                        // active segment id before any realtime partial can echo.
+                        let _ = ctl.send(PartialControl::SegmentStart(segment_seq));
+                    }
                 }
                 seneschal_core::stt::SegmenterEvent::SpeechAborted { segment_seq } => {
+                    if let Some(ctl) = &partial_ctl_tx {
+                        let _ = ctl.send(PartialControl::SegmentClosed(segment_seq));
+                    }
                     if event_tx
                         .send(SpeechEvent::SpeechAborted {
                             segment_seq,
@@ -253,6 +304,9 @@ pub(crate) async fn run_vad_loop<D>(
                     audio,
                     trailing_silence,
                 } => {
+                    if let Some(ctl) = &partial_ctl_tx {
+                        let _ = ctl.send(PartialControl::SegmentClosed(segment_seq));
+                    }
                     let audio = Arc::new(audio);
                     // Publish the acoustic close before the ASR worker can
                     // publish its result. Both messages share `event_tx`, so
@@ -500,7 +554,13 @@ mod tests {
         let (audio_tx, audio_rx) = mpsc::unbounded_channel();
         let (utterance_tx, mut utterance_rx) = mpsc::channel(8);
         let (event_tx, mut event_rx) = mpsc::channel(8);
-        tokio::spawn(run_vad_loop(segmenter(), audio_rx, utterance_tx, event_tx));
+        tokio::spawn(run_vad_loop(
+            segmenter(),
+            audio_rx,
+            utterance_tx,
+            None,
+            event_tx,
+        ));
 
         let chunk = vec![0.1f32; 1600];
         for _ in 0..5 {
@@ -558,6 +618,7 @@ mod tests {
             language: "auto".to_string(),
             connect_timeout: Duration::from_secs(1),
             http_timeout: Duration::from_secs(1),
+            realtime_partials: false,
             preroll_ms: 300,
             hold_ms: 300,
             onset_peak: 0.02,
@@ -586,6 +647,7 @@ mod tests {
         tokio::spawn(run_pipeline(
             test_config(),
             audio_rx,
+            None,
             event_tx,
             Arc::new(FixedTranscriber { text: "hola" }),
             connected,

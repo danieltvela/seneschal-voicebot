@@ -14,7 +14,9 @@
 http:
   host: 0.0.0.0
   port: 8080
-  threads: 4
+  # Realtime partials keep one long-lived WebSocket worker plus the REST final
+  # requests and health checks; 4 was tight for that mix.
+  threads: 16
   max-upload-mb: 512
 
 asr:

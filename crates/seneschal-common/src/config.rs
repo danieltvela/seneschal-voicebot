@@ -197,9 +197,16 @@ pub struct Config {
     #[serde(default = "default_stt_live_enabled")]
     pub stt_live_enabled: bool,
     /// Minimum new speech audio (ms) between live partial decodes
-    /// (STT_LIVE_INTERVAL_MS). Default: 1000.
+    /// (STT_LIVE_INTERVAL_MS). Default: 300, matching the 200–300 ms streaming
+    /// cadence recommended for interactive voice agents.
     #[serde(default = "default_stt_live_interval_ms")]
     pub stt_live_interval_ms: u64,
+    /// Consume the Nemotron service's realtime WebSocket partials
+    /// (STT_REALTIME_PARTIALS, default true). Best-effort: a server without
+    /// realtime streaming (or SALM) disables the side channel and keeps the
+    /// authoritative REST final.
+    #[serde(default = "default_stt_realtime_partials")]
+    pub stt_realtime_partials: bool,
     /// Cap on the audio length per live partial decode (STT_LIVE_WINDOW_MS);
     /// longer segments decode their tail. Default: 15000.
     #[serde(default = "default_stt_live_window_ms")]
@@ -235,6 +242,29 @@ pub struct Config {
     /// (TURN_EOT_P_LOW).
     #[serde(default = "default_turn_eot_p_low")]
     pub turn_eot_p_low: f32,
+    /// Private speculative LLM/TTS preparation while the user finishes a turn
+    /// (SPECULATION_ENABLED, default true). Speculative output is never played,
+    /// persisted, or sent to tools until the authoritative final lexically
+    /// matches the stable partial prefix.
+    #[serde(default = "default_speculation_enabled")]
+    pub speculation_enabled: bool,
+    /// Minimum stable partial words before speculation starts
+    /// (SPECULATION_MIN_WORDS, default 2).
+    #[serde(default = "default_speculation_min_words")]
+    pub speculation_min_words: usize,
+    /// Partial-stability pause before speculation starts
+    /// (SPECULATION_STALL_MS, default 450 ms, in the 200–500 ms endpointing
+    /// window used by real-time voice agents).
+    #[serde(default = "default_speculation_stall_ms")]
+    pub speculation_stall_ms: u64,
+    /// Wall-clock budget for one private speculative LLM request
+    /// (SPECULATION_TIMEOUT_MS, default 3000 ms).
+    #[serde(default = "default_speculation_timeout_ms")]
+    pub speculation_timeout_ms: u64,
+    /// Pre-synthesize the first TTS clause of a promoted speculative answer
+    /// (SPECULATION_PRE_SYNTH, default true).
+    #[serde(default = "default_speculation_pre_synth")]
+    pub speculation_pre_synth: bool,
     /// Pinned Smart Turn v3.2 ONNX artifact (EOT_MODEL_PATH). Empty disables
     /// the audio EOT scorer and leaves the policy purely timing-based.
     #[serde(default)]
@@ -869,11 +899,35 @@ fn default_stt_live_enabled() -> bool {
 }
 
 fn default_stt_live_interval_ms() -> u64 {
-    1000
+    300
 }
 
 fn default_stt_live_window_ms() -> u64 {
     15_000
+}
+
+fn default_stt_realtime_partials() -> bool {
+    true
+}
+
+fn default_speculation_enabled() -> bool {
+    true
+}
+
+fn default_speculation_min_words() -> usize {
+    2
+}
+
+fn default_speculation_stall_ms() -> u64 {
+    450
+}
+
+fn default_speculation_timeout_ms() -> u64 {
+    3_000
+}
+
+fn default_speculation_pre_synth() -> bool {
+    true
 }
 
 /// Conversational turn policy. `conversation` is the product default: a
@@ -882,12 +936,19 @@ fn default_turn_policy() -> String {
     "conversation".to_string()
 }
 
+/// Conversation commit grace after the estimated speech end. The earlier
+/// 2000 ms default added a full second of dead air beyond the streaming
+/// endpointing budget; 800 ms matches the timeout used by the full-duplex
+/// Voice-Light hybrid controller and the 200–800 ms endpointing window from
+/// live voice-agent deployments.
 fn default_turn_commit_grace_ms() -> u64 {
-    2_000
+    800
 }
 
+/// Maximum hold for a low-confidence end of turn. Kept proportional to the
+/// commit grace so a thinking pause still merges, without the old 5 s wait.
 fn default_turn_max_hold_ms() -> u64 {
-    5_000
+    2_000
 }
 
 fn default_turn_explicit_wait_ms() -> u64 {
@@ -1331,6 +1392,9 @@ impl Config {
         if let Ok(v) = env::var("STT_LIVE_WINDOW_MS") {
             self.stt_live_window_ms = v.parse().context("Invalid STT_LIVE_WINDOW_MS")?;
         }
+        if let Ok(v) = env::var("STT_REALTIME_PARTIALS") {
+            self.stt_realtime_partials = v == "1" || v.to_lowercase() == "true";
+        }
         if let Ok(v) = env::var("VAD_CONFIRM_PROBES") {
             self.vad_confirm_probes = v.parse().context("Invalid VAD_CONFIRM_PROBES")?;
         }
@@ -1351,6 +1415,21 @@ impl Config {
         }
         if let Ok(v) = env::var("TURN_EOT_P_LOW") {
             self.turn_eot_p_low = v.parse().context("Invalid TURN_EOT_P_LOW")?;
+        }
+        if let Ok(v) = env::var("SPECULATION_ENABLED") {
+            self.speculation_enabled = v == "1" || v.to_lowercase() == "true";
+        }
+        if let Ok(v) = env::var("SPECULATION_MIN_WORDS") {
+            self.speculation_min_words = v.parse().context("Invalid SPECULATION_MIN_WORDS")?;
+        }
+        if let Ok(v) = env::var("SPECULATION_STALL_MS") {
+            self.speculation_stall_ms = v.parse().context("Invalid SPECULATION_STALL_MS")?;
+        }
+        if let Ok(v) = env::var("SPECULATION_TIMEOUT_MS") {
+            self.speculation_timeout_ms = v.parse().context("Invalid SPECULATION_TIMEOUT_MS")?;
+        }
+        if let Ok(v) = env::var("SPECULATION_PRE_SYNTH") {
+            self.speculation_pre_synth = v == "1" || v.to_lowercase() == "true";
         }
         if let Ok(v) = env::var("EOT_MODEL_PATH") {
             self.eot_model_path = Some(v);
@@ -2022,6 +2101,9 @@ impl Config {
                 self.turn_max_hold_ms
             );
         }
+        if self.speculation_min_words == 0 {
+            anyhow::bail!("SPECULATION_MIN_WORDS must be at least 1.");
+        }
 
         // Deep Worker (issue #236): the mode must always be valid; the endpoint
         // fields are only required when the worker is enabled.
@@ -2390,13 +2472,50 @@ mod tests {
     fn turn_taking_defaults_disable_listener_signals_and_ema() {
         let config = Config::embedded_defaults();
         assert_eq!(config.turn_policy, "conversation");
-        assert_eq!(config.turn_commit_grace_ms, 2_000);
-        assert_eq!(config.turn_max_hold_ms, 5_000);
+        assert_eq!(config.turn_commit_grace_ms, 800);
+        assert_eq!(config.turn_max_hold_ms, 2_000);
         assert_eq!(config.interruption_mode, "adaptive");
         assert_eq!(config.turn_backchannel_ms, 0);
         assert!(!config.backchannel_enabled);
         assert!(!config.turn_reengage_enabled);
         assert!(!config.turn_adaptive_enabled);
+    }
+
+    #[test]
+    fn streaming_cascade_defaults_and_environment_are_bounded() {
+        use temp_env::with_vars;
+        let config = Config::embedded_defaults();
+        assert!(config.stt_realtime_partials);
+        assert!(config.speculation_enabled);
+        assert_eq!(config.speculation_min_words, 2);
+        assert_eq!(config.speculation_stall_ms, 450);
+        assert_eq!(config.speculation_timeout_ms, 3_000);
+        assert!(config.speculation_pre_synth);
+        assert_eq!(config.stt_live_interval_ms, 300);
+
+        with_vars(
+            [
+                ("STT_REALTIME_PARTIALS", Some("0")),
+                ("SPECULATION_ENABLED", Some("false")),
+                ("SPECULATION_MIN_WORDS", Some("3")),
+                ("SPECULATION_STALL_MS", Some("250")),
+                ("SPECULATION_TIMEOUT_MS", Some("1500")),
+                ("SPECULATION_PRE_SYNTH", Some("0")),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(!config.stt_realtime_partials);
+                assert!(!config.speculation_enabled);
+                assert_eq!(config.speculation_min_words, 3);
+                assert_eq!(config.speculation_stall_ms, 250);
+                assert_eq!(config.speculation_timeout_ms, 1_500);
+                assert!(!config.speculation_pre_synth);
+            },
+        );
+
+        let mut config = Config::embedded_defaults();
+        config.speculation_min_words = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

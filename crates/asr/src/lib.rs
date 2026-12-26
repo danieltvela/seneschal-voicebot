@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod config;
+pub mod realtime;
 pub mod runtime;
 
 pub use client::NemotronClient;
