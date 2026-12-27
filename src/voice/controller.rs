@@ -520,14 +520,6 @@ impl VoiceController {
                 let closed_at = self.utterance_closed_at.remove(&segment_seq);
                 let speech_end_at = self.utterance_speech_end_at.remove(&segment_seq);
                 let text = quality.text.trim().to_string();
-                // Partial-confirmed EOT: the latest streaming hypothesis had
-                // already stabilized at least one word and matches the
-                // authoritative final lexically. VAD close already waited its
-                // silence timeout, so this skips the extra commit grace.
-                let stable_confirmed = is_active
-                    && self.partial_tracker.as_ref().is_some_and(|tracker| {
-                        tracker.segment_seq() == segment_seq && tracker.confirms_final(&text)
-                    });
                 if is_active {
                     self.partial_tracker = None;
                     self.speculation_deadline = None;
@@ -684,7 +676,7 @@ impl VoiceController {
                     "Final transcript added to logical turn"
                 );
                 let final_at = Instant::now();
-                let action = self.turn_policy.on_final_at_with_stable(
+                let action = self.turn_policy.on_final_at(
                     segment_seq,
                     text,
                     Arc::clone(&audio),
@@ -695,7 +687,6 @@ impl VoiceController {
                         speech_end_at,
                         final_at,
                     },
-                    stable_confirmed,
                 );
                 self.turn_deadline = self.turn_policy.deadline();
 
@@ -2790,7 +2781,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stable_partial_matching_final_dispatches_without_commit_grace() {
+    async fn stable_partial_matching_final_still_waits_for_commit_grace() {
         let mut f = fixture_with_config(conversation_config());
         f.controller
             .handle_speech(SpeechEvent::SpeechStart { segment_seq: 1 })
@@ -2818,13 +2809,17 @@ mod tests {
                 quality: quality("Hola que tal."),
             })
             .await;
-        let text = tokio::time::timeout(
-            Duration::from_millis(100),
-            recv_transcript(&mut f.transcript_rx),
-        )
-        .await
-        .expect("transcript dispatched immediately")
-        .expect("transcript");
-        assert_eq!(text, "Hola que tal.");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), f.transcript_rx.recv())
+                .await
+                .is_err(),
+            "matching live partials must not skip the commit grace"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        f.controller.tick_turn_policy().await;
+        assert_eq!(
+            recv_transcript(&mut f.transcript_rx).await.as_deref(),
+            Some("Hola que tal.")
+        );
     }
 }

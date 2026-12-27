@@ -78,6 +78,9 @@ npm-debug.log
 .cache/
 .rustfmt.toml
 
+# Local voice session captures (raw audio and transcript text; never commit)
+/voice-captures/
+
 # EOT evidence: real recordings stay outside git (private immutable store).
 /eot-corpus/
 

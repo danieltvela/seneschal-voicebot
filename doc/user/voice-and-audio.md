@@ -58,11 +58,13 @@ El pipeline combina streaming continuo con commit autoritativo del turno:
   o se reintenta y el resultado REST final sigue siendo la única fuente
   autoritativa. Los proveedores locales legacy (Parakeet/Whisper) siguen
   usando sus decodificaciones parciales con `STT_LIVE_INTERVAL_MS=300`.
-- **Final confirmado por parciales**: si la última hipótesis parcial coincide
-  léxicamente con el final autoritativo y el VAD ya cerró por silencio, el
-  turno se despacha sin esperar la gracia extra (`TURN_COMMIT_GRACE_MS=800`
-  por defecto desde el fin real del habla, `TURN_MAX_HOLD_MS=2000`). Un EOT
-  de audio con confianza baja sigue mandando esperar.
+- **Parciales y commit**: los parciales en vivo alimentan la especulación
+  privada y la clasificación de interrupciones, pero no acortan el turno. El
+  final autoritativo siempre respeta el presupuesto desde el fin real del
+  habla (`TURN_COMMIT_GRACE_MS=2000` por defecto, `TURN_MAX_HOLD_MS=3500`);
+  como el VAD y el ASR ya consumen ~0,9 s, quedan cerca de un segundo real de
+  pausa antes de responder. Un EOT de audio con confianza baja manda esperar
+  hasta el máximo.
 - **Especulación privada**: con `SPECULATION_ENABLED=1`, al estabilizarse unos
   parciales (pausa de `SPECULATION_STALL_MS`) o en el cierre acústico, un
   worker privado puede preparar la respuesta del LLM y la primera cláusula
@@ -177,8 +179,9 @@ Problemas típicos:
 - **Corta palabras**: aumenta `VAD_PREROLL_MS` y revisa `VAD_SILENCE_MS`.
 - **Latencia alta**: revisa el perfil de turno y la salud del LLM/STT.
 - **Responde en mitad de una pausa**: sube `TURN_COMMIT_GRACE_MS` (2000 ms
-  por defecto) y `TURN_MAX_HOLD_MS` (5000 ms); un EOT alto ya no salta la
-  gracia. Usa el perfil `command` solo para órdenes cortas.
+  por defecto) y `TURN_MAX_HOLD_MS` (3500 ms); un EOT alto ya no salta la
+  gracia y un parcial que coincide con el final tampoco la acorta. Usa el
+  perfil `command` solo para órdenes cortas.
 - **Cancelaciones por ruido o «Yeah»**: mantén `INTERRUPTION_MODE=adaptive`;
   el ducking es inmediato y solo una orden explícita o tres o más palabras
   cancelan antes del final. Revisa la prueba de micrófono del escritorio antes

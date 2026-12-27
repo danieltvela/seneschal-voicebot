@@ -182,8 +182,8 @@ becomes a transcript, dispatches a turn or changes the final/abort contract.
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence in the REST upload. The shared `UtteranceReady` PCM remains complete for barge-in, EOT and speaker verification. |
 | `STT_REALTIME_PARTIALS` | `1` | Best-effort realtime WebSocket partials for Nemotron; never replaces the REST final. |
 | `STT_LIVE_INTERVAL_MS` | `300` | Legacy live partial cadence. |
-| `TURN_COMMIT_GRACE_MS` | `800` | Conversation commit budget after speech end; a partial-confirmed final skips it. |
-| `TURN_MAX_HOLD_MS` | `2000` | Maximum hold for low-confidence EOT. |
+| `TURN_COMMIT_GRACE_MS` | `2000` | Conversation commit budget after speech end; live partials never shorten it. |
+| `TURN_MAX_HOLD_MS` | `3500` | Maximum hold for low-confidence EOT. |
 | `SPECULATION_ENABLED` | `1` | Private speculative LLM/TTS preparation; never audible or durable before a matching final. |
 | `STT_DUMP_DIR` | _(empty)_ | Dump each uploaded WAV for offline diagnosis. |
 | `STT_EMPTY_DUMP_DIR` | `<tmp>/seneschal-stt-empty` | Automatically dump the upload when the service returns an empty transcript. |

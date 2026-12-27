@@ -16,7 +16,9 @@
 //! The audio EOT probability, when available, chooses between the normal
 //! commit grace and the profile's maximum hold. High confidence never bypasses
 //! the grace while the scorer is uncalibrated: it only avoids the long
-//! maximum-hold wait. The budget is anchored at the real end of speech, so VAD
+//! maximum-hold wait. Live partial confirmation is never a reason to shorten
+//! the budget either; it only feeds private speculation and interruption
+//! classification. The budget is anchored at the real end of speech, so VAD
 //! close and ASR latency already count toward it. We do not add a second fixed
 //! grace after the ASR final.
 
@@ -305,6 +307,7 @@ impl TurnPolicy {
     /// Register an authoritative final. The commit budget is anchored at the
     /// real end of speech (`timing.speech_end_at`, falling back to the acoustic
     /// close), so VAD and ASR latency already consume part of the budget.
+    /// A lexically matching live partial never shortens this budget.
     ///
     /// An explicit request for thinking time holds the turn silently: no
     /// deadline, no spoken prompt and no commit of the partial fragment.
@@ -316,26 +319,6 @@ impl TurnPolicy {
         is_active: bool,
         eot_p: Option<f32>,
         timing: TurnFinalTiming,
-    ) -> TurnAction {
-        self.on_final_at_with_stable(seq, text, audio, is_active, eot_p, timing, false)
-    }
-
-    /// Register an authoritative final with one extra causal signal: whether
-    /// the streaming partials already matched the final lexically before the
-    /// acoustic close. Because the VAD has already waited its silence timeout,
-    /// a confirmed stable partial is strong evidence of a completed turn and
-    /// skips the extra commit grace (unless the optional audio EOT scorer says
-    /// the turn is still very likely incomplete).
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_final_at_with_stable(
-        &mut self,
-        seq: u64,
-        text: String,
-        audio: Arc<Vec<f32>>,
-        is_active: bool,
-        eot_p: Option<f32>,
-        timing: TurnFinalTiming,
-        stable_partial_confirmed: bool,
     ) -> TurnAction {
         let profile = self.config.profile;
 
@@ -383,17 +366,6 @@ impl TurnPolicy {
             self.deadline_is_max = false;
             self.deadline_uses_command_bounds = command_bounds;
             return TurnAction::None;
-        }
-
-        let low_eot = matches!(latest.eot_p, Some(p) if p <= self.config.eot_p_low);
-        if stable_partial_confirmed && !low_eot {
-            self.deadline = None;
-            self.deadline_is_max = false;
-            self.deadline_uses_command_bounds = command_bounds;
-            return match self.take_pending() {
-                Some(turn) => TurnAction::Dispatch(turn),
-                None => TurnAction::None,
-            };
         }
 
         let (delay, deadline_is_max) = self.delay_decision(latest.eot_p);
@@ -1070,50 +1042,11 @@ mod tests {
     }
 
     #[test]
-    fn partial_confirmed_final_dispatches_without_extra_grace() {
+    fn low_audio_eot_extends_to_the_maximum_hold() {
         let now = Instant::now();
         let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
         policy.on_start(1, now);
-        let action = policy.on_final_at_with_stable(
-            1,
-            "hola".to_string(),
-            Arc::new(vec![0.0; 1_600]),
-            true,
-            Some(0.9),
-            TurnFinalTiming {
-                closed_at: Some(now),
-                speech_end_at: Some(now),
-                final_at: now,
-            },
-            true,
-        );
-        let turn = match action {
-            TurnAction::Dispatch(turn) => turn,
-            other => panic!("expected immediate Dispatch, got {other:?}"),
-        };
-        assert_eq!(turn.text(), "hola");
-        assert!(policy.deadline().is_none());
-    }
-
-    #[test]
-    fn partial_confirmation_does_not_override_a_low_audio_eot_score() {
-        let now = Instant::now();
-        let mut policy = TurnPolicy::new(config(TurnProfile::Conversation));
-        policy.on_start(1, now);
-        let action = policy.on_final_at_with_stable(
-            1,
-            "quiero contarte".to_string(),
-            Arc::new(vec![0.0; 1_600]),
-            true,
-            Some(0.1),
-            TurnFinalTiming {
-                closed_at: Some(now),
-                speech_end_at: Some(now),
-                final_at: now,
-            },
-            true,
-        );
-        match action {
+        match final_at(&mut policy, 1, "quiero contarte", Some(0.1), now, now) {
             TurnAction::Wait { deadline } => {
                 assert_eq!(deadline, now + Duration::from_millis(3_000));
             }

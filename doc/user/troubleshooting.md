@@ -80,14 +80,16 @@ mensajes nuevos.
   fichero externo.
 - Con Smart Turn, un EOT alto espera `TURN_COMMIT_GRACE_MS` (2000 ms por
   defecto), uno intermedio espera un punto intermedio hasta `TURN_MAX_HOLD_MS`
-  y uno bajo agota `TURN_MAX_HOLD_MS` (5000 ms); un EOT alto no responde de
-  forma instantánea. «Déjame pensar» mantiene el turno en silencio hasta que el
-  usuario continúa. `VAD_SILENCE_MS` (600 ms por defecto) mantiene juntos los
-  fragmentos cortos.
+  y uno bajo agota `TURN_MAX_HOLD_MS` (3500 ms); un EOT alto no responde de
+  forma instantánea. El cierre del VAD y el ASR ya consumen ~0,9 s de ese
+  presupuesto; un parcial que coincide con el final no lo acorta. «Déjame
+  pensar» mantiene el turno en silencio hasta que el usuario continúa.
+  `VAD_SILENCE_MS` (600 ms por defecto) mantiene juntos los fragmentos cortos.
 - En modo adaptativo, el asistente atenúa su volumen al oír voz y usa los
-  parciales de Parakeet para distinguir rellenos de interrupciones reales. Una
+  parciales en vivo para distinguir rellenos de interrupciones reales. Una
   orden explícita o tres o más palabras cancelan; una o dos palabras esperan
-  al final. Con Nemotron no hay parciales y la decisión llega con el final.
+  al final. Con Nemotron hay parciales realtime si el servidor los soporta
+  (`STT_REALTIME_PARTIALS=1`); sin ellos la decisión llega con el final.
 - Si ves avisos de normalización del VAD con ganancias altas, comprueba el pico
   crudo y la prueba de micrófono antes de subir la ganancia física: la ganancia
   se calcula por probe de 200 ms y no es una medición del nivel del dispositivo.

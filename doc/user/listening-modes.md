@@ -48,10 +48,13 @@ se añade una segunda espera fija después del resultado del ASR.
 
 Con Smart Turn, un final de alta confianza usa `TURN_COMMIT_GRACE_MS` (2000 ms
 por defecto), uno intermedio espera hasta el punto medio entre la gracia y
-`TURN_MAX_HOLD_MS`, y uno de baja confianza agota `TURN_MAX_HOLD_MS` (5000 ms
+`TURN_MAX_HOLD_MS`, y uno de baja confianza agota `TURN_MAX_HOLD_MS` (3500 ms
 por defecto). Un score alto **no** provoca una respuesta instantánea: el
 presupuesto se mide desde el final real del habla y el cierre del VAD y el ASR
-ya lo consumen. No se clasifican comandos por palabras clave ni se recorta una
+ya lo consumen (~0,9 s), así que con 2000 ms queda cerca de un segundo real de
+pausa. Un parcial que coincide con el final autoritativo no acorta el turno:
+los parciales solo alimentan la especulación privada y la clasificación de
+interrupciones. No se clasifican comandos por palabras clave ni se recorta una
 frase por terminar en una preposición o conjunción.
 
 Si el usuario pide explícitamente tiempo para pensar («déjame pensar», «espera
@@ -63,7 +66,7 @@ completo cuando esté listo.
 
 Puedes interrumpir a Seneschal mientras habla. En el modo `adaptive`, al
 detectarse voz el asistente baja el volumen inmediatamente (*ducking*) y espera
-a los parciales de Parakeet para decidir:
+a los parciales en vivo (Parakeet o Nemotron con streaming) para decidir:
 
 - un relleno neutro («mmm», «mhm», «ajá») mantiene al asistente hablando y, al
   terminar, se descarta sin crear turno;
@@ -76,7 +79,9 @@ a los parciales de Parakeet para decidir:
 - «sí» y «no» confirmados en el final son respuestas reales a una pregunta y
   forman un turno normal.
 
-Con Nemotron no hay parciales: el *ducking* ocurre al inicio y la decisión se
+Con Nemotron, los parciales en vivo llegan por WebSocket cuando el servicio
+soporta `STT_REALTIME_PARTIALS` (activo por defecto); si el servidor no soporta
+streaming o no está disponible, el *ducking* ocurre al inicio y la decisión se
 toma con la transcripción final. En `vad`, cualquier inicio de voz cancela de
 inmediato.
 

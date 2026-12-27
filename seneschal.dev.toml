@@ -49,11 +49,12 @@ stt_realtime_partials = true
 # dispatches every acoustic segment immediately.
 turn_policy = "conversation"
 # Window after an end-of-turn final in which the user may resume talking.
-# Total budget anchored at the real speech end (VAD/ASR time counts). 800 ms
-# follows the published full-duplex timeout / voice-agent endpointing window.
-turn_commit_grace_ms = 800
+# Total budget anchored at the real speech end (VAD/ASR time counts). VAD
+# silence + post-roll + ASR already consume ~0.9 s, so 2000 ms leaves a real
+# pause window. A matching live partial never shortens it.
+turn_commit_grace_ms = 2000
 # Hard cap on holding a turn open. The turn is committed when it expires.
-turn_max_hold_ms = 2000
+turn_max_hold_ms = 3500
 turn_explicit_wait_ms = 12000
 turn_eot_p_high = 0.70
 turn_eot_p_low = 0.35

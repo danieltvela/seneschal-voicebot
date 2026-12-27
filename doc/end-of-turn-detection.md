@@ -123,13 +123,21 @@ A pragmatic combination supported by the evidence: **B first** (fix the false-cu
 > Smart Turn scoring incomplete Spanish fragments highly, the high-confidence
 > fast path no longer bypasses the commit grace: high scores use
 > `TURN_COMMIT_GRACE_MS`, intermediate scores wait halfway to max hold, and
-> low scores extend to `TURN_MAX_HOLD_MS`. The conversational defaults are now
-> 2000 ms / 5000 ms. Adaptive interruption still ducks at onset, but one- or
-> two-word partials wait for their final; explicit stops or three-word partials
-> cancel immediately. The VAD's per-probe gain normalization is diagnostic-only
-> (not a microphone-level measurement).
-> See [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md).
-> Speculative LLM generation remains a follow-up.
+> low scores extend to `TURN_MAX_HOLD_MS`. The conversational defaults became
+> 2000 ms / 5000 ms; the streaming-cascade change (2026-12-26) lowered them to
+> 800 ms / 2000 ms and let a lexically matching live partial skip the
+> remaining grace unless the optional audio EOT scorer was low-confidence.
+> Real-session logs on 2026-12-27 showed that VAD silence + post-roll + ASR
+> already consumed ~0.9 s of that budget before the final arrived, so the
+> shortcut was removed and the defaults raised to 2000 ms / 3500 ms.
+> Adaptive interruption still ducks at onset, but one- or two-word partials
+> wait for their final; explicit stops or three-word partials cancel
+> immediately. The VAD's per-probe gain normalization is diagnostic-only (not a
+> microphone-level measurement).
+> See [design/40-conversational-turn-policy.md](design/40-conversational-turn-policy.md)
+> and [design/48-streaming-cascade.md](design/48-streaming-cascade.md).
+> Private speculative preparation is now implemented behind
+> `SPECULATION_ENABLED` (default on).
 
 ## 8. Open questions
 

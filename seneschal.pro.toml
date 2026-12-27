@@ -56,11 +56,11 @@ stt_realtime_partials = true
 # long monologues; `legacy` dispatches every acoustic segment immediately.
 turn_policy = "conversation"
 # Total commit budget anchored at the estimated real speech end (VAD/ASR time
-# counts). 800 ms follows the published full-duplex timeout / voice-agent
-# endpointing window; a partial-confirmed final can still dispatch immediately.
-turn_commit_grace_ms = 800
+# counts). VAD silence + post-roll + ASR already consume ~0.9 s, so 2000 ms
+# leaves a real pause window. A matching live partial never shortens it.
+turn_commit_grace_ms = 2000
 # Hard cap on holding a turn open. The turn is committed when it expires.
-turn_max_hold_ms = 2000
+turn_max_hold_ms = 3500
 # Explicit "déjame pensar" / "un momento" phrases hold this long.
 turn_explicit_wait_ms = 12000
 # EOT probability bands used when an audio scorer is loaded.

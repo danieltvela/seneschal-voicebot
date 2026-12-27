@@ -936,19 +936,19 @@ fn default_turn_policy() -> String {
     "conversation".to_string()
 }
 
-/// Conversation commit grace after the estimated speech end. The earlier
-/// 2000 ms default added a full second of dead air beyond the streaming
-/// endpointing budget; 800 ms matches the timeout used by the full-duplex
-/// Voice-Light hybrid controller and the 200–800 ms endpointing window from
-/// live voice-agent deployments.
+/// Conversation commit grace after the estimated speech end. VAD silence
+/// (600 ms), post-roll (200 ms) and ASR latency already consume roughly one
+/// second, so an 800 ms budget was exhausted before the final arrived and
+/// mid-sentence pauses were cut. 2000 ms leaves a real pause window while the
+/// budget remains anchored at speech end.
 fn default_turn_commit_grace_ms() -> u64 {
-    800
+    2_000
 }
 
 /// Maximum hold for a low-confidence end of turn. Kept proportional to the
 /// commit grace so a thinking pause still merges, without the old 5 s wait.
 fn default_turn_max_hold_ms() -> u64 {
-    2_000
+    3_500
 }
 
 fn default_turn_explicit_wait_ms() -> u64 {
@@ -2472,8 +2472,8 @@ mod tests {
     fn turn_taking_defaults_disable_listener_signals_and_ema() {
         let config = Config::embedded_defaults();
         assert_eq!(config.turn_policy, "conversation");
-        assert_eq!(config.turn_commit_grace_ms, 800);
-        assert_eq!(config.turn_max_hold_ms, 2_000);
+        assert_eq!(config.turn_commit_grace_ms, 2_000);
+        assert_eq!(config.turn_max_hold_ms, 3_500);
         assert_eq!(config.interruption_mode, "adaptive");
         assert_eq!(config.turn_backchannel_ms, 0);
         assert!(!config.backchannel_enabled);

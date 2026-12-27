@@ -44,20 +44,25 @@ environment.
   the full latest hypothesis separately. Accents remain lexical; punctuation,
   case and whitespace do not. Stale revisions/segments are rejected.
 
-### 2. Partial-confirmed EOT and bounded timing
+### 2. Bounded timing and live partials
 
-- The controller passes `stable_partial_confirmed` into
-  `TurnPolicy::on_final_at_with_stable`: if the latest streaming hypothesis
-  matches the authoritative final lexically, the VAD already waited its
-  silence timeout, and the optional audio EOT scorer is not low-confidence,
-  the turn dispatches immediately instead of waiting another grace period.
-- Conversation defaults now follow the quality-source range:
-  `TURN_COMMIT_GRACE_MS=800`, `TURN_MAX_HOLD_MS=2000` (was 2000/5000).
-  `command` keeps its 300/1500 ms clamp; `dictation` keeps ≥1500/4000 ms.
-- The existing adaptive interruption rules are unchanged. Partial handlers now
-  also feed the stable tracker and speculation scheduler, but only for
-  non-active assistant turns; interruption classification still wins while
-  the assistant is speaking.
+- Live partials feed the stable tracker, interruption classification and the
+  private speculation scheduler, but they never shorten the commit budget.
+  An earlier partial-confirmed shortcut dispatched a final immediately when
+  the latest streaming hypothesis matched it lexically; real-session logs
+  showed that VAD silence (600 ms), post-roll (200 ms) and ASR latency already
+  consume about one second from `speech_end_at`, so the 800 ms grace was
+  exhausted before the final arrived and mid-sentence pauses were cut. The
+  shortcut was removed and the authoritative final always obeys the normal
+  budget.
+- Conversation defaults are `TURN_COMMIT_GRACE_MS=2000`,
+  `TURN_MAX_HOLD_MS=3500` (the 800/2000 values introduced here were retired
+  on 2026-12-27 for the reason above). `command` keeps its 300/1500 ms clamp;
+  `dictation` keeps ≥1500/4000 ms.
+- The existing adaptive interruption rules are unchanged. Partial handlers
+  feed the stable tracker and speculation scheduler, but only for non-active
+  assistant turns; interruption classification still wins while the assistant
+  is speaking.
 
 ### 3. Clause-level TTS streaming
 
@@ -129,13 +134,15 @@ are not exposed as desktop hot settings.
 | `speculation_timeout_ms` | `SPECULATION_TIMEOUT_MS` | `3000` | Private request budget |
 | `speculation_pre_synth` | `SPECULATION_PRE_SYNTH` | `true` | Pre-synthesize the first clause |
 | `stt_live_interval_ms` | `STT_LIVE_INTERVAL_MS` | `300` | Legacy live partial cadence |
-| `turn_commit_grace_ms` | `TURN_COMMIT_GRACE_MS` | `800` | Conversation commit grace |
-| `turn_max_hold_ms` | `TURN_MAX_HOLD_MS` | `2000` | Low-confidence maximum hold |
+| `turn_commit_grace_ms` | `TURN_COMMIT_GRACE_MS` | `2000` | Conversation commit grace |
+| `turn_max_hold_ms` | `TURN_MAX_HOLD_MS` | `3500` | Low-confidence maximum hold |
 
 ## Invariants locked by tests
 
 - Partials never become turns, history or direct LLM/TTS input; only a matching
   ready speculative answer is promoted, and only for a real voice final.
+- Matching live partials never shorten the commit grace; the authoritative
+  final always obeys the turn-policy budget.
 - A speculative tool call, timeout, error or lexical mismatch is discarded and
   never reaches TTS, session history or tool execution.
 - A mismatched final invalidates every speculative entry; late completions

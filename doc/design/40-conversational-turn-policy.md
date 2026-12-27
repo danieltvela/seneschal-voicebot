@@ -60,7 +60,7 @@ and ASR latency already consume the commit budget.
 |---|---|
 | `legacy` | One acoustic segment = one turn (historical behavior). |
 | `command` | Explicit short profile: grace ≤ 300 ms, max hold ≤ 1500 ms. |
-| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (800 ms), max hold `TURN_MAX_HOLD_MS` (2000 ms). |
+| `conversation` | Grace `TURN_COMMIT_GRACE_MS` (2000 ms), max hold `TURN_MAX_HOLD_MS` (3500 ms). |
 | `dictation` | Grace ≥ 1500 ms, max hold ≥ 4000 ms. |
 
 There is no automatic "direct request" classification by keywords. A normal
@@ -75,9 +75,7 @@ built with `--features eot-smart-turn`, the controller scores each closed
 segment with Smart Turn v3.2 (started at the acoustic close):
 
 - `p >= TURN_EOT_P_HIGH`: use `TURN_COMMIT_GRACE_MS` measured from
-  `speech_end_at`; high confidence never bypasses the grace by itself. A
-  final whose latest streaming partial matches lexically may dispatch
-  immediately (see the partial-confirmed note below).
+  `speech_end_at`; high confidence never bypasses the grace by itself.
 - `p <= TURN_EOT_P_LOW`: wait up to `TURN_MAX_HOLD_MS` measured from
   `speech_end_at`.
 - between: wait halfway between `TURN_COMMIT_GRACE_MS` and
@@ -90,16 +88,18 @@ Until the scorer has a corpus-validated calibration, a high score only avoids
 the longer maximum hold; it does not trigger an instant answer to an
 intra-turn pause. The scorer remains read-only evidence for future tuning.
 
-### Partial-confirmed EOT
+### Partial-confirmed EOT (removed)
 
 When live partials are available (`STT_REALTIME_PARTIALS` for Nemotron or the
-legacy live path), the controller keeps a `StablePrefixTracker`. If the latest
-partial hypothesis matches the authoritative final lexically (case,
-punctuation and whitespace ignored; accents are lexical) and the local VAD has
-already closed by silence, the turn dispatches without the extra commit grace,
-provided the optional audio EOT scorer is not low-confidence. This is the only
-place partials can shorten a turn decision; they still cannot create a turn or
-enter history without the final.
+legacy live path), the controller keeps a `StablePrefixTracker` for
+interruption classification and private speculation. A lexically matching
+partial no longer shortens the turn decision: the authoritative final always
+obeys the normal commit budget. Real-session logs showed that VAD silence
+(600 ms), post-roll (200 ms) and ASR latency already consume about one second
+from `speech_end_at`, so the previous 800 ms grace was exhausted before the
+final arrived and even a complete-looking partial dispatched mid-sentence
+pauses. Partials still cannot create a turn or enter history without the
+final.
 
 ### Explicit wait
 
@@ -154,9 +154,11 @@ fields remain parseable for compatibility and default to disabled.
 
 Phase 1/2 of the streaming cascade is documented in
 [`48-streaming-cascade.md`](48-streaming-cascade.md): live partials, stable
-prefix tracking, partial-confirmed EOT, clause-level TTS and private
-speculation with private pre-synthesis. Speculation is invisible until an exact
-lexical final match; a new cue or barge-in discards in-flight work.
+prefix tracking, clause-level TTS and private speculation with private
+pre-synthesis. Partial tracking feeds interruption classification and private
+speculation only; it never shortens the commit budget. Speculation is invisible
+until an exact lexical final match; a new cue or barge-in discards in-flight
+work.
 
 ## Out of scope
 
