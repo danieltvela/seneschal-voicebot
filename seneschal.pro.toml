@@ -411,10 +411,11 @@ audio_output_device = "Vieta Pro Clear"
 
 # ── Device control bindings ──────────────────────────────────────────────────
 # Botón físico de mute: silencia/activa la entrada y actualiza la TUI.
-# Botón físico play: alterna el modo de conversación Active ↔ AmbientLocked.
+# Botón físico play/play_pause: alterna el modo de conversación Active ↔ Ambient (automático).
 [device_controls_bindings]
 mic_mute = "toggle_input_mute"
 play = "toggle_mode"
+play_pause = "toggle_mode"
 
 # ── Especialistas externos (taller del deep worker) ──────────────────────────
 # El deep worker los alcanza con el handoff awaitable

@@ -142,7 +142,8 @@ Acciones:
   Control.
 - `interrupt`: interrumpe el turno en curso y las anuncios pendientes.
 - `set_mode_active`, `set_mode_ambient`: cambian el modo de escucha;
-  `toggle_mode` alterna entre activo y ambiente bloqueado.
+  `toggle_mode` alterna entre activo y ambiente automático (`Active` ↔
+  `Ambient`).
 - `notify_agent` o `notify_agent: <texto>`: envía al agente una notificación
   acotada para que reaccione o hable; el texto personalizado tiene un máximo
   de 200 caracteres.

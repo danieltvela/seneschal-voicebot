@@ -90,7 +90,7 @@ arbitrarias:
 | `interrupt` | Envía `VoiceInput::BargeIn`: cancela el turno activo y las anuncios pendientes. |
 | `set_mode_active` | Fija el modo de conversación en `Active`. |
 | `set_mode_ambient` | Fija el modo de conversación en `AmbientLocked`. |
-| `toggle_mode` | Alterna entre `Active` y `AmbientLocked`. |
+| `toggle_mode` | Alterna entre `Active` y `Ambient` (ambiente automático). |
 | `notify_agent` | Envía una `SystemNotification` acotada al agente para que responda/hable; usa un mensaje localizado integrado. |
 | `notify_agent: <texto>` | Igual que `notify_agent`, con un detalle personalizado de hasta 200 caracteres, sin caracteres de control. |
 

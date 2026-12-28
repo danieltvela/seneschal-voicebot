@@ -417,7 +417,16 @@ async fn read_loop(
                     });
                 }
                 Some(ClassifiedInput::Switch(_, _)) => {}
-                None => {}
+                None => {
+                    if event.type_ == 0x01 && event.value == 1 {
+                        debug!(
+                            target: "device_controls",
+                            device = %device.name,
+                            raw_code = event.code,
+                            "Unclassified key press on audio HID device"
+                        );
+                    }
+                }
             }
         }
     }

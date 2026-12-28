@@ -121,7 +121,7 @@ pub enum DeviceControlAction {
     SetModeActive,
     /// Set conversation mode to AmbientLocked (explicit quiet mode).
     SetModeAmbient,
-    /// Toggle between Active and AmbientLocked.
+    /// Toggle between Active and Ambient (automatic ambient mode).
     ToggleMode,
     /// Send a bounded system notification so the LLM can react/speak.
     NotifyAgent { message: Option<String> },

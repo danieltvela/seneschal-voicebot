@@ -3154,7 +3154,19 @@ mod tests {
         assert!(config.device_controls_enabled);
         assert!(config.device_controls_device_filter.is_empty());
         assert_eq!(
+            config
+                .device_controls_bindings
+                .binding(DeviceButton::MicMute),
+            Some(&DeviceControlAction::ToggleInputMute)
+        );
+        assert_eq!(
             config.device_controls_bindings.binding(DeviceButton::Play),
+            Some(&DeviceControlAction::ToggleMode)
+        );
+        assert_eq!(
+            config
+                .device_controls_bindings
+                .binding(DeviceButton::PlayPause),
             Some(&DeviceControlAction::ToggleMode)
         );
 

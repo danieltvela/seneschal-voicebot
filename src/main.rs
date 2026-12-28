@@ -3518,10 +3518,7 @@ async fn async_main() -> Result<()> {
                                             );
                                         }
                                         Some(DeviceControlAction::ToggleMode) => {
-                                            let next = match conv_mode.get() {
-                                                ConversationMode::Active => ConversationMode::AmbientLocked,
-                                                _ => ConversationMode::Active,
-                                            };
+                                            let next = toggled_conversation_mode(conv_mode.get());
                                             conv_mode.set(next);
                                             info!(
                                                 target: "device_controls",
@@ -4095,6 +4092,15 @@ async fn async_main() -> Result<()> {
 #[cfg(not(feature = "control"))]
 fn ignore_audio_test<T>(_value: T) {}
 
+/// Toggle used by the physical play button: `Active` ⇄ `Ambient` (automatic
+/// ambient mode). Any locked/ambient state returns to `Active`.
+fn toggled_conversation_mode(current: ConversationMode) -> ConversationMode {
+    match current {
+        ConversationMode::Active => ConversationMode::Ambient,
+        ConversationMode::Ambient | ConversationMode::AmbientLocked => ConversationMode::Active,
+    }
+}
+
 /// Build the configured startup greeting system notification used at launch
 /// and whenever the audio device connects/reconnects.
 fn startup_greeting_text(config: &Config, is_first_launch: bool) -> String {
@@ -4471,8 +4477,8 @@ mod tests {
     use seneschal_core::llm::LlmProvider;
 
     use super::{
-        Config, ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt,
-        is_cli_only_args, startup_greeting_text,
+        Config, ContextFiles, ConversationMode, PluginManager, SYSTEM_PROMPT_FILE,
+        current_base_prompt, is_cli_only_args, startup_greeting_text, toggled_conversation_mode,
     };
 
     #[test]
@@ -4501,6 +4507,22 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn play_toggle_mode_switches_active_and_ambient() {
+        assert_eq!(
+            toggled_conversation_mode(ConversationMode::Active),
+            ConversationMode::Ambient
+        );
+        assert_eq!(
+            toggled_conversation_mode(ConversationMode::Ambient),
+            ConversationMode::Active
+        );
+        assert_eq!(
+            toggled_conversation_mode(ConversationMode::AmbientLocked),
+            ConversationMode::Active
+        );
     }
 
     #[test]
