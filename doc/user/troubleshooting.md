@@ -55,6 +55,28 @@ mensajes nuevos.
 - Usa el nombre CPAL exacto; en Linux puede diferir del nombre comercial.
 - Prueba sin Bluetooth para descartar el perfil HFP.
 - Comprueba el nivel de entrada en el escritorio.
+- Si has silenciado la entrada con un botón del dispositivo
+  (`toggle_input_mute`), vuelve a pulsarlo o reinicia; revisa los logs de
+  `device_controls`.
+
+## Los botones del dispositivo de audio no hacen nada
+
+- Ejecuta `seneschal --list-device-controls`: comprueba que el dispositivo
+  aparece, qué botones expone y si es `[elegible]`. Si no es elegible, añade
+  una subcadena de su nombre o `vendor:product` a
+  `DEVICE_CONTROLS_DEVICE_FILTER` y reinicia.
+- Si el dispositivo aparece pero no responde, revisa la pista de permisos de
+  `seneschal_doctor` o `seneschal_help`: el usuario necesita leer
+  `/dev/input/event*` (regla udev con `uaccess` o grupo `input`).
+- Verifica que hay un binding en `device_controls_bindings` o
+  `DEVICE_CONTROLS_BINDINGS`; sin binding, la pulsación solo se registra en el
+  log como `Device button pressed`.
+- Algunos botones propietarios no son usages HID estándar y el kernel no los
+  traduce; no aparecerán en la lista de botones. Un botón HID/AVRCP es un
+  toggle, no un estado absoluto de mute, y su LED no se sincroniza.
+- El monitor no consume las teclas en exclusiva: el escritorio sigue
+  recibiendo volumen/play-pause. HFP/HSP y LE Audio aún no están cubiertos.
+- Recuerda que cambiar `device_controls_*` requiere reiniciar Seneschal.
 
 ## Transcripción vacía o incorrecta
 

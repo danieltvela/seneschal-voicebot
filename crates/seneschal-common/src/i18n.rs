@@ -27,6 +27,13 @@ pub fn get_notification(key: &str, lang: &str) -> &'static str {
         ("no_device_startup", "es") => "[Sistema: seneschal acaba de arrancar.]",
         ("no_device_startup", "en") => "[System: seneschal just started.]",
 
+        ("device_control_pressed", "es") => {
+            "[Sistema: el usuario ha pulsado el botón {button} del dispositivo de audio {device}. {message}]\n Responde de forma natural y muy concisa."
+        }
+        ("device_control_pressed", "en") => {
+            "[System: the user pressed the {button} button on the audio device {device}. {message}]\n Respond naturally and very briefly."
+        }
+
         ("background_task_done", "es") => {
             "[Sistema: una tarea en segundo plano ha terminado.]\n Tarea: {task}\n Resultado: {result}\n Informa al usuario de forma natural y concisa."
         }

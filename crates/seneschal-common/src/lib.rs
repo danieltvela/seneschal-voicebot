@@ -15,6 +15,7 @@ pub mod config;
 pub mod context_files;
 pub mod control_broadcast;
 pub mod db;
+pub mod device_controls;
 pub mod events;
 pub mod gpu;
 pub mod i18n;
@@ -37,6 +38,9 @@ pub use classifier::{
 pub use config::Config;
 pub use config::SeneschalEnv;
 pub use db::Database;
+pub use device_controls::{
+    DeviceButton, DeviceControlAction, DeviceControlBindings, MAX_NOTIFY_MESSAGE_CHARS,
+};
 pub use events::{PluginPromptSections, PluginSwitchEvent, ProactiveEvent};
 pub use permission::{
     HttpPermissionResult, PermissionDecision, PermissionGate, PermissionOptionWire,

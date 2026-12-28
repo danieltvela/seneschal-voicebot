@@ -1,4 +1,5 @@
 use cpal::traits::{DeviceTrait, HostTrait};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
@@ -6,18 +7,91 @@ use tracing::{info, warn};
 
 use seneschal_common::events::ProactiveEvent;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod poly;
+
+/// Secret-free connection snapshot used by the monitor state machine.
+///
+/// Each key is a stable connection identity (for example a PipeWire card, a
+/// BlueZ MAC, or a USB wireless interface). Comparing sets detects a new
+/// connection even when another default audio device is already present.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PresenceSnapshot {
+    pub connections: BTreeSet<String>,
+    pub warning: Option<String>,
+}
+
+/// Turns successive presence snapshots into "a device connected" signals.
+///
+/// - The first snapshot is the baseline: if capture is already active, the
+///   startup greeting already covered it and no event is emitted.
+/// - Later snapshots emit only when a *new* connection identity appears.
+/// - While capture is idle and any target connection exists, every tick emits
+///   retry signals so the main loop can rebuild a dead/absent stream.
+#[derive(Debug, Default)]
+struct PresenceTracker {
+    previous: Option<BTreeSet<String>>,
+}
+
+impl PresenceTracker {
+    fn observe(&mut self, current: &BTreeSet<String>, capture_active: bool) -> bool {
+        let first = self.previous.is_none();
+        let previous = self.previous.take().unwrap_or_default();
+        let new_connection = current.difference(&previous).next().is_some();
+        let has_device = !current.is_empty();
+        self.previous = Some(current.clone());
+
+        if first {
+            return has_device && !capture_active;
+        }
+        new_connection || (has_device && !capture_active)
+    }
+}
+
+fn presence_snapshot(device_name: Option<&str>) -> PresenceSnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        linux::presence_snapshot(device_name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let connections = if device_present(device_name) {
+            let mut set = BTreeSet::new();
+            set.insert(format!(
+                "cpal:{}",
+                device_name.unwrap_or("default input device")
+            ));
+            set
+        } else {
+            BTreeSet::new()
+        };
+        PresenceSnapshot {
+            connections,
+            warning: None,
+        }
+    }
+}
+
 /// Spawn a background task that watches for the configured audio device and
 /// starts the audio pipeline when it becomes usable.
 ///
 /// The monitor is **presence-based**: it checks whether the configured device is
-/// enumerated (never opens it). Opening the device here collides with the app's
-/// own capture/output streams (the device is busy → probe fails → availability
-/// "flaps"), which used to re-trigger the startup greeting over and over.
+/// available (never opens the audio streams). Opening the device here collides
+/// with the app's own capture/output streams (the device is busy → probe fails →
+/// availability "flaps"), which used to re-trigger the startup greeting over and
+/// over.
 ///
-/// When the device is present but capture is not active, it sends
-/// `ProactiveEvent::DeviceConnected` so the main loop (re)starts capture. The
-/// main loop de-duplicates the greeting, so repeated signals just become retry
-/// attempts, never duplicate greetings.
+/// On Linux the probe combines PipeWire/PulseAudio cards, BlueZ connected
+/// audio devices, the kernel `wireless_status` attribute and (for Poly
+/// BT600/BT700 dongles) a wire-link HID probe. On macOS/other platforms it
+/// keeps the CPAL enumeration check.
+///
+/// A `ProactiveEvent::DeviceConnected` is sent when a new audio device
+/// connection appears, or while a present device has no active capture so the
+/// main loop can retry. The main loop rebuilds capture/output and sends the
+/// startup greeting on each real connection.
 pub fn spawn(
     device_name: Option<String>,
     capture_active: Arc<AtomicBool>,
@@ -54,8 +128,11 @@ async fn monitor_loop(
         poll_interval_secs,
     );
 
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(poll_interval_secs));
+    let poll_interval = poll_interval_secs.max(1);
+    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(poll_interval));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tracker = PresenceTracker::default();
+    let mut last_warning: Option<String> = None;
 
     loop {
         interval.tick().await;
@@ -65,14 +142,31 @@ async fn monitor_loop(
             break;
         }
 
-        // Present but not capturing → (re)start the audio pipeline.
-        let present = device_present(device_name);
+        let probe_name = device_name.map(str::to_string);
+        let snapshot =
+            tokio::task::spawn_blocking(move || presence_snapshot(probe_name.as_deref()))
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(target: "audio", "Device monitor probe task failed: {error}");
+                    PresenceSnapshot::default()
+                });
+
+        if let Some(warning) = snapshot.warning {
+            if last_warning.as_deref() != Some(warning.as_str()) {
+                warn!(target: "audio", "Device monitor: {warning}");
+                last_warning = Some(warning);
+            }
+        } else {
+            last_warning = None;
+        }
+
         let active = capture_active.load(Ordering::SeqCst);
-        if present && !active {
+        if tracker.observe(&snapshot.connections, active) {
             info!(
                 target: "audio",
-                "Device '{}' present and capture idle — signalling DeviceConnected",
+                "Device '{}' connected or capture idle ({} connection(s)) — signalling DeviceConnected",
                 label,
+                snapshot.connections.len(),
             );
 
             if proactive_tx
@@ -108,6 +202,8 @@ fn parse_device_name(name: &str) -> (&str, Option<usize>) {
 /// stream fails with "busy" and makes the availability flap (re-triggering the
 /// startup greeting). Presence is what matters here; openability is the main
 /// loop's job.
+///
+/// Used on macOS and as the fallback when Linux audio services are unavailable.
 fn device_present(device_name: Option<&str>) -> bool {
     let host = cpal::default_host();
 
@@ -154,5 +250,51 @@ fn device_present(device_name: Option<&str>) -> bool {
             warn!(target: "audio", "Failed to enumerate output devices: {}", e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn first_snapshot_is_baseline_when_capture_is_active() {
+        let mut tracker = PresenceTracker::default();
+        assert!(!tracker.observe(&keys(&["poly:BT700"]), true));
+        assert!(!tracker.observe(&keys(&["poly:BT700"]), true));
+    }
+
+    #[test]
+    fn first_snapshot_signals_when_capture_is_idle() {
+        let mut tracker = PresenceTracker::default();
+        assert!(tracker.observe(&keys(&["poly:BT700"]), false));
+        // Retries while capture is still idle.
+        assert!(tracker.observe(&keys(&["poly:BT700"]), false));
+        assert!(!tracker.observe(&keys(&["poly:BT700"]), true));
+    }
+
+    #[test]
+    fn new_connection_after_absence_or_alongside_other_devices_signals_once() {
+        let mut tracker = PresenceTracker::default();
+        assert!(!tracker.observe(&keys(&["pulse:default"]), true));
+        assert!(tracker.observe(&keys(&["pulse:default", "pulse:bluez_card.AA"]), true));
+        assert!(!tracker.observe(&keys(&["pulse:default", "pulse:bluez_card.AA"]), true));
+        // Disconnect keeps the built-in default device; reconnect adds the
+        // same identity again and therefore signals again.
+        assert!(!tracker.observe(&keys(&["pulse:default"]), true));
+        assert!(tracker.observe(&keys(&["pulse:default", "pulse:bluez_card.AA"]), true));
+    }
+
+    #[test]
+    fn absent_to_present_signals_even_without_baseline_device() {
+        let mut tracker = PresenceTracker::default();
+        assert!(!tracker.observe(&keys(&[]), true));
+        assert!(tracker.observe(&keys(&["poly:BT700"]), true));
+        assert!(!tracker.observe(&keys(&[]), true));
+        assert!(tracker.observe(&keys(&["poly:BT700"]), true));
     }
 }

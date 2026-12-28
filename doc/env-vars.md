@@ -17,6 +17,9 @@ Read from `.env` (dotenvy loads automatically):
 | `AUDIO_OUTPUT_DEVICE` | _(default)_ | Speaker device name (same matching rules as `AUDIO_INPUT_DEVICE`). |
 | `AUDIO_OUTPUT_VOLUME` | `1.0` | Master TTS/filler playback volume (`0.0`–`1.0`). Settings can hot-apply this value without a restart. |
 | `LIST_AUDIO_DEVICES` | `false` | When `1`, print available input **and** output devices and exit (also `--list-devices`). |
+| `DEVICE_CONTROLS_ENABLED` | `true` | Linux evdev monitor for standard HID/AVRCP audio-control buttons (mute, play/pause, next/previous, volume). Restart-tier, non-secret; exposed in Settings as `audio.device_controls_enabled`. See `--list-device-controls` and `doc/user/voice-and-audio.md`. |
+| `DEVICE_CONTROLS_DEVICE_FILTER` | _(empty)_ | Comma-separated substrings matched against evdev name/phys/vendor:product to replace the automatic audio HID/AVRCP detection. ≤512 chars, no control characters. Restart-tier, non-secret. |
+| `DEVICE_CONTROLS_BINDINGS` | _(empty)_ | Semicolon-separated `button=action` map overriding `device_controls_bindings` (e.g. `mic_mute=toggle_input_mute; play_pause=interrupt`). Actions are a closed bounded set (`none`, `toggle_input_mute`, `toggle_tts_mute`, `interrupt`, `set_mode_active`, `set_mode_ambient`, `toggle_mode`, `notify_agent[: message]`). Restart-tier, non-secret; not editable from Settings in this phase. |
 | `SENECHAL_LANGUAGE` | `en` | Language (`en` or `es`) |
 | `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (queue-backed Nemotron REST in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). Unknown names are a startup error. |
 | `WHISPER_MODEL` | `models/ggml-large-v3-turbo.bin` | Whisper GGML model path |

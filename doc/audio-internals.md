@@ -271,9 +271,15 @@ impl DeviceMonitor {
 }
 ```
 
-Monitors CPAL for device hotplug events (e.g., Bluetooth headset connection). On device change:
-1. Emits `ProactiveEvent::DeviceConnected`.
-2. Pipeline can restart audio capture with the new default device.
+On macOS/other platforms it polls CPAL device enumeration. On Linux the
+monitor combines PipeWire/PulseAudio cards (`pactl`), BlueZ connected audio
+devices as a fallback, the kernel `wireless_status` USB attribute, and an
+isolated HID link probe for Poly BT600/BT700 dongles whose USB card persists
+while the headset is off. It emits `ProactiveEvent::DeviceConnected` only when
+a new connection identity appears (or while capture is idle and a device is
+present). The main loop reopens capture/output and sends the configured
+startup greeting on every real connection. A baseline snapshot at startup
+does not re-trigger the greeting already sent at launch.
 
 ## Speaker Verification
 

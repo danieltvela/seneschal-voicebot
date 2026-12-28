@@ -11,6 +11,13 @@ list_devices = false
 list_voices = false
 device_monitor_enabled = true
 device_monitor_poll_secs = 5
+# Standard HID/AVRCP device buttons (mute, play/pause, next/previous, volume)
+# are read from Linux evdev. Bindings map buttons to bounded Seneschal actions:
+# none, toggle_input_mute, toggle_tts_mute, interrupt, set_mode_active,
+# set_mode_ambient, toggle_mode, notify_agent[: message].
+# DEVICE_CONTROLS_BINDINGS overrides this table from the environment.
+device_controls_enabled = true
+device_controls_device_filter = ""
 # Master playback volume for TTS and filler audio (0.0–1.0).
 output_volume = 1.0
 
@@ -401,6 +408,13 @@ plugins = []
 active_plugin = ""
 audio_input_device = "Vieta Pro Clear"
 audio_output_device = "Vieta Pro Clear"
+
+# ── Device control bindings ──────────────────────────────────────────────────
+# Botón físico de mute: silencia/activa la entrada y actualiza la TUI.
+# Botón físico play: alterna el modo de conversación Active ↔ AmbientLocked.
+[device_controls_bindings]
+mic_mute = "toggle_input_mute"
+play = "toggle_mode"
 
 # ── Especialistas externos (taller del deep worker) ──────────────────────────
 # El deep worker los alcanza con el handoff awaitable

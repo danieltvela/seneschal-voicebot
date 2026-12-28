@@ -602,6 +602,24 @@ impl SettingsService {
         if patch.audio_output_device.is_some() {
             consider("audio_output_device", SettingTier::Restart);
         }
+        if patch.device_controls_enabled.is_some() {
+            consider("device_controls_enabled", SettingTier::Restart);
+        }
+        if let Some(value) = &patch.device_controls_device_filter {
+            consider("device_controls_device_filter", SettingTier::Restart);
+            if value.len() > 512 {
+                check(
+                    "device_controls_device_filter",
+                    Err("Device control filter must be at most 512 characters".to_string()),
+                );
+            }
+            if value.chars().any(char::is_control) {
+                check(
+                    "device_controls_device_filter",
+                    Err("Device control filter must not contain control characters".to_string()),
+                );
+            }
+        }
         if let Some(value) = patch.control_port {
             consider("control_port", SettingTier::Restart);
             if let Some(port) = value {
@@ -790,6 +808,12 @@ pub(crate) fn apply_patch_to_config(
             .clone()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+    }
+    if let Some(value) = patch.device_controls_enabled {
+        config.device_controls_enabled = value;
+    }
+    if let Some(value) = &patch.device_controls_device_filter {
+        config.device_controls_device_filter = value.trim().to_string();
     }
     if let Some(value) = patch.control_port {
         config.control_port = value;
@@ -987,6 +1011,16 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
                 "audio_output_device",
                 patch.audio_output_device.clone(),
             ),
+            "device_controls_enabled" => {
+                if let Some(value) = patch.device_controls_enabled {
+                    document["device_controls_enabled"] = toml_edit::value(value);
+                }
+            }
+            "device_controls_device_filter" => {
+                if let Some(value) = &patch.device_controls_device_filter {
+                    document["device_controls_device_filter"] = toml_edit::value(value.trim());
+                }
+            }
             "control_port" => set_optional_u16(&mut document, "control_port", patch.control_port),
             "presentation_port" => {
                 set_optional_u16(&mut document, "presentation_port", patch.presentation_port)
@@ -1217,6 +1251,40 @@ pub(crate) mod tests {
                 assert_eq!(service.config().await.memory_budget_pct, 20);
                 let persisted = std::fs::read_to_string(&path).unwrap();
                 assert!(persisted.contains("memory_budget_pct = 20"));
+            });
+        });
+    }
+
+    #[test]
+    fn device_controls_settings_validate_and_persist_as_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let _guard = config_env_lock().lock().unwrap();
+        temp_env::with_vars([("SENECHAL_CONFIG_FILE", Some(path_str.as_str()))], || {
+            runtime().block_on(async {
+                let (service, _tts, _output, _hot, _rx) = service_with_file(&path);
+                let invalid: SettingsPatch = serde_json::from_value(json!({
+                    "device_controls_device_filter": "BT700\nUSB"
+                }))
+                .unwrap();
+                assert!(service.apply(&invalid).await.is_err());
+                assert!(!std::fs::read_to_string(&path).unwrap().contains("BT700"));
+
+                let patch: SettingsPatch = serde_json::from_value(json!({
+                    "device_controls_enabled": false,
+                    "device_controls_device_filter": "BT700, Poly Sync"
+                }))
+                .unwrap();
+                let response = service.apply(&patch).await.unwrap();
+                assert_eq!(response.tier, SettingTier::Restart);
+                let config = service.config().await;
+                assert!(!config.device_controls_enabled);
+                assert_eq!(config.device_controls_device_filter, "BT700, Poly Sync");
+                let persisted = std::fs::read_to_string(&path).unwrap();
+                assert!(persisted.contains("device_controls_enabled = false"));
+                assert!(persisted.contains("device_controls_device_filter = \"BT700, Poly Sync\""));
             });
         });
     }

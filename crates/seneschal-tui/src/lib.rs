@@ -57,6 +57,7 @@ pub async fn run(
     mut event_rx: TuiEventRx,
     transcript_tx: mpsc::Sender<PipelineFrame>,
     tts_muted: Arc<AtomicBool>,
+    input_muted: Arc<AtomicBool>,
     conv_mode: SharedConversationMode,
     prompt_build_state: Arc<Mutex<PromptBuildState>>,
     initial_history: Vec<(String, String)>,
@@ -76,7 +77,7 @@ pub async fn run(
         },
     )?;
 
-    let mut app = App::new(conv_mode.clone(), prompt_build_state);
+    let mut app = App::new(conv_mode.clone(), prompt_build_state, input_muted);
     let mut keys = KeyReader::new();
     let tick = tokio::time::Duration::from_millis(TICK_MS);
 

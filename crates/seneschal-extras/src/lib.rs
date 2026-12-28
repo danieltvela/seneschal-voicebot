@@ -9,6 +9,7 @@ pub mod conversation_mode;
 pub mod daemon;
 pub mod deep_research;
 pub mod deep_worker_bridge;
+pub mod device_controls;
 pub mod device_monitor;
 pub mod doctor;
 pub mod eyes;
@@ -36,6 +37,9 @@ pub use conversation_mode::{GetConversationModeTool, SetConversationModeTool};
 pub use daemon::{AcpKeepAliveDaemon, InferenceDaemon};
 pub use deep_research::DeepResearchTool;
 pub use deep_worker_bridge::RunAgentToolDelegate;
+pub use device_controls::{
+    DeviceControlDevice, DeviceControlEvent, DeviceControlsSnapshot, DeviceControlsStatus,
+};
 pub use doctor::{DiagnosticStatus, DoctorReport, DoctorTool};
 pub use eyes::EyesDaemon;
 pub use management_tool::ManagementTool;

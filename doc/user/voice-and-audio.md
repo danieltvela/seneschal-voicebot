@@ -14,6 +14,150 @@ rubato.
 Añade `#N` para elegir la N-ésima coincidencia. En Linux/ALSA usa el nombre de
 CPAL, que puede diferir del nombre comercial del sistema.
 
+## Botones del dispositivo de audio
+
+En Linux, Seneschal puede escuchar los botones estándar de un headset o
+speakerphone (silenciar micrófono, reproducir/pausar, siguiente/anterior,
+avance/retroceso y volumen) a través de `evdev`:
+
+- **Dispositivos USB HID** (por ejemplo el Poly BT700 o el Poly Sync 20 cuando
+  su firmware/kernel expone usages estándar): el kernel traduce el HID a
+  códigos Linux estándar (`KEY_MICMUTE`, `KEY_PLAYPAUSE`, `KEY_NEXTSONG`, …).
+  No hay código específico por modelo en Seneschal.
+- **Headsets Bluetooth nativos**: BlueZ expone los controles AVRCP como un
+  dispositivo de entrada virtual `(AVRCP)`, que Seneschal escucha por la misma
+  vía.
+- **Auriculares con jack analógico**: los cambios de inserción (`EV_SW`) se
+  reconocen en el monitor como base para integraciones futuras.
+
+El monitor es de **solo lectura y no exclusivo**: no bloquea las teclas al
+escritorio. Por defecto solo abre dispositivos relacionados con audio
+(HID de un dispositivo USB con interfaz de audio, HID Bluetooth o AVRCP) y solo
+atiende una lista blanca de botones; no lee el teclado ni registra texto.
+`DEVICE_CONTROLS_DEVICE_FILTER` permite sustituir la autodetección con
+subcadenas separadas por comas sobre el nombre, `phys` o `vendor:product` del
+dispositivo.
+
+### Ver dispositivos y permisos
+
+```bash
+seneschal --list-device-controls
+```
+
+El comando muestra los dispositivos con botones estándar, sus botones, si son
+elegibles y el filtro activo. No necesita permisos porque solo lee `sysfs`.
+
+Para **recibir** las pulsaciones, el usuario que ejecuta Seneschal necesita
+leer `/dev/input/event*`. Opciones:
+
+- instalar la regla udev de ejemplo:
+
+  ```bash
+  sudo cp packaging/udev/99-seneschal-device-controls.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=input
+  sudo udevadm trigger --subsystem-match=hidraw
+  ```
+
+  La regla también da acceso al `hidraw` de los dongles Poly BT600/BT700 para
+  el sondeo de conexión del headset (necesario para el saludo al reconectar).
+
+  En sesiones remotas o headless sin *seat* de `logind` (SSH, tmux), la ACL
+  `uaccess` no se aplica; la regla incluye acceso `0660` al grupo `audio` para
+  los nodos de audio Poly y AVRCP. El usuario que ejecuta Seneschal debe
+  pertenecer a `audio` (comprueba con `id`).
+- o añadir el usuario al grupo `input` y volver a iniciar sesión
+  (`sudo usermod -aG input "$USER"`). Esta opción da acceso a todos los
+  dispositivos de entrada, también sin sesión gráfica.
+
+Si falta el permiso, Seneschal sigue arrancando: registra un aviso,
+`seneschal_help` (`action=capabilities`) muestra `monitor=desactivada` con el
+motivo y `seneschal_doctor` añade una pista. Los cambios de configuración de
+esta sección requieren reiniciar Seneschal.
+
+La barra de estado de la TUI muestra el estado del mute de entrada como
+`MIC MUTE ON` en **rojo** cuando el micrófono está silenciado y `MIC MUTE OFF`
+en **gris** cuando está activo. Al arrancar Seneschal el mute está
+desactivado; se alterna con el botón enlazado a `toggle_input_mute` (por
+ejemplo `mic_mute`) y el indicador se actualiza en el siguiente repintado.
+
+## Saludo al conectar el dispositivo
+
+Cuando el dispositivo de audio configurado aparece o se reconecta, Seneschal
+envía al agente la notificación de sistema del saludo de arranque (la misma
+plantilla que el saludo inicial, con hora y fecha) para que salude al usuario.
+Esto cubre reconexiones de un headset Bluetooth y conexiones de dispositivos
+USB de audio. En Linux el monitor (`DEVICE_MONITOR_ENABLED`, sondeo cada
+`DEVICE_MONITOR_POLL_SECS`) combina:
+
+- tarjetas/nodos de PipeWire/PulseAudio (`pactl`), que aparecen al conectar un
+  dispositivo Bluetooth nativo o un USB de audio;
+- `bluetoothctl` como alternativa si PipeWire/PulseAudio no está disponible;
+- el atributo estándar `wireless_status` del kernel para dongles USB que lo
+  exportan;
+- para los dongles Poly BT600/BT700, que mantienen la tarjeta USB enumerada
+  aunque el headset esté apagado y no exportan `wireless_status`, una sonda
+  HID aislada que comprueba si el headset responde al protocolo del dongle.
+  Requiere acceso a su nodo `/dev/hidraw*`, cubierto por la regla udev de
+  ejemplo (`ATTRS{idVendor}=="047f"` para `02e6` y `02ee`).
+
+El monitor no envía saludos duplicados por el dispositivo presente en el
+arranque (ya cubierto por el saludo inicial) ni repite ticks de error; cada
+transición de ausencia a conexión vuelve a enviar el saludo. El onboarding de
+escritorio (`SENESCHAL_DEFER_STARTUP_GREETING`) sigue suprimiendo el saludo
+inicial y los de reconexión.
+
+### Asociar botones a acciones
+
+Los bindings se definen en el TOML activo (o por entorno) y mapean un botón a
+una acción cerrada de Seneschal:
+
+```toml
+device_controls_enabled = true
+device_controls_device_filter = ""
+
+[device_controls_bindings]
+mic_mute = "toggle_input_mute"
+play_pause = "interrupt"
+next = "notify_agent: El usuario ha pedido avanzar"
+```
+
+Por entorno, las entradas se separan con `;` (los mensajes pueden contener
+comas y dos puntos):
+
+```dotenv
+DEVICE_CONTROLS_BINDINGS="mic_mute=toggle_input_mute; play_pause=interrupt"
+```
+
+Botones: `mic_mute`, `mute`, `volume_up`, `volume_down`, `play_pause`, `play`,
+`pause`, `stop`, `next`, `previous`, `fast_forward`, `rewind`.
+
+Acciones:
+
+- `none`: sin acción.
+- `toggle_input_mute`: silencia/activa la entrada de Seneschal. Mientras está
+  silenciada, el audio no llega a VAD/STT, EOT ni a la captura local, pero la
+  captura del sistema sigue consumiendo chunks para no bloquearse.
+- `toggle_tts_mute`: silencia/activa la voz de salida, igual que la TUI o
+  Control.
+- `interrupt`: interrumpe el turno en curso y las anuncios pendientes.
+- `set_mode_active`, `set_mode_ambient`: cambian el modo de escucha;
+  `toggle_mode` alterna entre activo y ambiente bloqueado.
+- `notify_agent` o `notify_agent: <texto>`: envía al agente una notificación
+  acotada para que reaccione o hable; el texto personalizado tiene un máximo
+  de 200 caracteres.
+
+Un botón HID/AVRCP es una pulsación/toggle, no un estado absoluto de mute: el
+estado lo mantiene Seneschal y **no se sincroniza el LED del dispositivo**. Los
+botones propietarios que el kernel no traduce a códigos estándar no producen
+eventos. Tampoco se cubren todavía HFP/HSP ni controles LE Audio MCP/MICS; el
+diseño futuro está en [`doc/design/49-device-controls.md`](../design/49-device-controls.md).
+
+Si un botón también lo usa el escritorio (por ejemplo volumen o play/pause del
+reproductor), el escritorio seguirá recibiéndolo: el monitor no consume las
+teclas en exclusiva. `seneschal_help` (`action=capabilities`) muestra el estado
+efectivo del monitor, los dispositivos detectados y los bindings activos.
+
 ## VAD y transcripción
 
 El runtime usa VAD Silero local y el proveedor STT configurado. El valor por

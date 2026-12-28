@@ -39,6 +39,7 @@
 | `src/eyes.rs` | EyesDaemon — screenshot + vision LLM | 🟡 AISLAR (`seneschal-extras`) | [MAIN_PROCESS.md](MAIN_PROCESS.md) |
 | `src/screen_capture.rs` | macOS screenshot utility | 🟡 AISLAR (`seneschal-extras`) | — |
 | `src/device_monitor.rs` | Audio device hotplug monitor | 🟡 AISLAR (`seneschal-extras`) | — |
+| `crates/seneschal-extras/src/device_controls/` | Standard HID/AVRCP audio buttons via Linux evdev + closed bindings | 🟢 SALVAR | [design/49-device-controls.md](design/49-device-controls.md) |
 | `src/agent_session.rs` | PTY-based visible agent sessions | 🟡 AISLAR (`seneschal-extras`) | [agents-internal.md](agents-internal.md) |
 | `src/i18n.rs` | Multilingual notification templates | 🟡 AISLAR (`seneschal-extras`) | — |
 | `src/analysis/` | Identity analysis framework | 🟡 AISLAR (pendiente decisión) | — |

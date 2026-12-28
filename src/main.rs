@@ -54,6 +54,7 @@ use seneschal_buzz::{
     BuzzSendTool, BuzzService, BuzzStore, BuzzTaskRequest, BuzzTaskSink, InboundPump,
 };
 use seneschal_common::context_files::SYSTEM_PROMPT_FILE;
+use seneschal_common::device_controls::DeviceControlAction;
 use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
@@ -84,13 +85,13 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, BuzzSnapshot, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE,
-    ManagementTool, McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
-    PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService,
-    PresentationSnapshot, ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool,
-    RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE, SKILLS_WORKER_GUIDANCE, SelfHelpTool,
-    SetConversationModeTool, SkillListTool, SkillManageTool, SkillService, SkillViewTool,
-    SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
+    AgentSnapshot, BuzzSnapshot, DeviceControlEvent, DeviceControlsSnapshot, DeviceControlsStatus,
+    DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool, McpManageTool,
+    McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE, PLUGIN_WORKER_GUIDANCE,
+    PersonalContextTool, PluginManageTool, PluginService, PresentationSnapshot, ProviderSnapshot,
+    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
+    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
+    SkillService, SkillViewTool, SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -312,6 +313,8 @@ where
             arg.as_ref(),
             "--list-devices"
                 | "list-devices"
+                | "--list-device-controls"
+                | "list-device-controls"
                 | "--list-voices"
                 | "list-voices"
                 | "--approve-management"
@@ -474,7 +477,14 @@ async fn async_main() -> Result<()> {
     // up-front so the same Arc can be handed to every consumer.
     let permission_gate = Arc::new(PermissionGate::new());
 
-    // ── Device listing shortcut ───────────────────────────────────────────────
+    // ── Device listing shortcuts ──────────────────────────────────────────────
+    let list_device_controls =
+        std::env::args().any(|a| a == "--list-device-controls" || a == "list-device-controls");
+    if list_device_controls {
+        seneschal_extras::device_controls::print_controls(&config.device_controls_device_filter)?;
+        return Ok(());
+    }
+
     let list_devices = config.list_devices
         || std::env::args().any(|a| a == "--list-devices" || a == "list-devices");
     if list_devices {
@@ -1396,6 +1406,11 @@ async fn async_main() -> Result<()> {
     // the same snapshot so the voice model and the concierge cannot disagree
     // about what is available. The snapshot is refreshed after plugin changes
     // and hot settings updates below.
+    let device_controls_status = Arc::new(Mutex::new(DeviceControlsStatus {
+        enabled: config.device_controls_enabled,
+        platform_supported: cfg!(target_os = "linux"),
+        ..Default::default()
+    }));
     let runtime_capabilities = Arc::new(RwLock::new(RuntimeCapabilities::default()));
     let doctor_config = Arc::new(RwLock::new(config.clone()));
     tool_registry.register(SelfHelpTool::new(Arc::clone(&runtime_capabilities)));
@@ -1425,6 +1440,7 @@ async fn async_main() -> Result<()> {
         config.active_plugin.as_deref(),
         herdr_session_manager.is_some(),
         skill_service.as_deref(),
+        &device_controls_status,
     );
     info!(
         target: "seneschal",
@@ -1507,6 +1523,7 @@ async fn async_main() -> Result<()> {
             config.active_plugin.as_deref(),
             herdr_session_manager.is_some(),
             skill_service.as_deref(),
+            &device_controls_status,
         );
     }
 
@@ -1960,6 +1977,9 @@ async fn async_main() -> Result<()> {
     let t_llm_post_send: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let play_cancel = Arc::new(AtomicBool::new(false));
     let tts_muted = Arc::new(AtomicBool::new(false));
+    // Gated by the `toggle_input_mute` device-control action: while true the
+    // audio loop drains capture chunks without feeding VAD/STT/EOT.
+    let input_muted = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Control applies TTS/volume directly and asks the audio loop to reload
@@ -2017,6 +2037,7 @@ async fn async_main() -> Result<()> {
         config.active_plugin.as_deref(),
         herdr_session_manager.is_some(),
         skill_service.as_deref(),
+        &device_controls_status,
     );
     info!(
         target: "management",
@@ -2092,6 +2113,7 @@ async fn async_main() -> Result<()> {
             config.active_plugin.as_deref(),
             herdr_session_manager.is_some(),
             skill_service.as_deref(),
+            &device_controls_status,
         );
     }
 
@@ -2740,6 +2762,7 @@ async fn async_main() -> Result<()> {
     {
         let transcript_tx_c = transcript_tx.clone();
         let tts_muted_c = Arc::clone(&tts_muted);
+        let input_muted_c = Arc::clone(&input_muted);
         let conv_mode_c = Arc::clone(&conv_mode);
         let prompt_build_c = Arc::clone(&prompt_build_state);
         // Same history slice loaded into LlmSession — UI hard-caps inside seed_history.
@@ -2757,6 +2780,7 @@ async fn async_main() -> Result<()> {
                 tui_rx,
                 transcript_tx_c,
                 tts_muted_c,
+                input_muted_c,
                 conv_mode_c,
                 prompt_build_c,
                 tui_history,
@@ -2912,19 +2936,7 @@ async fn async_main() -> Result<()> {
         // with time/date). Otherwise send a brief notification that the system started;
         // the device monitor will send the full greeting when a device connects later.
         if capture_stream.is_some() {
-            let first = is_first_launch;
-            let key = if first { "first_launch" } else { "startup" };
-            let notification = seneschal_common::i18n::get_notification(key, &config.language);
-            let notification = if first {
-                notification.to_string()
-            } else {
-                let now = chrono::Local::now();
-                let time_str = now.format("%H:%M").to_string();
-                let date_str = now.format("%d/%m/%Y").to_string();
-                notification
-                    .replace("{time_str}", &time_str)
-                    .replace("{date_str}", &date_str)
-            };
+            let notification = startup_greeting_text(&config, is_first_launch);
             transcript_tx
                 .send(PipelineFrame::SystemNotification { text: notification })
                 .await
@@ -2941,17 +2953,13 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    // Greet at most once per session: when capture is running at startup the
-    // full greeting was already sent above; otherwise the device monitor will
-    // start capture later and only then (once) send the full greeting. While
-    // onboarding defers the greeting, the monitor must not fire it either.
-    let mut startup_greeted = defer_startup_greeting || capture_stream.is_some();
-
     // ── Device monitor ─────────────────────────────────────────────────────────
-    // Polls for the configured input device (or default if none specified);
-    // sends a DeviceConnected event when the device transitions from unavailable →
-    // available (e.g. Bluetooth headset reconnect). The main loop then starts
-    // capture, swaps the output device, and sends the startup greeting.
+    // Watches the configured audio device (or the default route) and sends a
+    // DeviceConnected event when a new connection appears (Bluetooth headset
+    // reconnect, USB audio device, Poly dongle link) or when capture is idle
+    // while a device is available. The main loop then rebuilds capture, swaps
+    // output, and sends the startup greeting on each real connection. Desktop
+    // onboarding defers the greeting for both startup and reconnects.
     if config.device_monitor_enabled {
         seneschal_extras::device_monitor::spawn(
             config.audio_input_device.clone(),
@@ -2961,6 +2969,31 @@ async fn async_main() -> Result<()> {
             shutdown.clone(),
         );
     }
+
+    // ── Device controls (Linux evdev HID/AVRCP buttons) ──────────────────────
+    // Read-only observer for standard audio-control buttons. Mapped actions
+    // are executed in the audio loop below; raw events never reach the LLM.
+    let device_controls_enabled = config.device_controls_enabled;
+    let (device_control_tx, mut device_control_rx) = mpsc::channel::<DeviceControlEvent>(32);
+    let _device_control_tx = device_control_tx.clone();
+    let _device_controls_handle = if device_controls_enabled {
+        Some(seneschal_extras::device_controls::spawn(
+            config.device_controls_device_filter.clone(),
+            device_control_tx,
+            Arc::clone(&device_controls_status),
+            Arc::clone(&shutdown),
+        ))
+    } else {
+        {
+            let mut status = device_controls_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.enabled = false;
+            status.monitor_active = false;
+        }
+        info!(target: "device_controls", "Device controls disabled (DEVICE_CONTROLS_ENABLED=0)");
+        None
+    };
 
     // Plugin runtime state — tracks active plugin resources for cleanup on switch
     let mut plugin_runtime_active_id: Option<String> = config.active_plugin.clone();
@@ -3249,75 +3282,65 @@ async fn async_main() -> Result<()> {
                                     // No-op: handled via dedicated plugin_switch_rx channel
                                 }
                                 ProactiveEvent::DeviceConnected => {
-                                    // Audio device present and capture idle —
-                                    // (re)start capture, swap output, and greet
-                                    // at most once per session.
-                                    info!(target: "audio", "DeviceConnected received — starting audio pipeline");
+                                    // A new audio connection appeared (Bluetooth
+                                    // headset / Poly dongle link / USB device) or
+                                    // capture is idle while a device is present.
+                                    // Rebuild the stream, re-route output, and send
+                                    // the full startup greeting on each real
+                                    // connection (the monitor de-duplicates the
+                                    // startup baseline and repeated ticks).
+                                    info!(target: "audio", "DeviceConnected received — (re)starting audio pipeline");
                                     // A dead stream leaves a ZOMBIE handle here:
                                     // err_fn clears capture_active on stream
-                                    // errors (POLLERR-class ones log only at
-                                    // TRACE), but nothing drops the Stream, so the
-                                    // old `capture_stream.is_none()` guard could
-                                    // never rebuild → permanent deafness. Rebuild
-                                    // whenever capture is not actually running.
-                                    if !capture_active.load(Ordering::SeqCst) {
-                                        // Dropping joins the old audio thread, so
-                                        // its stale err_fn cannot clear the flag
-                                        // after the new stream starts.
-                                        capture_stream = None;
-                                        match AudioCapture::new(config.audio_input_device.as_deref()) {
-                                            Ok(ac) => {
-                                                source_sample_rate = ac.sample_rate();
-                                                info!(target: "audio", "Audio input connected: {}Hz", source_sample_rate);
-                                                match ac.start_capture(tx.clone(), samples_per_chunk, Some(Arc::clone(&capture_active))) {
-                                                    Ok(stream) => {
-                                                        capture_active.store(true, Ordering::SeqCst);
-                                                        capture_stream = Some(stream);
-                                                        #[cfg(feature = "control")]
-                                                        {
-                                                            *capture_error.lock().unwrap() = None;
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        error!(target: "audio", "Failed to start audio capture on device connect: {}", e);
-                                                        #[cfg(feature = "control")]
-                                                        {
-                                                            *capture_error.lock().unwrap() = Some(format!("{e:#}"));
-                                                        }
+                                    // errors, but nothing drops the Stream, so
+                                    // rebuild unconditionally. Dropping joins the
+                                    // old audio thread before the new stream starts.
+                                    capture_stream = None;
+                                    match AudioCapture::new(config.audio_input_device.as_deref()) {
+                                        Ok(ac) => {
+                                            source_sample_rate = ac.sample_rate();
+                                            info!(target: "audio", "Audio input connected: {}Hz", source_sample_rate);
+                                            match ac.start_capture(tx.clone(), samples_per_chunk, Some(Arc::clone(&capture_active))) {
+                                                Ok(stream) => {
+                                                    capture_active.store(true, Ordering::SeqCst);
+                                                    capture_stream = Some(stream);
+                                                    #[cfg(feature = "control")]
+                                                    {
+                                                        *capture_error.lock().unwrap() = None;
                                                     }
                                                 }
-                                            }
-                                            Err(e) => {
-                                                error!(target: "audio", "Failed to create audio capture on device connect: {}", e);
-                                                #[cfg(feature = "control")]
-                                                {
-                                                    *capture_error.lock().unwrap() = Some(format!("{e:#}"));
+                                                Err(e) => {
+                                                    error!(target: "audio", "Failed to start audio capture on device connect: {}", e);
+                                                    #[cfg(feature = "control")]
+                                                    {
+                                                        *capture_error.lock().unwrap() = Some(format!("{e:#}"));
+                                                    }
                                                 }
                                             }
                                         }
-                                        // Swap output device (spawn_blocking — may wait for in-flight playback)
-                                        let out = Arc::clone(&audio_output);
-                                        let out_name = config.audio_output_device.clone();
-                                        tokio::task::spawn_blocking(move || out.swap_device(out_name.as_deref()))
+                                        Err(e) => {
+                                            error!(target: "audio", "Failed to create audio capture on device connect: {}", e);
+                                            #[cfg(feature = "control")]
+                                            {
+                                                *capture_error.lock().unwrap() = Some(format!("{e:#}"));
+                                            }
+                                        }
+                                    }
+                                    // Swap output device (spawn_blocking — may wait for in-flight playback)
+                                    let out = Arc::clone(&audio_output);
+                                    let out_name = config.audio_output_device.clone();
+                                    tokio::task::spawn_blocking(move || out.swap_device(out_name.as_deref()))
+                                        .await
+                                        .ok();
+
+                                    // Send the configured startup greeting on every
+                                    // connection, once capture is actually running.
+                                    if !defer_startup_greeting && capture_stream.is_some() {
+                                        let notification = startup_greeting_text(&config, is_first_launch);
+                                        transcript_tx
+                                            .send(PipelineFrame::SystemNotification { text: notification })
                                             .await
                                             .ok();
-                                    }
-                                    // Send the full greeting exactly once, only once capture is actually running.
-                                    if !startup_greeted && capture_stream.is_some() {
-                                        let key = if is_first_launch { "first_launch" } else { "startup" };
-                                        let notification = seneschal_common::i18n::get_notification(key, &config.language);
-                                        let notification = if is_first_launch {
-                                            notification.to_string()
-                                        } else {
-                                            let now = chrono::Local::now();
-                                            let time_str = now.format("%H:%M").to_string();
-                                            let date_str = now.format("%d/%m/%Y").to_string();
-                                            notification
-                                                .replace("{time_str}", &time_str)
-                                                .replace("{date_str}", &date_str)
-                                        };
-                                        transcript_tx.send(PipelineFrame::SystemNotification { text: notification }).await.ok();
-                                        startup_greeted = true;
                                     }
                                 }
                                 ProactiveEvent::AgentMilestone { agent_name: _, milestone, .. } => {
@@ -3416,6 +3439,172 @@ async fn async_main() -> Result<()> {
                         Some(switch_event) = plugin_switch_rx.recv() => {
                             // Queue switch event — apply between turns only
                             pending_plugin_switch = Some(switch_event);
+                            continue;
+                        },
+                        Some(event) = device_control_rx.recv(), if device_controls_enabled => {
+                            match event {
+                                DeviceControlEvent::Button { device, button, raw_code } => {
+                                    info!(
+                                        target: "device_controls",
+                                        device = %device.name,
+                                        button = button.as_key(),
+                                        raw_code,
+                                        "Device button pressed"
+                                    );
+                                    match config.device_controls_bindings.binding(button) {
+                                        None | Some(DeviceControlAction::None) => {
+                                            debug!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                "No action bound for button"
+                                            );
+                                        }
+                                        Some(DeviceControlAction::ToggleInputMute) => {
+                                            let was = input_muted.fetch_xor(true, Ordering::SeqCst);
+                                            info!(
+                                                target: "device_controls",
+                                                muted = !was,
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "Input mute toggled by device button"
+                                            );
+                                        }
+                                        Some(DeviceControlAction::ToggleTtsMute) => {
+                                            let was = tts_muted.fetch_xor(true, Ordering::SeqCst);
+                                            let muted = !was;
+                                            info!(
+                                                target: "device_controls",
+                                                muted,
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "TTS mute toggled by device button"
+                                            );
+                                            #[cfg(feature = "control")]
+                                            control_broadcast.send(
+                                                seneschal_control::control::broadcast::ControlEvent::MuteChanged { muted },
+                                            );
+                                        }
+                                        Some(DeviceControlAction::Interrupt) => {
+                                            info!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "Interrupt requested by device button"
+                                            );
+                                            if voice_input_tx
+                                                .send(VoiceInput::BargeIn)
+                                                .await
+                                                .is_err()
+                                            {
+                                                warn!(target: "voice", "Voice pipeline input closed");
+                                            }
+                                        }
+                                        Some(DeviceControlAction::SetModeActive) => {
+                                            conv_mode.set(ConversationMode::Active);
+                                            info!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "Conversation mode set to active by device button"
+                                            );
+                                        }
+                                        Some(DeviceControlAction::SetModeAmbient) => {
+                                            conv_mode.set(ConversationMode::AmbientLocked);
+                                            info!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "Conversation mode set to ambient_locked by device button"
+                                            );
+                                        }
+                                        Some(DeviceControlAction::ToggleMode) => {
+                                            let next = match conv_mode.get() {
+                                                ConversationMode::Active => ConversationMode::AmbientLocked,
+                                                _ => ConversationMode::Active,
+                                            };
+                                            conv_mode.set(next);
+                                            info!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                mode = next.wire_token(),
+                                                "Conversation mode toggled by device button"
+                                            );
+                                        }
+                                        Some(DeviceControlAction::NotifyAgent { message }) => {
+                                            let default_detail = if config
+                                                .language
+                                                .to_ascii_lowercase()
+                                                .starts_with("es")
+                                            {
+                                                "Reacciona a esa pulsación."
+                                            } else {
+                                                "React to that press."
+                                            };
+                                            let detail = message.as_deref().unwrap_or(default_detail);
+                                            let text = seneschal_common::i18n::get_notification(
+                                                "device_control_pressed",
+                                                &config.language,
+                                            )
+                                            .replace("{button}", button.label(&config.language))
+                                            .replace("{device}", &device.name)
+                                            .replace("{message}", detail);
+                                            info!(
+                                                target: "device_controls",
+                                                button = button.as_key(),
+                                                device = %device.name,
+                                                "Device button notification sent to the agent"
+                                            );
+                                            transcript_tx
+                                                .send(PipelineFrame::SystemNotification { text })
+                                                .await
+                                                .ok();
+                                        }
+                                    }
+                                }
+                                DeviceControlEvent::Switch { device, switch, active } => {
+                                    info!(
+                                        target: "device_controls",
+                                        device = %device.name,
+                                        switch = switch.as_key(),
+                                        active,
+                                        "Device switch changed"
+                                    );
+                                }
+                                DeviceControlEvent::DeviceAdded { device } => {
+                                    info!(
+                                        target: "device_controls",
+                                        device = %device.name,
+                                        path = %device.path,
+                                        "Device control device added"
+                                    );
+                                }
+                                DeviceControlEvent::DeviceRemoved { device } => {
+                                    info!(
+                                        target: "device_controls",
+                                        device = %device.name,
+                                        path = %device.path,
+                                        "Device control device removed"
+                                    );
+                                }
+                                DeviceControlEvent::MonitorReady => {
+                                    debug!(target: "device_controls", "Device control monitor ready");
+                                }
+                                DeviceControlEvent::MonitorError { message } => {
+                                    warn!(target: "device_controls", "{message}");
+                                }
+                            }
+                            if let Ok(mut capabilities) = runtime_capabilities.write() {
+                                let status = device_controls_status
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                capabilities.device_controls = DeviceControlsSnapshot::from_status(
+                                    config.device_controls_enabled,
+                                    &config.device_controls_bindings,
+                                    &status,
+                                );
+                            }
                             continue;
                         },
                         Some(test_request) = audio_test_rx.recv(), if active_audio_test.is_none() => {
@@ -3679,6 +3868,7 @@ async fn async_main() -> Result<()> {
                                 plugin_runtime_active_id.as_deref(),
                                 herdr_session_manager.is_some(),
                                 skill_service.as_deref(),
+                                &device_controls_status,
                             );
                         }
                     }
@@ -3693,6 +3883,13 @@ async fn async_main() -> Result<()> {
                     };
                     let mono =
                         input_resampler.process(&mono, chunk.sample_rate, config.sample_rate);
+
+                    // Device-control input mute: keep draining capture so the
+                    // channel never backs up, but do not feed muted audio into
+                    // VAD/STT, EOT, voice capture or the desktop VU meter.
+                    if input_muted.load(Ordering::SeqCst) {
+                        continue;
+                    }
 
                     // Passive EOT tap: exactly the signal STT consumes,
                     // before any diagnostic/gate branch (issue #42).
@@ -3898,6 +4095,27 @@ async fn async_main() -> Result<()> {
 #[cfg(not(feature = "control"))]
 fn ignore_audio_test<T>(_value: T) {}
 
+/// Build the configured startup greeting system notification used at launch
+/// and whenever the audio device connects/reconnects.
+fn startup_greeting_text(config: &Config, is_first_launch: bool) -> String {
+    let key = if is_first_launch {
+        "first_launch"
+    } else {
+        "startup"
+    };
+    let notification = seneschal_common::i18n::get_notification(key, &config.language);
+    if is_first_launch {
+        notification.to_string()
+    } else {
+        let now = chrono::Local::now();
+        let time_str = now.format("%H:%M").to_string();
+        let date_str = now.format("%d/%m/%Y").to_string();
+        notification
+            .replace("{time_str}", &time_str)
+            .replace("{date_str}", &date_str)
+    }
+}
+
 /// Activate a plugin only when its declared permissions and prompt mode pass
 /// the process-level gates. Returns `None` (and logs) when rejected.
 fn activate_plugin_checked(
@@ -3931,6 +4149,7 @@ fn build_runtime_capabilities(
     active_plugin: Option<&str>,
     herdr_available: bool,
     skills: Option<&SkillService>,
+    device_controls_status: &Arc<Mutex<DeviceControlsStatus>>,
 ) -> RuntimeCapabilities {
     let mut voice_tool_names = voice_tools.list_registered();
     voice_tool_names.sort();
@@ -4017,6 +4236,18 @@ fn build_runtime_capabilities(
         }
     });
 
+    let device_controls = {
+        let status = device_controls_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        DeviceControlsSnapshot::from_status(
+            config.device_controls_enabled,
+            &config.device_controls_bindings,
+            &status,
+        )
+    };
+
     let presentation = match (config.presentation_port, presentation_service) {
         (Some(port), Some(service)) if cfg!(feature = "control") => {
             let snapshot = service.snapshot();
@@ -4067,6 +4298,7 @@ fn build_runtime_capabilities(
         clause_streaming_tts: true,
         backchannels_enabled: false,
         voice_capture_enabled: voice_capture::is_enabled(),
+        device_controls,
         deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {
             provider: "deep_worker".to_string(),
             model: config.deep_worker_model.clone(),
@@ -4239,13 +4471,19 @@ mod tests {
     use seneschal_core::llm::LlmProvider;
 
     use super::{
-        ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt, is_cli_only_args,
+        Config, ContextFiles, PluginManager, SYSTEM_PROMPT_FILE, current_base_prompt,
+        is_cli_only_args, startup_greeting_text,
     };
 
     #[test]
     fn cli_only_flags_and_env_do_not_touch_the_session_log() {
         assert!(is_cli_only_args(
             ["seneschal", "--list-devices"],
+            false,
+            false
+        ));
+        assert!(is_cli_only_args(
+            ["seneschal", "--list-device-controls"],
             false,
             false
         ));
@@ -4263,6 +4501,20 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn startup_greeting_text_uses_startup_notification_and_time() {
+        let mut config = Config::embedded_defaults();
+        config.language = "es".into();
+        let text = startup_greeting_text(&config, false);
+        assert!(text.contains("acaba de arrancar"));
+        assert!(text.contains(':'));
+        assert!(text.contains('/'));
+
+        config.language = "en".into();
+        let first = startup_greeting_text(&config, true);
+        assert!(first.contains("first time starting up"));
     }
 
     /// Integration test for summarization using a real LLM server.

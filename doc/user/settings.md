@@ -42,6 +42,10 @@ Requieren reinicio:
   modelos.
 - `PHONON_LANGUAGE` (la normalización se fija al construir el modelo).
 - Dispositivos de audio.
+- Controles de dispositivo (`DEVICE_CONTROLS_ENABLED`,
+  `DEVICE_CONTROLS_DEVICE_FILTER` y `device_controls_bindings`): los dos
+  primeros aparecen en Settings; los bindings solo se editan en el TOML activo
+  o con `DEVICE_CONTROLS_BINDINGS`. Requieren reinicio.
 - Puertos de Control y WebSocket.
 - Puerto y dirección del Tablero de presentación (`PRESENTATION_PORT`,
   `PRESENTATION_HOST`).

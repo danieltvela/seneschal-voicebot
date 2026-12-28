@@ -1,0 +1,26 @@
+# Grant access to audio-control input nodes so Seneschal can observe standard
+# HID/AVRCP audio buttons through evdev and probe the wireless headset link on
+# Poly BT600/BT700 dongles. Seneschal only opens audio-related devices and
+# reads a fixed whitelist of control key codes (mute, volume, transport).
+#
+# Install:
+#   sudo cp packaging/udev/99-seneschal-device-controls.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --subsystem-match=input
+#   sudo udevadm trigger --subsystem-match=hidraw
+#
+# TAG+="uaccess" grants an ACL to the active local seat. Headless/remote
+# sessions (SSH, tmux without a logind seat) do not receive that ACL, so the
+# audio-specific nodes below also grant group "audio" access (0660). The
+# user running Seneschal must be in the "audio" group; as an alternative for
+# all input devices, add the user to the "input" group and log in again.
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
+
+# Poly BT600/BT700 audio HID buttons and wireless-link probe.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="047f", ATTRS{idProduct}=="02e6", GROUP="audio", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="047f", ATTRS{idProduct}=="02ee", GROUP="audio", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="047f", ATTRS{idProduct}=="02e6", TAG+="uaccess", GROUP="audio", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="047f", ATTRS{idProduct}=="02ee", TAG+="uaccess", GROUP="audio", MODE="0660"
+
+# BlueZ AVRCP virtual input devices for native Bluetooth headsets.
+SUBSYSTEM=="input", KERNEL=="event*", ATTR{name}=="*AVRCP*", GROUP="audio", MODE="0660"

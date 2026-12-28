@@ -12,6 +12,8 @@ use async_trait::async_trait;
 use seneschal_common::settings::{ConfigFieldView, SettingOrigin, SettingTier};
 use seneschal_common::tools::Tool;
 
+use crate::device_controls::DeviceControlsSnapshot;
+
 /// Maximum characters returned by one `read` action.
 const MAX_READ_CHARS: usize = 12_000;
 
@@ -68,8 +70,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     topic!(
         "voice-and-audio",
         "Voz y audio",
-        "Micrófono, VAD, transcripción, proveedores TTS, volumen, captura local y diagnóstico de audio.",
-        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth latencia ganancia normalizacion pico ruido captura wav diagnostico",
+        "Micrófono, VAD, transcripción, proveedores TTS, volumen, botones del dispositivo de audio, captura local y diagnóstico de audio.",
+        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth botones boton control mute play pause next previous nextsong device_controls evdev udev avrcp hid latencia ganancia normalizacion pico ruido captura wav diagnostico",
         "voice-and-audio.md"
     ),
     topic!(
@@ -214,6 +216,8 @@ pub struct RuntimeCapabilities {
     pub backchannels_enabled: bool,
     /// Local diagnostic audio/event capture is enabled by `VOICE_CAPTURE_DIR`.
     pub voice_capture_enabled: bool,
+    /// Effective runtime state of standard device-control buttons (evdev).
+    pub device_controls: DeviceControlsSnapshot,
     pub deep_worker: Option<ProviderSnapshot>,
     pub voice_tools: Vec<String>,
     pub worker_tools: Vec<String>,
@@ -510,6 +514,20 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         "Captura local de diagnóstico: {} (mic.wav + agent.wav + events.jsonl; solo local)\n",
         enabled_label(capabilities.voice_capture_enabled),
     ));
+    output.push_str(&format!(
+        "Controles de dispositivo (evdev): {}; monitor={}; bindings={}; dispositivos={}\n",
+        enabled_label(capabilities.device_controls.enabled),
+        enabled_label(capabilities.device_controls.monitor_active),
+        if capabilities.device_controls.bindings.is_empty() {
+            "ninguno".to_string()
+        } else {
+            capabilities.device_controls.bindings.join(", ")
+        },
+        list_or_none(&capabilities.device_controls.devices),
+    ));
+    if let Some(error) = &capabilities.device_controls.error {
+        output.push_str(&format!("  Aviso controles de dispositivo: {error}\n"));
+    }
 
     match &capabilities.deep_worker {
         Some(worker) => {
@@ -798,6 +816,13 @@ mod tests {
             clause_streaming_tts: true,
             backchannels_enabled: false,
             voice_capture_enabled: false,
+            device_controls: DeviceControlsSnapshot {
+                enabled: true,
+                monitor_active: true,
+                devices: vec!["Plantronics Poly BT700 (mic_mute, play_pause)".into()],
+                bindings: vec!["mic_mute=toggle_input_mute".into()],
+                error: None,
+            },
             deep_worker: None,
             voice_tools: vec!["current_time".into(), "seneschal_help".into()],
             worker_tools: vec![],
@@ -885,6 +910,21 @@ mod tests {
         assert!(read_topic("settings").is_some());
         assert!(read_topic("../SENESCHAL.md").is_none());
         assert!(read_topic("unknown").is_none());
+    }
+
+    #[test]
+    fn capabilities_render_effective_device_controls_state() {
+        let mut capabilities = sample_capabilities();
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains("Controles de dispositivo (evdev): activada; monitor=activada"));
+        assert!(rendered.contains("mic_mute=toggle_input_mute"));
+        assert!(rendered.contains("Plantronics Poly BT700"));
+
+        capabilities.device_controls.monitor_active = false;
+        capabilities.device_controls.error = Some("Sin permiso para leer /dev/input/event1".into());
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains("monitor=desactivada"));
+        assert!(rendered.contains("Aviso controles de dispositivo: Sin permiso"));
     }
 
     #[test]

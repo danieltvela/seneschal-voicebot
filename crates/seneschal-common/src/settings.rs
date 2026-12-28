@@ -122,6 +122,10 @@ pub struct SettingsPatch {
     pub audio_input_device: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_output_device: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_controls_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_controls_device_filter: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_port: Option<Option<u16>>,
@@ -440,6 +444,20 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         tier: SettingTier::Restart,
     },
     SettingSpec {
+        key: "device_controls_enabled",
+        label: "Device controls",
+        category: "audio",
+        env_var: "DEVICE_CONTROLS_ENABLED",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "device_controls_device_filter",
+        label: "Device control filter",
+        category: "audio",
+        env_var: "DEVICE_CONTROLS_DEVICE_FILTER",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
         key: "control_port",
         label: "Control port",
         category: "network",
@@ -549,6 +567,10 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
         "output_volume" => serde_json::json!(config.output_volume),
         "audio_input_device" => serde_json::json!(config.audio_input_device),
         "audio_output_device" => serde_json::json!(config.audio_output_device),
+        "device_controls_enabled" => serde_json::json!(config.device_controls_enabled),
+        "device_controls_device_filter" => {
+            serde_json::json!(config.device_controls_device_filter)
+        }
         "control_port" => serde_json::json!(config.control_port),
         "presentation_port" => serde_json::json!(config.presentation_port),
         "presentation_host" => serde_json::json!(config.presentation_host),

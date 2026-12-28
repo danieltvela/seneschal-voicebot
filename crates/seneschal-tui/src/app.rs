@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use super::events::{InputSource, PipelineState, TuiEvent};
@@ -135,6 +136,10 @@ pub struct App {
     pub cursor: usize,
     /// TTS enabled.
     pub tts_enabled: bool,
+    /// Microphone input mute state (shared with the audio loop and device
+    /// controls). Read each render tick so physical mute buttons update the
+    /// status bar without a TUI event.
+    pub input_muted: Arc<AtomicBool>,
     /// Whether the app should quit.
     pub should_quit: bool,
     /// Shared conversation mode — read each render tick directly from the pipeline.
@@ -165,6 +170,7 @@ impl App {
     pub fn new(
         conv_mode: SharedConversationMode,
         prompt_build_state: Arc<Mutex<PromptBuildState>>,
+        input_muted: Arc<AtomicBool>,
     ) -> Self {
         Self {
             input: String::new(),
@@ -172,6 +178,7 @@ impl App {
             messages: Vec::new(),
             state: PipelineState::Idle,
             tts_enabled: true,
+            input_muted,
             conv_mode,
             prompt_build_state,
             should_quit: false,
@@ -764,6 +771,7 @@ mod tests {
                 ConversationMode::Active,
             )),
             Arc::new(Mutex::new(PromptBuildState::Inactive)),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 

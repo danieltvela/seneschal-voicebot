@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 use crate::context_files::SYSTEM_PROMPT_FILE;
+use crate::device_controls::DeviceControlBindings;
 
 /// Embedded default configuration. Keep `seneschal.pro.toml` in sync with this constant.
 const DEFAULT_CONFIG_TOML: &str = include_str!("../../../seneschal.pro.toml");
@@ -155,6 +156,18 @@ pub struct Config {
     pub list_voices: bool,
     pub device_monitor_enabled: bool,
     pub device_monitor_poll_secs: u64,
+    /// Listen for standard HID/AVRCP audio-control buttons through Linux
+    /// evdev (DEVICE_CONTROLS_ENABLED, default true). Restart-only, non-secret.
+    #[serde(default = "default_device_controls_enabled")]
+    pub device_controls_enabled: bool,
+    /// Comma-separated substrings matched against evdev device name/phys.
+    /// Empty = auto-detect audio HID/AVRCP devices.
+    /// (DEVICE_CONTROLS_DEVICE_FILTER)
+    #[serde(default)]
+    pub device_controls_device_filter: String,
+    /// Button → Seneschal action map (DEVICE_CONTROLS_BINDINGS overrides).
+    #[serde(default)]
+    pub device_controls_bindings: DeviceControlBindings,
 
     // ── VAD ───────────────────────────────────────────────────────────────────
     /// Milliseconds of continuous silence before SpeechEnd fires.
@@ -858,6 +871,10 @@ fn default_presentation_host() -> String {
     "127.0.0.1".to_string()
 }
 
+fn default_device_controls_enabled() -> bool {
+    true
+}
+
 fn default_extraction_max_tokens() -> u32 {
     2048
 }
@@ -1357,6 +1374,16 @@ impl Config {
         if let Ok(v) = env::var("DEVICE_MONITOR_POLL_SECS") {
             self.device_monitor_poll_secs =
                 v.parse().context("Invalid DEVICE_MONITOR_POLL_SECS")?;
+        }
+        if let Ok(v) = env::var("DEVICE_CONTROLS_ENABLED") {
+            self.device_controls_enabled = v == "1" || v.to_lowercase() == "true";
+        }
+        if let Ok(v) = env::var("DEVICE_CONTROLS_DEVICE_FILTER") {
+            self.device_controls_device_filter = v;
+        }
+        if let Ok(v) = env::var("DEVICE_CONTROLS_BINDINGS") {
+            self.device_controls_bindings = DeviceControlBindings::parse_env(&v)
+                .map_err(|error| anyhow::anyhow!("Invalid DEVICE_CONTROLS_BINDINGS: {error}"))?;
         }
 
         // VAD
@@ -2065,6 +2092,20 @@ impl Config {
                 self.memory_budget_pct
             );
         }
+
+        if self.device_controls_device_filter.len() > 512 {
+            anyhow::bail!("DEVICE_CONTROLS_DEVICE_FILTER is too long (maximum 512 characters)");
+        }
+        if self
+            .device_controls_device_filter
+            .chars()
+            .any(char::is_control)
+        {
+            anyhow::bail!("DEVICE_CONTROLS_DEVICE_FILTER must not contain control characters");
+        }
+        self.device_controls_bindings
+            .validate()
+            .map_err(|error| anyhow::anyhow!("Invalid DEVICE_CONTROLS_BINDINGS: {error}"))?;
 
         if !matches!(
             self.turn_policy.to_lowercase().as_str(),
@@ -3104,6 +3145,34 @@ mod tests {
                 assert!(!serde_json::to_string(&fields).unwrap().contains(token));
             },
         );
+    }
+
+    #[test]
+    fn device_controls_defaults_and_validation() {
+        use crate::device_controls::{DeviceButton, DeviceControlAction};
+        let config = Config::embedded_defaults();
+        assert!(config.device_controls_enabled);
+        assert!(config.device_controls_device_filter.is_empty());
+        assert_eq!(
+            config.device_controls_bindings.binding(DeviceButton::Play),
+            Some(&DeviceControlAction::ToggleMode)
+        );
+
+        let mut invalid = config.clone();
+        invalid.device_controls_device_filter = "bad\nfilter".into();
+        assert!(invalid.validate().is_err());
+
+        let mut valid = config.clone();
+        valid
+            .device_controls_bindings
+            .set(DeviceButton::MicMute, DeviceControlAction::ToggleInputMute);
+        valid.device_controls_bindings.set(
+            DeviceButton::NextTrack,
+            DeviceControlAction::NotifyAgent {
+                message: Some("siguiente pista".into()),
+            },
+        );
+        valid.validate().unwrap();
     }
 
     #[test]

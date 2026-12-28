@@ -313,6 +313,42 @@ pub fn static_checks(config: &Config, capabilities: &RuntimeCapabilities) -> Vec
         ));
     }
 
+    if !config.device_controls_enabled {
+        checks.push(Diagnostic::skipped(
+            "device_controls",
+            "Controles de dispositivo desactivados (DEVICE_CONTROLS_ENABLED=0).",
+        ));
+    } else if !capabilities.device_controls.monitor_active {
+        let message = capabilities
+            .device_controls
+            .error
+            .clone()
+            .unwrap_or_else(|| {
+                "El monitor de controles de dispositivo no está activo.".to_string()
+            });
+        checks.push(Diagnostic::warning(
+            "device_controls",
+            message,
+            "En Linux comprueba el acceso a /dev/input/event* (udev uaccess o grupo input) y usa --list-device-controls.",
+        ));
+    } else if capabilities.device_controls.devices.is_empty() {
+        checks.push(Diagnostic::warning(
+            "device_controls",
+            "El monitor de controles está activo pero no detecta dispositivos de audio con botones estándar.",
+            "Prueba --list-device-controls y ajusta DEVICE_CONTROLS_DEVICE_FILTER si tu dispositivo usa otro HID.",
+        ));
+    } else {
+        checks.push(Diagnostic::ok(
+            "device_controls",
+            format!(
+                "Controles de dispositivo activos: {} dispositivo(s) ({}) con {} binding(s).",
+                capabilities.device_controls.devices.len(),
+                capabilities.device_controls.devices.join(", "),
+                capabilities.device_controls.bindings.len()
+            ),
+        ));
+    }
+
     if config.llm_url.trim().is_empty() || config.llm_model.trim().is_empty() {
         checks.push(Diagnostic::error(
             "llm",

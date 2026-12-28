@@ -20,7 +20,7 @@ instalación, debe decirlo en vez de inventarlo.
 
 - `getting-started`: arranque, requisitos y primeras pruebas.
 - `listening-modes`: modo activo, ambiente, palabra de activación y turnos.
-- `voice-and-audio`: micrófono, altavoz, STT, TTS y latencia.
+- `voice-and-audio`: micrófono, altavoz, botones del dispositivo de audio, STT, TTS y latencia.
 - `models-and-providers`: LLM, STT, TTS, modelos locales y servicios.
 - `settings`: configuración, precedencia, aplicación en caliente y reinicio.
 - `memory-and-personalization`: perfil, reglas, recuerdos y consolidación.

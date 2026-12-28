@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -721,6 +723,15 @@ fn conversation_mode_label(mode: ConversationMode) -> (&'static str, Color) {
     }
 }
 
+/// Compact microphone mute indicator. Mute enabled is red; disabled is gray.
+fn mic_mute_label(muted: bool) -> (&'static str, Color) {
+    if muted {
+        ("MIC MUTE ON", Color::Red)
+    } else {
+        ("MIC MUTE OFF", Color::Rgb(100, 100, 100))
+    }
+}
+
 /// Render the status bar at the bottom of the viewport.
 fn render_status(frame: &mut Frame, app: &mut App, area: Rect) {
     let (state_label, state_color) = match app.state {
@@ -737,6 +748,9 @@ fn render_status(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Color::Rgb(100, 100, 100)
     };
+
+    let mic_muted = app.input_muted.load(Ordering::SeqCst);
+    let (mic_label, mic_color) = mic_mute_label(mic_muted);
 
     let (conv_label, conv_color) = conversation_mode_label(app.conv_mode.get());
 
@@ -765,6 +779,13 @@ fn render_status(frame: &mut Frame, app: &mut App, area: Rect) {
         &mut cursor_x,
         state_label,
         Style::default().fg(state_color),
+    );
+    push(&mut spans, &mut cursor_x, " │ ", Style::default());
+    push(
+        &mut spans,
+        &mut cursor_x,
+        mic_label,
+        Style::default().fg(mic_color),
     );
     push(&mut spans, &mut cursor_x, " │ ", Style::default());
     let tts_x = cursor_x;
@@ -1109,6 +1130,7 @@ mod tests {
         let mut app = App::new(
             std::sync::Arc::new(ConversationModeHandle::new(ConversationMode::Active)),
             std::sync::Arc::new(std::sync::Mutex::new(PromptBuildState::Inactive)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         for index in 0..60 {
             app.messages.push(ChatMessage::new(
@@ -1143,6 +1165,17 @@ mod tests {
 #[cfg(test)]
 mod mode_label_tests {
     use super::*;
+
+    #[test]
+    fn mic_mute_indicator_is_red_when_muted_and_gray_when_off() {
+        let (muted_label, muted_color) = mic_mute_label(true);
+        assert_eq!(muted_label, "MIC MUTE ON");
+        assert_eq!(muted_color, Color::Red);
+
+        let (off_label, off_color) = mic_mute_label(false);
+        assert_eq!(off_label, "MIC MUTE OFF");
+        assert_eq!(off_color, Color::Rgb(100, 100, 100));
+    }
 
     #[test]
     fn every_mode_has_a_plain_language_label() {
