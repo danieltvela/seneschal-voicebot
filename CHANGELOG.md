@@ -4,18 +4,47 @@ All notable changes to Seneschal will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## Unreleased
+## v0.1.0-alpha.10 (2026-12-29)
 
 ### Features
-- **Native deep worker → concierge**: personal-context snapshots (profile, rules, memories, summary and recent turns), a typed task registry with per-task `status`/`cancel`, foreground `deep_task_control`, explicit specialist routing through a single awaitable `run_agent` handoff, and a restricted native pool (`quick_search`, `read_file`, `list_dir`, calendar, historical archive). Code/repo/shell/screen/MCP/plugin tooling stays with the external workshop harnesses; timeouts propagate to in-flight handoffs and cancelled tasks no longer announce a duplicate result.
+- **[#5](https://github.com/danieltvela/seneschal-voicebot/issues/5)**: Explain Active/Ambient modes through onboarding, status UI and voice feedback
+- **[#10](https://github.com/danieltvela/seneschal-voicebot/issues/10)**: Configurable default Kokoro TTS speech speed (`KOKORO_SPEED`)
+- **[#11](https://github.com/danieltvela/seneschal-voicebot/issues/11)**: Native deep worker → concierge — personal-context snapshots (profile, rules, memories, summary and recent turns), a typed task registry with per-task `status`/`cancel`, foreground `deep_task_control`, explicit specialist routing through a single awaitable `run_agent` handoff, and a restricted native pool (`quick_search`, `read_file`, `list_dir`, calendar, historical archive). Code/repo/shell/screen/MCP/plugin tooling stays with the external workshop harnesses; timeouts propagate to in-flight handoffs and cancelled tasks no longer announce a duplicate result.
+- **[#13](https://github.com/danieltvela/seneschal-voicebot/issues/13)**: Improve benchmark suite
 - **[#14](https://github.com/danieltvela/seneschal-voicebot/issues/14)**: Multi-GPU support — `cuda` build feature (Linux/NVIDIA), automatic per-model GPU assignment (`GPU_AUTO`) for VAD/Parakeet/Kokoro with `VAD_GPU`/`PARAKEET_GPU`/`TTS_GPU` overrides, GPU section in `--list-devices`, and `SENECHAL_CUDA=1` opt-in in the Linux launcher
+- **[#16](https://github.com/danieltvela/seneschal-voicebot/issues/16)**: Add Qwen3-TTS via vLLM-Omni as a new TTS provider
+- **[#17](https://github.com/danieltvela/seneschal-voicebot/issues/17)**: Add OpenAI-compatible remote STT provider
+- **[#18](https://github.com/danieltvela/seneschal-voicebot/issues/18)**: Allow custom voices for openai TTS and Qwen-TTS
+- **[#20](https://github.com/danieltvela/seneschal-voicebot/issues/20)**: Serve Magpie TTS via NeMo-Speech.cpp through the existing OpenAI-compatible TTS provider
+- **[#21](https://github.com/danieltvela/seneschal-voicebot/issues/21)**: Serve Nemotron 3.5 ASR via NeMo-Speech.cpp through the existing OpenAI-compatible STT provider
+- **[#28](https://github.com/danieltvela/seneschal-voicebot/issues/28)**: STT: segment/revision-aware partial transcript events and shadow metrics
+- **[#31](https://github.com/danieltvela/seneschal-voicebot/issues/31)**: Desktop app: cross-platform GUI (macOS + Linux) with onboarding wizard, model manager, and audio setup/testing
+- **[#32](https://github.com/danieltvela/seneschal-voicebot/issues/32)**: Desktop app (1/6): Spike — Tauri shell + sidecar launch + live PipelineState over SSE
+- **[#33](https://github.com/danieltvela/seneschal-voicebot/issues/33)**: Desktop app (2/6): Settings UI — TOML config forms, tiered apply, provider switching
+- **[#34](https://github.com/danieltvela/seneschal-voicebot/issues/34)**: Desktop app (3/6): Audio panel — devices, live VU meter, speaker test, mic end-to-end test
+- **[#35](https://github.com/danieltvela/seneschal-voicebot/issues/35)**: Desktop app (4/6): Model manager — seneschal-models crate + catalog UI with downloads
+- **[#36](https://github.com/danieltvela/seneschal-voicebot/issues/36)**: Desktop app (5/6): Onboarding wizard — first-run setup chaining settings, models, audio
+- **[#37](https://github.com/danieltvela/seneschal-voicebot/issues/37)**: Desktop app (6/6): Packaging — signed macOS app, Linux packages, updater, CI matrix (merged in [#38](https://github.com/danieltvela/seneschal-voicebot/pull/38))
+- **[#40](https://github.com/danieltvela/seneschal-voicebot/issues/40)**: Desktop: onboarding wizard renders as a permanent nav tab instead of a first-run-only overlay
+- **[#41](https://github.com/danieltvela/seneschal-voicebot/issues/41)**: Desktop: add the interactive chat UI (transcript, text input, status bar) — parity with the TUI
+- **[#42](https://github.com/danieltvela/seneschal-voicebot/issues/42)**: EOT (1/3): corpus, replay harness and audio-native detector in shadow mode
+- **[#43](https://github.com/danieltvela/seneschal-voicebot/issues/43)**: EOT (2/3): assemble logical user turns across acoustic ASR segments
+- **[#44](https://github.com/danieltvela/seneschal-voicebot/issues/44)**: EOT (3/3): activate probability-driven turn-taking policy
+- **[#46](https://github.com/danieltvela/seneschal-voicebot/issues/46)**: Buzz integration: send messages from voice and process directed channel messages in the concierge
+- **[#47](https://github.com/danieltvela/seneschal-voicebot/issues/47)**: Presentation Board: show deep-worker results in a live browser dashboard
+- **[#48](https://github.com/danieltvela/seneschal-voicebot/issues/48)**: Audio device controls: standard HID/AVRCP buttons via Linux evdev with bindings
 
 ### Bug Fixes
+- **[#39](https://github.com/danieltvela/seneschal-voicebot/issues/39)**: Desktop: white frame around the dark UI — body margin and window background never reset
 - **Second instance left a frozen TUI**: startup takes a per-user advisory `flock` (`src/instance_guard.rs`) and checks that the Control/WebSocket ports are free before spawning tasks, failing fast with `another Seneschal instance is already running` instead of leaving a second assistant with no microphone, no Control and a stuck status bar.
 - **`SPEAKING` and streamed tokens arrived only after playback**: Kokoro/AVSpeech synthesis and CPAL stream start/push/wait now run through `seneschal_core::tts::blocking` (`block_in_place`), so the TUI/Control event loops keep delivering state changes and tokens while the sentence is synthesized and played.
 - **TUI split a live reply on a mid-stream error**: an error event no longer finalizes the streaming assistant row, so a TTS/tool error cannot break one answer into two bubbles.
 - **Restored long history opened on the oldest message**: the first frame now auto-scrolls to the newest line.
 - **Barge-in fired only at the end of the response**: `SpeechStart`/barge-in now fire on the **first speech probe** (acoustic onset) instead of at VAD confirmation, and the cancellation is actually delivered — the TTS task polls `cancel_rx` on every loop iteration (queued sentences are dropped), synthesis subscribes before it starts (a barge-in mid-synthesis aborts playback), and the LLM task races the in-flight HTTP request (including one just sent) and running tool calls against `cancel_rx`. STT/VAD are never cancelled, and a dispatched deep-worker task keeps running (only a pending `run_deep_task` launch is skipped). Docs (`doc/stt-contract.md` P1–P3, `doc/ARCHITECTURE.md`, `doc/MAIN_PROCESS.md`, `doc/PROCESS_ARCHITECTURE.md`, `CONSTITUTION.md`) and tests realigned.
+
+### Other
+- **[#12](https://github.com/danieltvela/seneschal-voicebot/issues/12)**: Investigate how to integrate Herdr with Seneschal
+- **[#22](https://github.com/danieltvela/seneschal-voicebot/issues/22)**: docker-compose.yml to launch Qwen and NVIDIA STT, TTS and LLM services
 
 
 ## v0.1.0-alpha.9 (2026-08-29)
