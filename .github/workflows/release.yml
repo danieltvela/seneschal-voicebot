@@ -59,14 +59,21 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --draft=true
-            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.id')"
           else
             ARGS=(--draft --title "Seneschal ${TAG}" --notes "Release ${TAG}.")
             if [[ "${PRERELEASE}" = "true" ]]; then
               ARGS+=(--prerelease)
             fi
             gh release create "${TAG}" "${ARGS[@]}"
-            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.id')"
+          fi
+
+          # Draft releases are not returned by /releases/tags/{tag}; read the
+          # numeric release ID through `gh release view` so tauri-action can
+          # upload assets to the draft.
+          RELEASE_ID="$(gh release view "${TAG}" --json databaseId --jq '.databaseId')"
+          if [[ -z "${RELEASE_ID}" ]]; then
+            echo "::error::Could not resolve release ID for ${TAG}" >&2
+            exit 1
           fi
 
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
