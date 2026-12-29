@@ -5806,8 +5806,6 @@ dependencies = [
 [[package]]
 name = "speech"
 version = "0.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91c3e0a5b3f2f469e392dbfc8e0e07f315e48517e485e3c647f40476664b2f1a"
 dependencies = [
  "doom-fish-utils",
  "serde",

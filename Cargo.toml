@@ -258,6 +258,9 @@ version = "3"
 
 [patch.crates-io]
 kokorox = { path = "patches/kokorox" }
+# speech 0.8.7 references the macOS 26 SFSpeechLanguageModel weight initializer
+# without guarding it with SPEECH_HAS_MACOS26_SDK, breaking builds on Xcode 16.
+speech = { path = "patches/speech" }
 
 [dev-dependencies]
 # Mock HTTP server for LLM client integration tests
