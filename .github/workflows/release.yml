@@ -85,7 +85,9 @@ jobs:
   # build for that target. The desktop app does not enable `parakeet`.
   build-cli-macos:
     name: CLI · ${{ matrix.target }}
-    runs-on: macos-15
+    # Build Apple Silicon binaries on Intel macOS runners; arm64 hosted
+    # runners are capacity-constrained and frequently miss the queue window.
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -177,7 +179,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: x86_64-unknown-linux-gnu
