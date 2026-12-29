@@ -1,6 +1,6 @@
 [package]
 name = "seneschal-desktop"
-version = "0.1.0"
+version = "0.1.0-alpha.10"
 description = "Tauri shell for the Seneschal daemon"
 edition = "2024"
 repository = "https://github.com/danieltvela/seneschal-voicebot"

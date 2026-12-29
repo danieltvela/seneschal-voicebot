@@ -28,7 +28,7 @@ exclude = ["desktop/src-tauri"]
 
 [package]
 name = "seneschal"
-version = "0.1.0"
+version = "0.1.0-alpha.10"
 edition = "2024"
 repository = "https://github.com/danieltvela/seneschal-voicebot"
 homepage = "https://seneschal.veladan.org/"

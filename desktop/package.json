@@ -1,7 +1,7 @@
 {
   "name": "seneschal-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.10",
   "type": "module",
   "scripts": {
     "sidecar:build": "bash scripts/build-sidecar.sh",
