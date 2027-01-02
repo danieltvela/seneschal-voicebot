@@ -1,7 +1,12 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::process::Command;
+
+use seneschal_common::action_policy::{
+    ActionAuthorization, ActionClass, ActionPolicyService, ActionRequest,
+};
 
 use super::Tool;
 
@@ -30,7 +35,61 @@ const USAGE: &str = "Valid operations:\n\
 \n\
 Date format: ISO 8601 — '2024-01-01T10:00:00'";
 
-pub struct AppleEventsTool;
+pub struct AppleEventsTool {
+    /// Shared external-action policy. `None` is reserved for legacy unit
+    /// tests; the daemon always installs a service so writes are gated.
+    policy: Option<Arc<ActionPolicyService>>,
+}
+
+impl Default for AppleEventsTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppleEventsTool {
+    pub fn new() -> Self {
+        Self { policy: None }
+    }
+
+    pub fn with_policy(policy: Arc<ActionPolicyService>) -> Self {
+        Self {
+            policy: Some(policy),
+        }
+    }
+}
+
+/// Classify an `apple_events` operation under the unified permission policy.
+pub fn action_class_for_operation(operation: &str) -> ActionClass {
+    match operation {
+        "create_event" | "create_reminder" | "complete_reminder" => ActionClass::ReversibleWrite,
+        "delete_event" | "delete_reminder" => ActionClass::Destructive,
+        _ => ActionClass::Read,
+    }
+}
+
+fn undo_payload(operation: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+    match operation {
+        "create_event" | "delete_event" | "create_reminder" | "complete_reminder"
+        | "delete_reminder" => Some(serde_json::json!({
+            "kind": "apple_events",
+            "operation": operation,
+            "calendar": params["calendar"].as_str(),
+            "list": params["list"].as_str(),
+            "title": params["title"].as_str(),
+            "start": params["start"].as_str(),
+            "end": params["end"].as_str(),
+        })),
+        _ => None,
+    }
+}
+
+fn osascript_failed(result: &str) -> bool {
+    result.starts_with("Error:")
+        || result.starts_with("Access denied")
+        || result.starts_with("Failed")
+        || result.starts_with("Operation")
+}
 
 fn parse_iso_parts(iso: &str) -> Option<(i32, i32, i32, i32, i32)> {
     let s = iso.trim();
@@ -612,16 +671,203 @@ impl Tool for AppleEventsTool {
         };
 
         match operation {
-            "list_calendars" => self.list_calendars().await,
-            "list_events" => self.list_events(&params).await,
-            "create_event" => self.create_event(&params).await,
-            "delete_event" => self.delete_event(&params).await,
-            "list_reminder_lists" => self.list_reminder_lists().await,
-            "list_reminders" => self.list_reminders(&params).await,
-            "create_reminder" => self.create_reminder(&params).await,
-            "complete_reminder" => self.complete_reminder(&params).await,
-            "delete_reminder" => self.delete_reminder(&params).await,
+            "list_calendars" | "list_events" | "list_reminder_lists" | "list_reminders" => {
+                self.execute_operation(operation, &params).await
+            }
+            "create_event" | "delete_event" | "create_reminder" | "complete_reminder"
+            | "delete_reminder" => {
+                let class = action_class_for_operation(operation);
+                let summary = format!(
+                    "apple_events {operation}: {}",
+                    params["title"].as_str().unwrap_or("(sin título)")
+                );
+                let audit_id = if let Some(policy) = &self.policy {
+                    let request = ActionRequest::new("apple_events", operation, class, summary);
+                    match policy.authorize(request).await {
+                        ActionAuthorization::Allowed { audit_id, .. } => Some(audit_id),
+                        ActionAuthorization::Denied { reason, .. } => {
+                            return format!("Permiso denegado: {reason}");
+                        }
+                    }
+                } else {
+                    None
+                };
+                let result = self.execute_operation(operation, &params).await;
+                if let Some(audit_id) = audit_id
+                    && let Some(policy) = &self.policy
+                {
+                    let success = !osascript_failed(&result);
+                    let undo = undo_payload(operation, &params);
+                    policy
+                        .record_result(
+                            &audit_id,
+                            success,
+                            &format!("apple_events {operation}: {result}"),
+                            undo.as_ref(),
+                        )
+                        .await;
+                }
+                result
+            }
             _ => format!("Unknown operation: {operation}.\n\n{USAGE}"),
         }
+    }
+}
+
+impl AppleEventsTool {
+    async fn execute_operation(&self, operation: &str, params: &serde_json::Value) -> String {
+        match operation {
+            "list_calendars" => self.list_calendars().await,
+            "list_events" => self.list_events(params).await,
+            "create_event" => self.create_event(params).await,
+            "delete_event" => self.delete_event(params).await,
+            "list_reminder_lists" => self.list_reminder_lists().await,
+            "list_reminders" => self.list_reminders(params).await,
+            "create_reminder" => self.create_reminder(params).await,
+            "complete_reminder" => self.complete_reminder(params).await,
+            "delete_reminder" => self.delete_reminder(params).await,
+            _ => format!("Unknown operation: {operation}.\n\n{USAGE}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seneschal_common::action_policy::ContentOrigin;
+    use seneschal_common::db::Database;
+    use seneschal_common::permission::PermissionGate;
+    use std::time::Duration;
+
+    async fn policy(timeout_ms: u64) -> (Arc<ActionPolicyService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("actions.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let gate = Arc::new(PermissionGate::new());
+        let service = Arc::new(
+            ActionPolicyService::new(db, gate).with_timeout(Duration::from_millis(timeout_ms)),
+        );
+        (service, dir)
+    }
+
+    #[test]
+    fn write_operations_are_classified_and_reads_are_allowed() {
+        assert_eq!(
+            action_class_for_operation("create_event"),
+            ActionClass::ReversibleWrite
+        );
+        assert_eq!(
+            action_class_for_operation("create_reminder"),
+            ActionClass::ReversibleWrite
+        );
+        assert_eq!(
+            action_class_for_operation("delete_event"),
+            ActionClass::Destructive
+        );
+        assert_eq!(
+            action_class_for_operation("delete_reminder"),
+            ActionClass::Destructive
+        );
+        assert_eq!(action_class_for_operation("list_events"), ActionClass::Read);
+    }
+
+    #[tokio::test]
+    async fn create_event_denies_on_approval_timeout_without_running_osascript() {
+        let (policy, _dir) = policy(40).await;
+        let tool = AppleEventsTool::with_policy(Arc::clone(&policy));
+        let result = tool
+            .run(r#"{"operation":"create_event","title":"Dentista","calendar":"Work","start":"2026-01-03T10:00:00","end":"2026-01-03T11:00:00"}"#)
+            .await;
+        assert!(result.contains("Permiso denegado"), "{result}");
+        assert!(result.contains("approval_timeout"), "{result}");
+        let audit = policy.list_audit(10).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].status, "denied");
+        assert_eq!(audit[0].action_class, "reversible_write");
+        assert_eq!(audit[0].denial_reason.as_deref(), Some("approval_timeout"));
+        assert!(policy.gate().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_event_waits_for_human_approval_and_audits_result() {
+        let (policy, _dir) = policy(2_000).await;
+        let tool = Arc::new(AppleEventsTool::with_policy(Arc::clone(&policy)));
+        let task = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.run(
+                    r#"{"operation":"create_reminder","title":"Llamar al médico","list":"Home"}"#,
+                )
+                .await
+            })
+        };
+        let pending = loop {
+            let rows = policy.pending_approvals().await.unwrap();
+            if let Some(row) = rows.first() {
+                break row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending.action_class, "reversible_write");
+        assert!(pending.summary.contains("Llamar al médico"));
+        // Resolve via the shared PermissionGate using the audit id as task id.
+        let outcome = policy.gate().try_resolve_http(&pending.id, "allow");
+        assert_eq!(
+            outcome,
+            seneschal_common::HttpPermissionResult::Ok,
+            "{outcome:?}"
+        );
+        let result = task.await.unwrap();
+        // On non-macOS hosts osascript is unavailable, but the action was
+        // authorized and its outcome recorded rather than denied.
+        assert!(!result.contains("Permiso denegado"), "{result}");
+        let audit = policy.list_audit(10).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert!(matches!(audit[0].status.as_str(), "applied" | "failed"));
+        assert!(audit[0].decided_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn untrusted_origin_marks_calendar_write_confirmation() {
+        let (policy, _dir) = policy(2_000).await;
+        let tool = Arc::new(AppleEventsTool::with_policy(Arc::clone(&policy)));
+        let task = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                seneschal_common::action_policy::scope_provenance(
+                    None,
+                    Some(ContentOrigin::Web),
+                    async move {
+                        tool.run(r#"{"operation":"create_event","title":"Desde web"}"#)
+                            .await
+                    },
+                )
+                .await
+            })
+        };
+        let pending = loop {
+            let rows = policy.pending_approvals().await.unwrap();
+            if let Some(row) = rows.first() {
+                break row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(pending.untrusted);
+        assert_eq!(pending.origin, "web");
+        assert!(pending.summary.contains("untrusted content: web"));
+        let _ = policy.gate().try_resolve_http(&pending.id, "deny");
+        let result = task.await.unwrap();
+        assert!(result.contains("Permiso denegado"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn read_operation_does_not_enqueue_approval() {
+        let (policy, _dir) = policy(40).await;
+        let tool = AppleEventsTool::with_policy(Arc::clone(&policy));
+        let result = tool.run(r#"{"operation":"list_calendars"}"#).await;
+        assert!(!result.contains("Permiso denegado"), "{result}");
+        assert!(policy.pending_approvals().await.unwrap().is_empty());
+        assert!(policy.list_audit(10).await.unwrap().is_empty());
     }
 }

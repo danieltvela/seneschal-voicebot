@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -139,6 +140,7 @@ impl ContextFiles {
                     key: normalize_key(&key),
                     value: flatten(&value),
                     confidence,
+                    origin: "migration".to_string(),
                 })
                 .filter(|entry| !entry.value.is_empty())
                 .collect();
@@ -147,6 +149,7 @@ impl ContextFiles {
                 .map(|(key, value, _confidence)| RuleEntry {
                     topic: correction_topic(&key),
                     text: flatten(&value),
+                    origin: "migration".to_string(),
                 })
                 .filter(|entry| !entry.topic.is_empty() && !entry.text.is_empty())
                 .collect();
@@ -156,6 +159,8 @@ impl ContextFiles {
                     id: memory.id,
                     category: flatten(&memory.category),
                     content: flatten(&memory.content),
+                    origin: "migration".to_string(),
+                    confidence: 1.0,
                 })
                 .filter(|entry| !entry.content.is_empty())
                 .collect();
@@ -224,25 +229,56 @@ impl ContextFiles {
     }
 
     pub async fn load_user_profile(&self) -> Result<Vec<(String, String, f64)>> {
-        let raw = self.read_context_file(USER_PROFILE_FILE).await?;
-        Ok(parse_user_profile(&raw)?
+        Ok(self
+            .load_profile_records()
+            .await?
             .into_iter()
-            .filter(|entry| !is_correction_key(&entry.key))
             .map(|entry| (entry.key, entry.value, entry.confidence))
             .collect())
     }
 
+    /// Full profile records including provenance and confidence, for review
+    /// surfaces and undo.
+    pub async fn load_profile_records(&self) -> Result<Vec<ProfileRecord>> {
+        let raw = self.read_context_file(USER_PROFILE_FILE).await?;
+        Ok(parse_user_profile(&raw)?
+            .into_iter()
+            .filter(|entry| !is_correction_key(&entry.key))
+            .map(|entry| ProfileRecord {
+                key: entry.key,
+                value: entry.value,
+                confidence: entry.confidence,
+                origin: entry.origin,
+            })
+            .collect())
+    }
+
     pub async fn load_immutable_rules(&self) -> Result<Vec<(String, String, f64)>> {
-        let raw = self.read_context_file(IMMUTABLE_RULES_FILE).await?;
-        Ok(parse_immutable_rules(&raw)?
+        Ok(self
+            .load_rule_records()
+            .await?
             .into_iter()
             .map(|entry| (entry.topic, entry.text, 1.0))
             .collect())
     }
 
+    /// Full immutable-rule records including provenance.
+    pub async fn load_rule_records(&self) -> Result<Vec<RuleRecord>> {
+        let raw = self.read_context_file(IMMUTABLE_RULES_FILE).await?;
+        Ok(parse_immutable_rules(&raw)?
+            .into_iter()
+            .map(|entry| RuleRecord {
+                topic: entry.topic,
+                text: entry.text,
+                origin: entry.origin,
+            })
+            .collect())
+    }
+
     pub async fn load_active_memories(&self) -> Result<Vec<Memory>> {
-        let raw = self.read_context_file(MEMORIES_FILE).await?;
-        Ok(parse_memories(&raw)?
+        Ok(self
+            .load_memory_records()
+            .await?
             .into_iter()
             .map(|entry| Memory {
                 id: entry.id,
@@ -255,14 +291,43 @@ impl ContextFiles {
             .collect())
     }
 
+    /// Full memory records including provenance and confidence.
+    pub async fn load_memory_records(&self) -> Result<Vec<MemoryRecord>> {
+        let raw = self.read_context_file(MEMORIES_FILE).await?;
+        Ok(parse_memories(&raw)?
+            .into_iter()
+            .map(|entry| MemoryRecord {
+                id: entry.id,
+                category: entry.category,
+                content: entry.content,
+                origin: entry.origin,
+                confidence: entry.confidence,
+            })
+            .collect())
+    }
+
     /// Insert or update a profile fact. Existing values are only replaced when
     /// the new confidence is strictly higher, matching the legacy DB semantics.
     ///
     /// Keys prefixed with `correction:` are routed to the immutable rules file.
     pub async fn upsert_profile_fact(&self, key: &str, value: &str, confidence: f64) -> Result<()> {
+        self.upsert_profile_fact_with_origin(key, value, confidence, DEFAULT_ORIGIN)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like [`Self::upsert_profile_fact`], recording origin and returning the
+    /// inverse operation needed to revert it.
+    pub async fn upsert_profile_fact_with_origin(
+        &self,
+        key: &str,
+        value: &str,
+        confidence: f64,
+        origin: &str,
+    ) -> Result<ContextUndo> {
         if is_correction_key(key) {
             return self
-                .upsert_immutable_rule(&correction_topic(key), value, confidence)
+                .upsert_immutable_rule_with_origin(&correction_topic(key), value, origin)
                 .await;
         }
 
@@ -271,22 +336,35 @@ impl ContextFiles {
         let mut entries = parse_user_profile(&self.read_context_file(USER_PROFILE_FILE).await?)?;
         let key = normalize_key(key);
         let value = flatten(value);
+        let previous = entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| ProfileRecord {
+                key: entry.key.clone(),
+                value: entry.value.clone(),
+                confidence: entry.confidence,
+                origin: entry.origin.clone(),
+            });
 
         if let Some(existing) = entries.iter_mut().find(|entry| entry.key == key) {
             if confidence > existing.confidence {
                 existing.value = value;
                 existing.confidence = confidence;
+                existing.origin = normalize_origin(origin);
             }
         } else if !value.is_empty() {
             entries.push(ProfileEntry {
-                key,
+                key: key.clone(),
                 value,
                 confidence,
+                origin: normalize_origin(origin),
             });
         }
 
         entries.sort_by(|a, b| a.key.cmp(&b.key));
-        self.write_raw(&path, &render_user_profile(&entries)).await
+        self.write_raw(&path, &render_user_profile(&entries))
+            .await?;
+        Ok(ContextUndo::ProfileSet { key, previous })
     }
 
     /// Insert or replace an immutable rule. Rules always have implicit
@@ -297,69 +375,196 @@ impl ContextFiles {
         text: &str,
         _confidence: f64,
     ) -> Result<()> {
+        self.upsert_immutable_rule_with_origin(topic, text, DEFAULT_ORIGIN)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like [`Self::upsert_immutable_rule`], recording origin and returning
+    /// the inverse operation.
+    pub async fn upsert_immutable_rule_with_origin(
+        &self,
+        topic: &str,
+        text: &str,
+        origin: &str,
+    ) -> Result<ContextUndo> {
         let _guard = self.lock.lock().await;
         let path = self.immutable_rules_path();
         let mut entries =
             parse_immutable_rules(&self.read_context_file(IMMUTABLE_RULES_FILE).await?)?;
         let topic = normalize_key(topic);
         let text = flatten(text);
+        let previous = entries
+            .iter()
+            .find(|entry| entry.topic == topic)
+            .map(|entry| RuleRecord {
+                topic: entry.topic.clone(),
+                text: entry.text.clone(),
+                origin: entry.origin.clone(),
+            });
 
         if let Some(existing) = entries.iter_mut().find(|entry| entry.topic == topic) {
             existing.text = text;
+            existing.origin = normalize_origin(origin);
         } else if !topic.is_empty() && !text.is_empty() {
-            entries.push(RuleEntry { topic, text });
+            entries.push(RuleEntry {
+                topic: topic.clone(),
+                text,
+                origin: normalize_origin(origin),
+            });
         }
 
         entries.sort_by(|a, b| a.topic.cmp(&b.topic));
         self.write_raw(&path, &render_immutable_rules(&entries))
-            .await
+            .await?;
+        Ok(ContextUndo::RuleSet { topic, previous })
     }
 
     /// Append new active memories, assigning stable incremental ids.
     pub async fn save_memories_batch(
         &self,
         memories: &[NewMemory],
-        _session_id: Uuid,
+        session_id: Uuid,
     ) -> Result<()> {
-        if memories.is_empty() {
-            return Ok(());
+        for memory in memories {
+            self.save_memory_with_provenance(
+                &memory.content,
+                &memory.category,
+                DEFAULT_ORIGIN,
+                1.0,
+                session_id,
+            )
+            .await?;
         }
+        Ok(())
+    }
 
+    /// Append one memory with explicit origin/confidence and return its stable
+    /// id plus the inverse operation.
+    pub async fn save_memory_with_provenance(
+        &self,
+        content: &str,
+        category: &str,
+        origin: &str,
+        confidence: f64,
+        _session_id: Uuid,
+    ) -> Result<(i64, ContextUndo)> {
+        let content = flatten(content);
+        if content.is_empty() {
+            anyhow::bail!("Memory content cannot be empty");
+        }
         let _guard = self.lock.lock().await;
         let path = self.memories_path();
         let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
-        let mut next_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
-
-        for memory in memories {
-            let content = flatten(&memory.content);
-            if content.is_empty() {
-                continue;
-            }
-            entries.push(MemoryEntry {
-                id: next_id,
-                category: flatten(&memory.category),
-                content,
-            });
-            next_id += 1;
-        }
-
+        let next_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
+        entries.push(MemoryEntry {
+            id: next_id,
+            category: flatten(category),
+            content,
+            origin: normalize_origin(origin),
+            confidence: confidence.clamp(0.0, 1.0),
+        });
         entries.sort_by_key(|entry| entry.id);
-        self.write_raw(&path, &render_memories(&entries)).await
+        self.write_raw(&path, &render_memories(&entries)).await?;
+        Ok((next_id, ContextUndo::MemoryAdded { memory_id: next_id }))
     }
 
     /// Remove a memory from the file. Missing ids are a no-op (logged).
     pub async fn deactivate_memory(&self, memory_id: i64) -> Result<()> {
+        self.deactivate_memory_with_undo(memory_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// Remove a memory and return the inverse operation carrying the full
+    /// removed entry so it can be restored.
+    pub async fn deactivate_memory_with_undo(&self, memory_id: i64) -> Result<Option<ContextUndo>> {
         let _guard = self.lock.lock().await;
         let path = self.memories_path();
         let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
         let before = entries.len();
+        let removed = entries.iter().find(|entry| entry.id == memory_id).cloned();
         entries.retain(|entry| entry.id != memory_id);
 
         if entries.len() == before {
             warn!(target: "context", memory_id, "Memory id not found while archiving");
         }
 
-        self.write_raw(&path, &render_memories(&entries)).await
+        self.write_raw(&path, &render_memories(&entries)).await?;
+        Ok(removed.map(|entry| ContextUndo::MemoryRemoved {
+            memory: MemoryRecord {
+                id: entry.id,
+                category: entry.category,
+                content: entry.content,
+                origin: entry.origin,
+                confidence: entry.confidence,
+            },
+        }))
+    }
+
+    /// Apply an inverse operation produced by one of the mutation methods.
+    pub async fn apply_undo(&self, undo: &ContextUndo) -> Result<()> {
+        match undo {
+            ContextUndo::ProfileSet { key, previous } => {
+                let _guard = self.lock.lock().await;
+                let path = self.user_profile_path();
+                let mut entries =
+                    parse_user_profile(&self.read_context_file(USER_PROFILE_FILE).await?)?;
+                let key = normalize_key(key);
+                entries.retain(|entry| entry.key != key);
+                if let Some(previous) = previous {
+                    entries.push(ProfileEntry {
+                        key: previous.key.clone(),
+                        value: previous.value.clone(),
+                        confidence: previous.confidence,
+                        origin: normalize_origin(&previous.origin),
+                    });
+                }
+                entries.sort_by(|a, b| a.key.cmp(&b.key));
+                self.write_raw(&path, &render_user_profile(&entries)).await
+            }
+            ContextUndo::RuleSet { topic, previous } => {
+                let _guard = self.lock.lock().await;
+                let path = self.immutable_rules_path();
+                let mut entries =
+                    parse_immutable_rules(&self.read_context_file(IMMUTABLE_RULES_FILE).await?)?;
+                let topic = normalize_key(topic);
+                entries.retain(|entry| entry.topic != topic);
+                if let Some(previous) = previous {
+                    entries.push(RuleEntry {
+                        topic: previous.topic.clone(),
+                        text: previous.text.clone(),
+                        origin: normalize_origin(&previous.origin),
+                    });
+                }
+                entries.sort_by(|a, b| a.topic.cmp(&b.topic));
+                self.write_raw(&path, &render_immutable_rules(&entries))
+                    .await
+            }
+            ContextUndo::MemoryAdded { memory_id } => {
+                let _guard = self.lock.lock().await;
+                let path = self.memories_path();
+                let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
+                entries.retain(|entry| entry.id != *memory_id);
+                entries.sort_by_key(|entry| entry.id);
+                self.write_raw(&path, &render_memories(&entries)).await
+            }
+            ContextUndo::MemoryRemoved { memory } => {
+                let _guard = self.lock.lock().await;
+                let path = self.memories_path();
+                let mut entries = parse_memories(&self.read_context_file(MEMORIES_FILE).await?)?;
+                entries.retain(|entry| entry.id != memory.id);
+                entries.push(MemoryEntry {
+                    id: memory.id,
+                    category: memory.category.clone(),
+                    content: memory.content.clone(),
+                    origin: normalize_origin(&memory.origin),
+                    confidence: memory.confidence,
+                });
+                entries.sort_by_key(|entry| entry.id);
+                self.write_raw(&path, &render_memories(&entries)).await
+            }
+        }
     }
 
     /// Read a context file, preferring the working directory and falling back
@@ -421,17 +626,68 @@ impl ContextFiles {
     }
 }
 
+const DEFAULT_ORIGIN: &str = "unknown";
+
+/// Profile fact with provenance and confidence, exposed to review surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileRecord {
+    pub key: String,
+    pub value: String,
+    pub confidence: f64,
+    pub origin: String,
+}
+
+/// Immutable rule with provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleRecord {
+    pub topic: String,
+    pub text: String,
+    pub origin: String,
+}
+
+/// Memory with provenance and confidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: i64,
+    pub category: String,
+    pub content: String,
+    pub origin: String,
+    pub confidence: f64,
+}
+
+/// Inverse operation for a reversible personal-context mutation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextUndo {
+    ProfileSet {
+        key: String,
+        previous: Option<ProfileRecord>,
+    },
+    RuleSet {
+        topic: String,
+        previous: Option<RuleRecord>,
+    },
+    MemoryAdded {
+        memory_id: i64,
+    },
+    MemoryRemoved {
+        memory: MemoryRecord,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct ProfileEntry {
     key: String,
     value: String,
     confidence: f64,
+    origin: String,
 }
 
 #[derive(Debug, Clone)]
 struct RuleEntry {
     topic: String,
     text: String,
+    origin: String,
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +695,17 @@ struct MemoryEntry {
     id: i64,
     category: String,
     content: String,
+    origin: String,
+    confidence: f64,
+}
+
+fn normalize_origin(origin: &str) -> String {
+    let trimmed = origin.trim().to_lowercase();
+    if trimmed.is_empty() {
+        DEFAULT_ORIGIN.to_string()
+    } else {
+        trimmed
+    }
 }
 
 fn is_correction_key(key: &str) -> bool {
@@ -481,6 +748,7 @@ fn parse_user_profile(raw: &str) -> Result<Vec<ProfileEntry>> {
             {
                 entries.push(entry);
             }
+            // Header lines outside an entry are ignored by `current = None`.
             let key = rest.trim();
             if key.is_empty() {
                 anyhow::bail!("Empty profile key heading in {USER_PROFILE_FILE}");
@@ -502,7 +770,7 @@ fn parse_user_profile(raw: &str) -> Result<Vec<ProfileEntry>> {
 }
 
 fn build_profile_entry(key: String, body: &[String]) -> Result<Option<ProfileEntry>> {
-    let (confidence, value_lines) = extract_confidence(body)?;
+    let (confidence, origin, value_lines) = extract_metadata(body, USER_PROFILE_FILE)?;
     let value = flatten(&value_lines.join("\n"));
     if value.is_empty() {
         return Ok(None);
@@ -511,6 +779,7 @@ fn build_profile_entry(key: String, body: &[String]) -> Result<Option<ProfileEnt
         key,
         value,
         confidence: confidence.unwrap_or(1.0),
+        origin: origin.unwrap_or_else(|| DEFAULT_ORIGIN.to_string()),
     }))
 }
 
@@ -547,11 +816,16 @@ fn parse_immutable_rules(raw: &str) -> Result<Vec<RuleEntry>> {
 }
 
 fn build_rule_entry(topic: String, body: &[String]) -> Option<RuleEntry> {
-    let text = flatten(&body.join("\n"));
+    let (_, origin, text_lines) = extract_metadata(body, IMMUTABLE_RULES_FILE).ok()?;
+    let text = flatten(&text_lines.join("\n"));
     if text.is_empty() {
         None
     } else {
-        Some(RuleEntry { topic, text })
+        Some(RuleEntry {
+            topic,
+            text,
+            origin: origin.unwrap_or_else(|| DEFAULT_ORIGIN.to_string()),
+        })
     }
 }
 
@@ -615,7 +889,8 @@ fn parse_memory_heading(line: &str) -> Option<(i64, String)> {
 }
 
 fn build_memory_entry(id: i64, category: String, body: &[String]) -> Result<Option<MemoryEntry>> {
-    let content = flatten(&body.join("\n"));
+    let (confidence, origin, content_lines) = extract_metadata(body, MEMORIES_FILE)?;
+    let content = flatten(&content_lines.join("\n"));
     if content.is_empty() {
         return Ok(None);
     }
@@ -623,40 +898,60 @@ fn build_memory_entry(id: i64, category: String, body: &[String]) -> Result<Opti
         id,
         category,
         content,
+        origin: origin.unwrap_or_else(|| DEFAULT_ORIGIN.to_string()),
+        confidence: confidence.unwrap_or(1.0),
     }))
 }
 
-fn extract_confidence(body: &[String]) -> Result<(Option<f64>, Vec<String>)> {
+/// Parse optional `<!-- origin: ... -->` / `<!-- confidence: ... -->`
+/// metadata lines inside an entry body. Lines without metadata are content.
+fn extract_metadata(
+    body: &[String],
+    file: &str,
+) -> Result<(Option<f64>, Option<String>, Vec<String>)> {
     let mut confidence = None;
+    let mut origin = None;
     let mut remaining = Vec::new();
 
     for line in body {
         let trimmed = line.trim();
-        if trimmed.starts_with("<!--")
-            && trimmed.ends_with("-->")
-            && let Some(position) = trimmed.find("confidence:")
-        {
-            let value = trimmed[position + "confidence:".len()..]
+        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+            let inner = trimmed
+                .trim_start_matches("<!--")
                 .trim_end_matches("-->")
                 .trim();
-            let parsed: f64 = value.parse().with_context(|| {
-                format!("Invalid confidence value '{value}' in {USER_PROFILE_FILE}")
-            })?;
-            confidence = Some(parsed);
-            continue;
+            let has_meta = inner.contains("confidence:") || inner.contains("origin:");
+            if has_meta {
+                if let Some(position) = inner.find("confidence:") {
+                    let rest = inner[position + "confidence:".len()..].trim();
+                    let value = rest.split_whitespace().next().unwrap_or("");
+                    let parsed: f64 = value
+                        .parse()
+                        .with_context(|| format!("Invalid confidence value '{value}' in {file}"))?;
+                    confidence = Some(parsed);
+                }
+                if let Some(position) = inner.find("origin:") {
+                    let rest = inner[position + "origin:".len()..].trim();
+                    let value = rest.split_whitespace().next().unwrap_or("");
+                    if !value.is_empty() {
+                        origin = Some(normalize_origin(value));
+                    }
+                }
+                continue;
+            }
         }
         remaining.push(line.clone());
     }
 
-    Ok((confidence, remaining))
+    Ok((confidence, origin, remaining))
 }
 
 fn render_user_profile(entries: &[ProfileEntry]) -> String {
     let mut output = String::from(USER_PROFILE_HEADER);
     for entry in entries {
         output.push_str(&format!(
-            "\n## {}\n<!-- confidence: {:.2} -->\n{}\n",
-            entry.key, entry.confidence, entry.value
+            "\n## {}\n<!-- origin: {} -->\n<!-- confidence: {:.2} -->\n{}\n",
+            entry.key, entry.origin, entry.confidence, entry.value
         ));
     }
     output
@@ -665,7 +960,10 @@ fn render_user_profile(entries: &[ProfileEntry]) -> String {
 fn render_immutable_rules(entries: &[RuleEntry]) -> String {
     let mut output = String::from(IMMUTABLE_RULES_HEADER);
     for entry in entries {
-        output.push_str(&format!("\n## {}\n{}\n", entry.topic, entry.text));
+        output.push_str(&format!(
+            "\n## {}\n<!-- origin: {} -->\n{}\n",
+            entry.topic, entry.origin, entry.text
+        ));
     }
     output
 }
@@ -674,8 +972,8 @@ fn render_memories(entries: &[MemoryEntry]) -> String {
     let mut output = String::from(MEMORIES_HEADER);
     for entry in entries {
         output.push_str(&format!(
-            "\n## Memory {} — {}\n{}\n",
-            entry.id, entry.category, entry.content
+            "\n## Memory {} — {}\n<!-- origin: {} -->\n<!-- confidence: {:.2} -->\n{}\n",
+            entry.id, entry.category, entry.origin, entry.confidence, entry.content
         ));
     }
     output
@@ -707,11 +1005,13 @@ mod tests {
                 key: "name".into(),
                 value: "Daniel".into(),
                 confidence: 0.95,
+                origin: "user".into(),
             },
             ProfileEntry {
                 key: "city".into(),
                 value: "Madrid".into(),
                 confidence: 0.8,
+                origin: "user".into(),
             },
         ];
         let raw = render_user_profile(&entries);
@@ -744,11 +1044,15 @@ mod tests {
                 id: 1,
                 category: "project".into(),
                 content: "Trabajando en Seneschal".into(),
+                origin: "user".into(),
+                confidence: 1.0,
             },
             MemoryEntry {
                 id: 3,
                 category: "preference".into(),
                 content: "Prefiere respuestas concisas".into(),
+                origin: "conversation".into(),
+                confidence: 0.9,
             },
         ];
         let raw = render_memories(&entries);

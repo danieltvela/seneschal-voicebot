@@ -49,6 +49,7 @@ final class CompanionViewModel: ObservableObject {
     @Published var pendingPermission: PermissionRequest?
     /// User tapped "Later" — keep pending but hide sheet until reopened.
     @Published var permissionSheetDismissedByUser = false
+    @Published var reviewSheetOpen = false
     @Published var isResolvingPermission = false
     @Published var permissionResolveError: String?
     @Published var controlBanner: String?
@@ -98,6 +99,9 @@ final class CompanionViewModel: ObservableObject {
     private var historyClient: HistoryClient?
     private var controlClient: ControlClient?
     private var controlSSE: ControlSSEClient?
+
+    /// Read-only handle for the review sheet's REST calls.
+    var sharedControlClient: ControlClient? { controlClient }
 
     private var audioTask: Task<Void, Never>?
     /// Bumped on every stop/start so a finishing stream task cannot nil a newer one.

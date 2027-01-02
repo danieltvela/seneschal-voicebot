@@ -35,6 +35,20 @@ struct ContentView: View {
             .navigationTitle("Seneschal")
             .navigationBarTitleDisplayMode(usesSplit ? .inline : .large)
             .environmentObject(viewModel)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        viewModel.reviewSheetOpen = true
+                    } label: {
+                        Image(systemName: "checklist")
+                    }
+                    .accessibilityLabel("Review memory and approvals")
+                }
+            }
+            .sheet(isPresented: $viewModel.reviewSheetOpen) {
+                ReviewView()
+                    .environmentObject(viewModel)
+            }
             .sheet(isPresented: $showTimeline) {
                 NavigationStack {
                     TimelineView()

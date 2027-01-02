@@ -75,6 +75,9 @@ impl Tool for ListDirTool {
         if lines.is_empty() {
             return format!("'{path}' is empty.");
         }
+        seneschal_common::action_policy::note_untrusted(
+            seneschal_common::action_policy::ContentOrigin::File,
+        );
         lines.sort();
         let mut out = lines.join("\n");
         if truncated {

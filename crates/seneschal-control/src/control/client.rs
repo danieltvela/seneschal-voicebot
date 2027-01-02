@@ -448,6 +448,110 @@ impl ControlClient {
     }
 
     // ============================================================================
+    // REVIEW SURFACES (issue #60)
+    // ============================================================================
+
+    /// Load profile, rules, memories and their audit trail.
+    pub async fn get_memory_review(&self) -> Result<serde_json::Value, ControlClientError> {
+        self.get_json("/control/memory").await
+    }
+
+    /// List the external-action audit trail.
+    pub async fn get_action_audit(&self) -> Result<serde_json::Value, ControlClientError> {
+        self.get_json("/control/actions").await
+    }
+
+    /// Revert a previously applied memory/context action.
+    pub async fn revert_action(&self, id: &str) -> Result<serde_json::Value, ControlClientError> {
+        self.post_json(
+            &format!("/control/actions/{id}/revert"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Pending approval actions and PermissionGate slots.
+    pub async fn get_approvals(&self) -> Result<serde_json::Value, ControlClientError> {
+        self.get_json("/control/approvals").await
+    }
+
+    /// Approve or deny a pending approval by audit/task id.
+    pub async fn resolve_approval(&self, id: &str, allow: bool) -> Result<(), ControlClientError> {
+        let path = if allow {
+            format!("/control/approvals/{id}/approve")
+        } else {
+            format!("/control/approvals/{id}/deny")
+        };
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .authorize(self.client.post(&url))
+            .send()
+            .await
+            .map_err(ControlClientError::HttpError)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(ControlClientError::ApiError { status, message });
+        }
+        Ok(())
+    }
+
+    /// Durable task ledger joined with pending action approvals.
+    pub async fn get_tasks(&self) -> Result<serde_json::Value, ControlClientError> {
+        self.get_json("/control/tasks").await
+    }
+
+    async fn get_json(&self, path: &str) -> Result<serde_json::Value, ControlClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .authorize(self.client.get(&url))
+            .send()
+            .await
+            .map_err(ControlClientError::HttpError)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(ControlClientError::ApiError { status, message });
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(ControlClientError::HttpError)
+    }
+
+    async fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ControlClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let response = self
+            .authorize(self.client.post(&url))
+            .json(body)
+            .send()
+            .await
+            .map_err(ControlClientError::HttpError)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(ControlClientError::ApiError { status, message });
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(ControlClientError::HttpError)
+    }
+
+    // ============================================================================
     // SSE STREAMING
     // ============================================================================
 

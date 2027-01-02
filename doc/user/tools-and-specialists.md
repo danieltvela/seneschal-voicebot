@@ -88,8 +88,35 @@ externa. Consulta `skills` para el formato y el flujo de aprobación.
 Las skills que usan OpenCode, Hermes o pi pertenecen a esos especialistas y no
 se copian al pool del concierge.
 
-## Seguridad
+## Seguridad y permisos
 
-Antes de acciones destructivas, Seneschal pide confirmación. Los permisos de
-agentes ACP se resuelven con `respond_agent_permission`. Una tarea despachada
-al concierge no se cancela con barge-in: se cancela explícitamente.
+Todas las acciones externas usan una única política de permisos:
+
+- **Lecturas** (`list`, `quick_search`, `read_file`, `list_dir`, `apple_events`
+  de consulta): permitidas sin confirmación.
+- **Escrituras reversibles** (`personal_context`, crear eventos/recordatorios,
+  completar recordatorios): requieren confirmación humana, quedan auditadas y
+  se pueden revertir cuando hay datos de reversión.
+- **Comunicación externa** (`buzz_send_message`): requiere confirmación humana
+  y queda auditada.
+- **Acciones destructivas** (borrar eventos/recordatorios o recuerdos): requieren
+  confirmación humana y quedan auditadas.
+
+La confirmación se pide por la misma pasarela que los permisos de agentes ACP:
+aparece en `GET /control/permissions` y `GET /control/approvals`, se responde
+con `POST /control/permission` o `POST /control/approvals/{id}/approve|deny`,
+o con la herramienta de voz `respond_agent_permission`, y también se muestra en
+escritorio/iOS. Si
+no se responde a tiempo (`SENESCHAL_ACTION_APPROVAL_TIMEOUT_SECS`, 120 s por
+defecto), la acción se deniega. Las aprobaciones pendientes de un proceso
+anterior se deniegan al reiniciar.
+
+El contenido obtenido de la web (`quick_search`, `web_search`), de archivos
+(`read_file`, `list_dir`) o de Buzz se marca como **no confiable**; una
+escritura derivada de él exige confirmación humana y la solicitud lo indica.
+
+Los permisos de agentes ACP se siguen resolviendo con
+`respond_agent_permission`. Una tarea despachada al concierge no se cancela
+con barge-in: se cancela explícitamente. Las tareas y aprobaciones pendientes
+se revisan en `GET /control/tasks`, que se apoya en el registro durable de
+delegaciones (issue #8) sin crear un segundo rastreador.

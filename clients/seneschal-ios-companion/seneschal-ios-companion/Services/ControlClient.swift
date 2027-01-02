@@ -85,6 +85,28 @@ final class ControlClient: Sendable {
         )
     }
 
+    // MARK: - Review surfaces (issue #60)
+
+    func getMemoryReview() async throws -> MemoryReviewResponse {
+        try await getJSON(path: "/control/memory")
+    }
+
+    func getTaskReview() async throws -> TaskReviewResponse {
+        try await getJSON(path: "/control/tasks")
+    }
+
+    func revertAction(id: String) async throws -> ActionAuditEntry {
+        try await postJSONDecodable(
+            path: "/control/actions/\(id)/revert",
+            body: [:]
+        )
+    }
+
+    func resolveApproval(id: String, allow: Bool) async throws {
+        let action = allow ? "approve" : "deny"
+        try await postEmpty(path: "/control/approvals/\(id)/\(action)")
+    }
+
     // MARK: - HTTP helpers
 
     private func url(path: String) throws -> URL {
@@ -135,6 +157,25 @@ final class ControlClient: Sendable {
             throw ControlClientError.transport(error.localizedDescription)
         }
         try Self.throwIfBadStatus(response, data: data)
+    }
+
+    private func postJSONDecodable<T: Decodable>(path: String, body: [String: Any]) async throws -> T {
+        var request = authorizedRequest(url: try url(path: path))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw ControlClientError.transport(error.localizedDescription)
+        }
+        try Self.throwIfBadStatus(response, data: data)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw ControlClientError.decoding(error.localizedDescription)
+        }
     }
 
     private static func throwIfBadStatus(_ response: URLResponse, data: Data) throws {

@@ -5,6 +5,7 @@ mod control;
 mod daemon;
 mod models;
 mod onboarding;
+mod review;
 mod settings;
 mod status;
 mod update;
@@ -271,6 +272,45 @@ async fn loopback_test(
 }
 
 #[tauri::command]
+async fn get_memory_review(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<serde_json::Value, String> {
+    review::get_memory_review(&runtime.base_url(), &runtime.token())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn get_tasks_review(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<serde_json::Value, String> {
+    review::get_tasks_review(&runtime.base_url(), &runtime.token())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn revert_memory_action(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    review::revert_action(&runtime.base_url(), &runtime.token(), &id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn resolve_task_approval(
+    runtime: State<'_, Arc<AppRuntime>>,
+    id: String,
+    allow: bool,
+) -> Result<serde_json::Value, String> {
+    review::resolve_approval(&runtime.base_url(), &runtime.token(), &id, allow)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn get_models(runtime: State<'_, Arc<AppRuntime>>) -> Result<serde_json::Value, String> {
     models::catalog(&runtime.base_url(), &runtime.token())
         .await
@@ -477,6 +517,10 @@ pub fn run() {
             get_settings,
             validate_settings,
             apply_settings,
+            get_memory_review,
+            get_tasks_review,
+            revert_memory_action,
+            resolve_task_approval,
             get_audio_devices,
             get_audio_status,
             request_audio_permission,

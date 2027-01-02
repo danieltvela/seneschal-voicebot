@@ -55,8 +55,8 @@ pub use run_agent::{
     ActiveTask, AgentTaskHandle, PendingInteractionEntry, RunAgentTool, TaskState,
 };
 pub use self_help::{
-    AgentSnapshot, BuzzSnapshot, McpSnapshot, PresentationSnapshot, ProviderSnapshot,
-    RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE, SelfHelpTool,
+    ActionPolicySnapshot, AgentSnapshot, BuzzSnapshot, McpSnapshot, PresentationSnapshot,
+    ProviderSnapshot, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE, SelfHelpTool,
 };
 pub use seneschal_common::tools::ConversationMode;
 pub use skills::{

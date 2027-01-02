@@ -26,6 +26,16 @@ Endpoints principales:
 - `GET /control/pairing`: código de emparejamiento y URI para QR (requiere token).
 - `POST /control/pair`: canjea un código de emparejamiento de un solo uso por un
   token de sesión temporal (sin token previo; limitado por tasa).
+- `GET /control/memory`: perfil, reglas y recuerdos con origen y confianza, más
+  las acciones auditadas.
+- `GET /control/actions` y `POST /control/actions/{id}/revert`: auditoría de
+  acciones externas y reversión de cambios de memoria aplicados.
+- `GET /control/approvals`, `POST /control/approvals/{id}/approve` y
+  `POST /control/approvals/{id}/deny`: aprobaciones pendientes de la política
+  de acciones (memoria, calendario/recordatorios, comunicación externa,
+  destructivas).
+- `GET /control/tasks`: tareas del registro durable de delegaciones (issue #8)
+  con sus aprobaciones pendientes asociadas; no hay un segundo rastreador.
 
 ### Seguridad y exposición
 
@@ -96,6 +106,9 @@ Incluye:
 - Gestor de modelos y servicios NeMo, incluidos los dos checkpoints Phonon y su
   paquete compartido de voces. Un checkpoint o catálogo nuevo requiere reinicio.
 - Reinicio coordinado del sidecar.
+- Vista **Review**: perfil, reglas y recuerdos con su origen y confianza,
+  historial de acciones con botón para revertir cambios de memoria, y
+  aprobaciones pendientes/tareas con botones para aprobar o denegar.
 
 Los cambios con tier `restart` hacen que el shell reinicie el sidecar y espere
 la próxima conexión. Los cambios `hot` se aplican sin reiniciar.

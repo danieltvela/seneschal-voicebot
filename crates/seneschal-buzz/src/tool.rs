@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use seneschal_common::action_policy::{
+    ActionAuthorization, ActionClass, ActionPolicyService, ActionRequest,
+};
 use seneschal_common::tools::Tool;
 use serde::Deserialize;
 
@@ -10,6 +13,10 @@ use crate::service::{BuzzService, MAX_OUTBOUND_CHARS};
 pub struct BuzzSendTool {
     service: Arc<BuzzService>,
     description: String,
+    /// Shared external-action policy. `None` keeps the legacy direct-send
+    /// constructor used by focused unit tests; the daemon always installs a
+    /// policy so every external message requires confirmation.
+    policy: Option<Arc<ActionPolicyService>>,
 }
 
 impl BuzzSendTool {
@@ -23,13 +30,20 @@ impl BuzzSendTool {
             "Envía un mensaje de texto a un canal de Buzz. Úsala solo cuando el usuario \
              pida explícitamente publicar un mensaje. Canales con permiso de envío: {}. \
              No inventes canales: si el usuario no indica uno de estos o el canal es ambiguo, \
-             pregúntale antes de enviar. El envío es inmediato y no se puede deshacer.",
+             pregúntale antes de enviar. El envío requiere confirmación humana y queda auditado.",
             aliases.join(", ")
         );
         Self {
             service,
             description,
+            policy: None,
         }
+    }
+
+    pub fn with_policy(service: Arc<BuzzService>, policy: Arc<ActionPolicyService>) -> Self {
+        let mut tool = Self::new(service);
+        tool.policy = Some(policy);
+        tool
     }
 }
 
@@ -79,14 +93,61 @@ impl Tool for BuzzSendTool {
                 "Error: el mensaje supera el máximo de {MAX_OUTBOUND_CHARS} caracteres y no se envió."
             );
         }
-        match self
+        let audit_id = if let Some(policy) = &self.policy {
+            let summary = format!(
+                "buzz_send_message #{}: {}",
+                parsed.channel,
+                truncate_preview(&parsed.message, 120)
+            );
+            let request = ActionRequest::new(
+                "buzz_send_message",
+                "send",
+                ActionClass::ExternalCommunication,
+                summary,
+            );
+            match policy.authorize(request).await {
+                ActionAuthorization::Allowed { audit_id, .. } => Some(audit_id),
+                ActionAuthorization::Denied { reason, .. } => {
+                    return format!("Permiso denegado: {reason}");
+                }
+            }
+        } else {
+            None
+        };
+        let (result, success) = match self
             .service
             .send_message(&parsed.channel, &parsed.message)
             .await
         {
-            Ok(sent) => format!("Mensaje enviado al canal #{}.", sent.channel_alias),
-            Err(error) => format_send_error(error, &self.service),
+            Ok(sent) => (
+                format!("Mensaje enviado al canal #{}.", sent.channel_alias),
+                true,
+            ),
+            Err(error) => (format_send_error(error, &self.service), false),
+        };
+        if let Some(audit_id) = audit_id
+            && let Some(policy) = &self.policy
+        {
+            let undo = serde_json::json!({
+                "kind": "external_communication",
+                "operation": "buzz_send_message",
+                "channel": parsed.channel,
+            });
+            policy
+                .record_result(&audit_id, success, &result, Some(&undo))
+                .await;
         }
+        result
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
     }
 }
 

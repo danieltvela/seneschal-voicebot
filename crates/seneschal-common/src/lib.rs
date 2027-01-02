@@ -9,6 +9,7 @@
 // It is a leaf dependency — it does NOT depend on any other workspace crate.
 
 pub mod acp_writer;
+pub mod action_policy;
 pub mod audio;
 pub mod classifier;
 pub mod config;
@@ -26,8 +27,15 @@ pub mod stt_telemetry;
 pub mod tools;
 pub mod tui_events;
 
+pub use action_policy::{
+    ActionAuditRecord, ActionAuthorization, ActionClass, ActionPolicyService, ActionRequest,
+    ContentOrigin, PermissionPolicy, PolicyDecisionKind, PolicyEvaluation,
+    approval_timeout_from_env, scope_provenance,
+};
 pub use audio::TtsAudioPacket;
-pub use context_files::{ContextFiles, MigrationReport};
+pub use context_files::{
+    ContextFiles, ContextUndo, MemoryRecord, MigrationReport, ProfileRecord, RuleRecord,
+};
 pub use control_broadcast::{ControlBroadcast, ControlEvent};
 pub use stt_telemetry::{PartialShadowReport, PartialTranscript};
 

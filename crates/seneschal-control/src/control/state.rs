@@ -7,6 +7,8 @@ use super::broadcast::{ControlBroadcast, ControlEvent};
 use super::models::ModelControl;
 use super::settings::SettingsService;
 use seneschal_common::PermissionGate;
+use seneschal_common::action_policy::ActionPolicyService;
+use seneschal_common::context_files::ContextFiles;
 use seneschal_common::db::Database;
 use seneschal_common::tools::{ConversationMode, SharedConversationMode};
 use seneschal_core::llm::LlmSession;
@@ -69,6 +71,10 @@ pub struct ControlState {
     /// `Option` keeps test-state constructors small; the endpoints return 503
     /// when it is absent.
     pub management: Option<Arc<ManagementService>>,
+    /// Unified external-action policy/audit service (issue #60).
+    pub action_policy: Option<Arc<ActionPolicyService>>,
+    /// Personal context files for the memory review/revert surface (issue #60).
+    pub context_files: Option<ContextFiles>,
     /// Audio diagnostics (issue #34); always present when Control is wired by
     /// the daemon. `Option` keeps existing test-state constructors small while
     /// the endpoint returns a clear 503 when it is absent.

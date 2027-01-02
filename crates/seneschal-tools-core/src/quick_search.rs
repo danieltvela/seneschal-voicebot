@@ -77,6 +77,41 @@ impl Tool for QuickSearchTool {
         }
 
         info!(target: "tools", "quick_search: query={:?} max_results={}", query, max_results);
-        self.provider.search(&query, max_results).await
+        let result = self.provider.search(&query, max_results).await;
+        seneschal_common::action_policy::note_untrusted(
+            seneschal_common::action_policy::ContentOrigin::Web,
+        );
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seneschal_common::action_policy::{ContentOrigin, current_provenance, scope_provenance};
+
+    struct MockSearch;
+
+    #[async_trait]
+    impl SearchProvider for MockSearch {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn search(&self, _query: &str, _max_results: usize) -> String {
+            "resultado web".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_marks_results_as_untrusted_web_origin() {
+        let tool = QuickSearchTool::new(Arc::new(MockSearch));
+        let origin = scope_provenance(None, None, async {
+            let result = tool.run(r#"{"query":"dato actual"}"#).await;
+            assert_eq!(result, "resultado web");
+            current_provenance()
+        })
+        .await;
+        assert_eq!(origin, ContentOrigin::Web);
     }
 }

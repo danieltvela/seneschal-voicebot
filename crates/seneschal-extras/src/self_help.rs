@@ -92,14 +92,14 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "memory-and-personalization",
         "Memoria y personalización",
         "Perfil, reglas inmutables, recuerdos, formato Markdown y consolidación.",
-        "memoria perfil reglas recuerdos personalidad consolidacion seneschal.md user_profile",
+        "memoria perfil reglas recuerdos personalidad consolidacion seneschal.md user_profile aprobacion confirmacion auditoria revertir origen confianza",
         "memory-and-personalization.md"
     ),
     topic!(
         "tools-and-specialists",
         "Herramientas y especialistas",
         "Herramientas de voz, concierge, tareas profundas, estado durable de tareas tras reinicio, especialistas externos y skills actuales.",
-        "herramienta tool especialista agente concierge deep worker run_deep_task list_tasks run_agent opencode hermes pi skills tarea delegada reinicio recuperar estado durable",
+        "herramienta tool especialista agente concierge deep worker run_deep_task list_tasks run_agent opencode hermes pi skills tarea delegada reinicio recuperar estado durable permiso aprobacion apple_events calendario recordatorios",
         "tools-and-specialists.md"
     ),
     topic!(
@@ -134,7 +134,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "control-and-desktop",
         "Control API y escritorio",
         "Endpoints Control, app de escritorio, onboarding, modelos, audio y companion remoto.",
-        "control api http sse escritorio desktop tauri onboarding remoto websocket",
+        "control api http sse escritorio desktop tauri onboarding remoto websocket revision aprobaciones tareas memoria",
         "control-and-desktop.md"
     ),
     topic!(
@@ -194,6 +194,19 @@ pub struct PresentationSnapshot {
     pub revision: u64,
 }
 
+/// Effective external-action permission policy (issue #60).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionPolicySnapshot {
+    /// True when the shared action policy service is wired in this process.
+    pub enabled: bool,
+    /// Seconds a confirmation may wait before it is denied.
+    pub approval_timeout_secs: u64,
+    /// Origins treated as untrusted for derived writes.
+    pub untrusted_origins: Vec<String>,
+    /// True when applied memory mutations can be reverted from Control/desktop.
+    pub memory_revert_available: bool,
+}
+
 /// Effective, secret-free view of the running installation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeCapabilities {
@@ -246,6 +259,7 @@ pub struct RuntimeCapabilities {
     pub mcp_servers: Vec<McpSnapshot>,
     pub buzz: Option<BuzzSnapshot>,
     pub presentation: Option<PresentationSnapshot>,
+    pub action_policy: ActionPolicySnapshot,
     pub control_enabled: bool,
     pub remote_enabled: bool,
     pub skills_native: bool,
@@ -685,6 +699,22 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     }
 
     output.push_str(&format!(
+        "Política de acciones externas: {}; confirmación obligatoria para memoria, calendario/recordatorios, comunicación externa y acciones destructivas; timeout={}s (deniega por defecto); contenido no confiable={}; reversión de memoria={}\n",
+        enabled_label(capabilities.action_policy.enabled),
+        capabilities.action_policy.approval_timeout_secs,
+        if capabilities.action_policy.untrusted_origins.is_empty() {
+            "ninguno".to_string()
+        } else {
+            capabilities.action_policy.untrusted_origins.join(", ")
+        },
+        if capabilities.action_policy.memory_revert_available {
+            "disponible"
+        } else {
+            "no disponible"
+        },
+    ));
+
+    output.push_str(&format!(
         "Control API: {} (autenticación de token obligatoria en todas las rutas)\n\
          Remote WebSocket: {} (autenticación de token obligatoria en el handshake)\n\
          Skills nativas: {}\n\
@@ -890,6 +920,12 @@ mod tests {
             }],
             buzz: None,
             presentation: None,
+            action_policy: ActionPolicySnapshot {
+                enabled: true,
+                approval_timeout_secs: 120,
+                untrusted_origins: vec!["web".into(), "file".into(), "buzz".into()],
+                memory_revert_available: true,
+            },
             control_enabled: true,
             remote_enabled: false,
             skills_native: true,
@@ -1007,6 +1043,15 @@ mod tests {
         assert!(rendered.contains("Skills nativas (1): pdf-tools"));
         assert!(rendered.contains("Tablero de presentación: desactivado"));
         assert!(rendered.contains("Presets de onboarding disponibles: linux-local, byo-endpoint"));
+    }
+
+    #[test]
+    fn capabilities_render_action_policy_and_review_surfaces() {
+        let rendered = format_capabilities(&sample_capabilities());
+        assert!(rendered.contains("Política de acciones externas: activada"));
+        assert!(rendered.contains("timeout=120s (deniega por defecto)"));
+        assert!(rendered.contains("web, file, buzz"));
+        assert!(rendered.contains("reversión de memoria=disponible"));
     }
 
     #[test]

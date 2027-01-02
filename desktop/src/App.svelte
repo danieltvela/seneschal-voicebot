@@ -4,6 +4,7 @@
   import Chat from "./lib/components/Chat.svelte";
   import Models from "./lib/components/Models.svelte";
   import Onboarding from "./lib/components/Onboarding.svelte";
+  import Review from "./lib/components/Review.svelte";
   import Settings from "./lib/components/Settings.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import {
@@ -32,7 +33,7 @@
     type UpdateProgressState,
   } from "./lib/update";
 
-  type View = "chat" | "status" | "settings" | "models" | "audio";
+  type View = "chat" | "status" | "review" | "settings" | "models" | "audio";
   let view = $state<View>("chat");
   let restarting = $state(false);
   let restartError = $state<string | null>(null);
@@ -153,6 +154,13 @@
         </button>
         <button
           type="button"
+          class:active={view === "review"}
+          onclick={() => (view = "review")}
+        >
+          Review
+        </button>
+        <button
+          type="button"
           class:active={view === "settings"}
           onclick={() => (view = "settings")}
         >
@@ -209,6 +217,8 @@
     <div class="view">
       {#if view === "chat"}
         <Chat />
+      {:else if view === "review"}
+        <Review />
       {:else if view === "settings"}
         <Settings onRunSetup={openWizard} />
       {:else if view === "models"}

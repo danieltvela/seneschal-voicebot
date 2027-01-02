@@ -59,7 +59,7 @@ use seneschal_common::events::ProactiveEvent;
 use seneschal_common::events::{PluginPromptSections, PluginSwitchEvent};
 use seneschal_common::settings::HotSettings;
 use seneschal_common::tools::{ConversationMode, ConversationModeHandle, ToolRegistry};
-use seneschal_common::{ContextFiles, PermissionGate, find_allow_option_id};
+use seneschal_common::{ActionPolicyService, ContextFiles, PermissionGate, find_allow_option_id};
 use seneschal_core::audio::ambient_buffer::AmbientBuffer;
 use seneschal_core::audio::audio_capture::{AudioCapture, AudioChunk, AudioLevels};
 use seneschal_core::audio::audio_transform::StreamingResampler;
@@ -85,13 +85,14 @@ use seneschal_extras::agent_bridge::{register_plugin_agent_tools, resolve_plugin
 use seneschal_extras::analysis::ContextLens;
 use seneschal_extras::analysis::identity::IdentityAnalyzer;
 use seneschal_extras::{
-    AgentSnapshot, BuzzSnapshot, DeviceControlEvent, DeviceControlsSnapshot, DeviceControlsStatus,
-    DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool, McpManageTool,
-    McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE, PLUGIN_WORKER_GUIDANCE,
-    PersonalContextTool, PluginManageTool, PluginService, PresentationSnapshot, ProviderSnapshot,
-    RespondAgentPermissionTool, RunAgentTool, RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE,
-    SKILLS_WORKER_GUIDANCE, SelfHelpTool, SetConversationModeTool, SkillListTool, SkillManageTool,
-    SkillService, SkillViewTool, SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
+    ActionPolicySnapshot, AgentSnapshot, BuzzSnapshot, DeviceControlEvent, DeviceControlsSnapshot,
+    DeviceControlsStatus, DoctorTool, GetConversationModeTool, MCP_WORKER_GUIDANCE, ManagementTool,
+    McpManageTool, McpService, McpSnapshot, PERSONAL_CONTEXT_WORKER_GUIDANCE,
+    PLUGIN_WORKER_GUIDANCE, PersonalContextTool, PluginManageTool, PluginService,
+    PresentationSnapshot, ProviderSnapshot, RespondAgentPermissionTool, RunAgentTool,
+    RuntimeCapabilities, SELF_HELP_WORKER_GUIDANCE, SKILLS_WORKER_GUIDANCE, SelfHelpTool,
+    SetConversationModeTool, SkillListTool, SkillManageTool, SkillService, SkillViewTool,
+    SwitchPluginTool, run_agent::ActiveTask, self_help::safe_endpoint,
 };
 use seneschal_mcp::mcp::McpToolProxy;
 use seneschal_memory::{SDreamConfig, SDreamDaemon};
@@ -658,6 +659,27 @@ async fn async_main() -> Result<()> {
     // Created before the tools so the scheduler tools can share the same pool.
     let db = Database::new(&config.db_path).await?;
 
+    // ── Unified external-action policy (issue #60) ────────────────────────────
+    // One policy/audit service shared by personal_context, Apple Calendar/
+    // Reminders, Buzz sends and the Control/desktop review surfaces. Pending
+    // approvals from a previous process fail closed on restart.
+    let action_policy = Arc::new(ActionPolicyService::new(
+        db.clone(),
+        Arc::clone(&permission_gate),
+    ));
+    match action_policy.recover_after_restart().await {
+        Ok(0) => {}
+        Ok(recovered) => info!(
+            target: "action_policy",
+            recovered,
+            "denied pending approvals left by a previous process"
+        ),
+        Err(error) => warn!(
+            target: "action_policy",
+            "failed to recover pending action approvals: {error:#}"
+        ),
+    }
+
     // Ephemeral Presentation Board store (issue #47). Created only when the
     // dedicated port is enabled; the worker publishes into it and the Control
     // adapter serves it without mounting any mutating Control routes.
@@ -870,7 +892,10 @@ async fn async_main() -> Result<()> {
             Ok(service) => {
                 let service = Arc::new(service);
                 if service.has_send_channels() {
-                    tool_registry.register(BuzzSendTool::new(Arc::clone(&service)));
+                    tool_registry.register(BuzzSendTool::with_policy(
+                        Arc::clone(&service),
+                        Arc::clone(&action_policy),
+                    ));
                     info!(
                         target: "buzz",
                         send_channels = service.send_channels().len(),
@@ -942,10 +967,12 @@ async fn async_main() -> Result<()> {
             "native fs tools (read_file/list_dir) enabled in the concierge pool"
         );
         if config.apple_events_enabled {
-            worker_registry.register(seneschal_tools_core::AppleEventsTool);
+            worker_registry.register(seneschal_tools_core::AppleEventsTool::with_policy(
+                Arc::clone(&action_policy),
+            ));
             info!(
                 target: "deep_worker",
-                "calendar/reminders enabled in the concierge pool"
+                "calendar/reminders enabled in the concierge pool (writes require approval)"
             );
         }
         if let Some(search_provider) = &search_provider {
@@ -957,8 +984,11 @@ async fn async_main() -> Result<()> {
         if let Some(service) = &buzz_service
             && service.has_send_channels()
         {
-            worker_registry.register(BuzzSendTool::new(Arc::clone(service)));
-            info!(target: "deep_worker", "buzz_send_message enabled in the concierge pool");
+            worker_registry.register(BuzzSendTool::with_policy(
+                Arc::clone(service),
+                Arc::clone(&action_policy),
+            ));
+            info!(target: "deep_worker", "buzz_send_message enabled in the concierge pool (requires approval)");
         }
         if let Some(service) = &presentation_service {
             worker_registry.register(seneschal_worker::PresentContentTool::new(Arc::clone(
@@ -2136,14 +2166,17 @@ async fn async_main() -> Result<()> {
         );
     }
     if let Some(ctx) = &deep_worker {
-        ctx.tools.lock().unwrap().register(PersonalContextTool::new(
-            context.clone(),
-            Arc::clone(&hot_settings),
-            _settings_tx.clone(),
-        ));
+        ctx.tools.lock().unwrap().register(
+            PersonalContextTool::new(
+                context.clone(),
+                Arc::clone(&hot_settings),
+                _settings_tx.clone(),
+            )
+            .with_policy(Arc::clone(&action_policy)),
+        );
         info!(
             target: "personal_context",
-            "personal_context tool enabled in the concierge pool"
+            "personal_context tool enabled in the concierge pool (writes require approval)"
         );
     }
     if let (Some(ctx), Some(mcp)) = (&deep_worker, &mcp_service) {
@@ -2202,6 +2235,9 @@ async fn async_main() -> Result<()> {
 
     #[cfg(feature = "control")]
     let control_broadcast = seneschal_control::control::broadcast::ControlBroadcast::new(256);
+
+    #[cfg(feature = "control")]
+    action_policy.attach_broadcast(control_broadcast.clone());
 
     // Conversation-mode observer (issue #5): publish every real transition.
     // Automatic Active → Ambient changes become visible to desktop/TUI clients
@@ -3126,6 +3162,8 @@ async fn async_main() -> Result<()> {
             permission_gate: Arc::clone(&permission_gate),
             settings: Arc::clone(&settings_service),
             management: Some(Arc::clone(&management_service)),
+            action_policy: Some(Arc::clone(&action_policy)),
+            context_files: Some(context.clone()),
             audio: Some(audio_control),
             models: Some(models_control),
             gpu_available: !gpu_devices.is_empty(),
@@ -4807,6 +4845,13 @@ fn build_runtime_capabilities(
         worker_tools: worker_tool_names,
         buzz,
         presentation,
+        action_policy: ActionPolicySnapshot {
+            enabled: true,
+            approval_timeout_secs: seneschal_common::action_policy::approval_timeout_from_env()
+                .as_secs(),
+            untrusted_origins: vec!["web".to_string(), "file".to_string(), "buzz".to_string()],
+            memory_revert_available: true,
+        },
         agents: agents
             .agents
             .iter()

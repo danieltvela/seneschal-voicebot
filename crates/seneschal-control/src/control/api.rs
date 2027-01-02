@@ -96,6 +96,16 @@ pub fn router_with_security(state: Arc<ControlState>, security: Arc<ControlSecur
         .route("/control/input", post(post_input))
         .route("/control/permissions", get(get_permissions))
         .route("/control/permission", post(post_permission))
+        .route("/control/memory", get(get_memory_review))
+        .route("/control/actions", get(get_action_audit))
+        .route("/control/actions/{id}/revert", post(post_action_revert))
+        .route("/control/approvals", get(get_approvals))
+        .route(
+            "/control/approvals/{id}/approve",
+            post(post_approval_approve),
+        )
+        .route("/control/approvals/{id}/deny", post(post_approval_deny))
+        .route("/control/tasks", get(get_tasks))
         .route("/control/config", get(get_config))
         .route("/control/config/validate", post(post_config_validate))
         .route("/control/config/apply", post(post_config_apply))
@@ -788,6 +798,310 @@ struct PermissionBody {
     option_id: String,
 }
 
+#[allow(clippy::result_large_err)]
+fn action_policy_control(
+    state: &ControlState,
+) -> Result<Arc<seneschal_common::action_policy::ActionPolicyService>, Response> {
+    state.action_policy.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "action_policy_unavailable",
+                    "message": "The external-action policy service is not wired in this daemon",
+                }
+            })),
+        )
+            .into_response()
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn context_files_control(state: &ControlState) -> Result<seneschal_common::ContextFiles, Response> {
+    state.context_files.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "context_files_unavailable",
+                    "message": "Personal context files are not wired in this daemon",
+                }
+            })),
+        )
+            .into_response()
+    })
+}
+
+async fn get_memory_review(State(state): State<Arc<ControlState>>) -> Response {
+    let context = match context_files_control(&state) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let profile = match context.load_profile_records().await {
+        Ok(records) => records,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
+    };
+    let rules = match context.load_rule_records().await {
+        Ok(records) => records,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
+    };
+    let memories = match context.load_memory_records().await {
+        Ok(records) => records,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
+    };
+    let actions = match action_policy_control(&state) {
+        Ok(policy) => policy.list_audit(200).await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    Json(serde_json::json!({
+        "profile": profile,
+        "rules": rules,
+        "memories": memories,
+        "actions": actions,
+    }))
+    .into_response()
+}
+
+async fn get_action_audit(State(state): State<Arc<ControlState>>) -> Response {
+    let policy = match action_policy_control(&state) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
+    match policy.list_audit(200).await {
+        Ok(records) => Json(records).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_action_revert(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let policy = match action_policy_control(&state) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
+    let context = match context_files_control(&state) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    match policy.revert(&id, &context).await {
+        Ok(record) => Json(record).into_response(),
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_approvals(State(state): State<Arc<ControlState>>) -> Response {
+    let policy = match action_policy_control(&state) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
+    let actions = match policy.pending_approvals().await {
+        Ok(actions) => actions,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
+    };
+    Json(serde_json::json!({
+        "permissions": state.permission_gate.list(),
+        "actions": actions,
+    }))
+    .into_response()
+}
+
+async fn post_approval_approve(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    resolve_action_approval(state, id, true).await
+}
+
+async fn post_approval_deny(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Response {
+    resolve_action_approval(state, id, false).await
+}
+
+async fn resolve_action_approval(state: Arc<ControlState>, id: String, allow: bool) -> Response {
+    use seneschal_common::HttpPermissionResult;
+
+    let option_id = if allow { "allow" } else { "deny" };
+    let result = state.permission_gate.try_resolve_http(&id, option_id);
+    let was_conflict = result == HttpPermissionResult::Conflict;
+    match result {
+        HttpPermissionResult::Ok => {
+            state.broadcast.send(ControlEvent::AgentPermissionResolved {
+                task_id: id,
+                option_id: option_id.to_string(),
+            });
+            StatusCode::NO_CONTENT.into_response()
+        }
+        HttpPermissionResult::BadOption => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid option" })),
+        )
+            .into_response(),
+        HttpPermissionResult::ClosedCancelled => {
+            state.broadcast.send(ControlEvent::AgentPermissionResolved {
+                task_id: id,
+                option_id: "cancelled".into(),
+            });
+            StatusCode::CONFLICT.into_response()
+        }
+        HttpPermissionResult::NotFound | HttpPermissionResult::Conflict => {
+            // Also allow resolving by authorization id (used by voice/tools).
+            let decision = if allow {
+                seneschal_common::PermissionDecision::Always
+            } else {
+                seneschal_common::PermissionDecision::Reject
+            };
+            match state
+                .permission_gate
+                .resolve_by_authorization_id(&id, decision)
+            {
+                seneschal_common::ResolveOutcome::Sent => {
+                    state.broadcast.send(ControlEvent::AgentPermissionResolved {
+                        task_id: id,
+                        option_id: option_id.to_string(),
+                    });
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                seneschal_common::ResolveOutcome::ReceiverDropped => {
+                    StatusCode::CONFLICT.into_response()
+                }
+                seneschal_common::ResolveOutcome::Unknown => {
+                    if was_conflict {
+                        StatusCode::CONFLICT.into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn delegation_wire(record: &seneschal_common::db::DelegationRecord) -> serde_json::Value {
+    let result_preview = record.result.as_deref().map(|text| {
+        if text.chars().count() <= 500 {
+            text.to_string()
+        } else {
+            let mut preview: String = text.chars().take(500).collect();
+            preview.push('…');
+            preview
+        }
+    });
+    serde_json::json!({
+        "delegation_id": record.delegation_id,
+        "backend": record.backend,
+        "kind": record.kind.as_str(),
+        "execution_kind": record.execution_kind.as_str(),
+        "status": record.status.as_str(),
+        "delivery_status": record.delivery_status.as_str(),
+        "objective": record.objective,
+        "objective_preview": record.objective_preview(160),
+        "result_preview": result_preview,
+        "last_error": record.last_error,
+        "recovery_attempts": record.recovery_attempts,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "completed_at": record.completed_at,
+        "delivered_at": record.delivered_at,
+        "terminal_event_claimed": record.terminal_event_claimed,
+    })
+}
+
+async fn get_tasks(State(state): State<Arc<ControlState>>) -> Response {
+    let delegations = match state.db.list_delegations(100).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
+    };
+    let pending = match &state.action_policy {
+        Some(policy) => policy.pending_approvals().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let by_id: std::collections::HashMap<&str, &seneschal_common::db::DelegationRecord> =
+        delegations
+            .iter()
+            .map(|record| (record.delegation_id.as_str(), record))
+            .collect();
+    let tasks: Vec<serde_json::Value> = delegations
+        .iter()
+        .map(|record| {
+            let mut value = delegation_wire(record);
+            let task_approvals: Vec<&seneschal_common::action_policy::ActionAuditRecord> = pending
+                .iter()
+                .filter(|approval| {
+                    approval.delegation_id.as_deref() == Some(record.delegation_id.as_str())
+                        || approval.task_id.as_deref() == Some(record.delegation_id.as_str())
+                })
+                .collect();
+            value["pending_approvals"] = serde_json::json!(task_approvals);
+            value
+        })
+        .collect();
+    let pending_approvals: Vec<serde_json::Value> = pending
+        .iter()
+        .map(|approval| {
+            let mut value =
+                serde_json::to_value(approval).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(delegation_id) = approval
+                .delegation_id
+                .as_deref()
+                .or(approval.task_id.as_deref())
+                && let Some(task) = by_id.get(delegation_id)
+            {
+                value["task_objective"] = serde_json::json!(task.objective);
+                value["task_status"] = serde_json::json!(task.status.as_str());
+                value["task_kind"] = serde_json::json!(task.kind.as_str());
+            }
+            value
+        })
+        .collect();
+    Json(serde_json::json!({
+        "tasks": tasks,
+        "pending_approvals": pending_approvals,
+    }))
+    .into_response()
+}
+
 async fn post_permission(
     State(state): State<Arc<ControlState>>,
     Json(body): Json<PermissionBody>,
@@ -970,6 +1284,12 @@ mod tests {
             None
         };
 
+        let permission_gate = Arc::new(seneschal_common::PermissionGate::new());
+        let action_policy = Arc::new(seneschal_common::action_policy::ActionPolicyService::new(
+            db.clone(),
+            Arc::clone(&permission_gate),
+        ));
+        let context_files = seneschal_common::ContextFiles::new(db_dir.path());
         let control = Arc::new(ControlState {
             broadcast: ControlBroadcast::new(16),
             pipeline_state_rx,
@@ -984,9 +1304,11 @@ mod tests {
                 "sys",
             ))),
             db,
-            permission_gate: Arc::new(seneschal_common::PermissionGate::new()),
+            permission_gate,
             settings: Arc::new(settings),
             management: None,
+            action_policy: Some(action_policy),
+            context_files: Some(context_files),
             audio,
             models: None,
             gpu_available: false,
@@ -1087,6 +1409,8 @@ mod tests {
             permission_gate: Arc::new(seneschal_common::PermissionGate::new()),
             settings,
             management: None,
+            action_policy: None,
+            context_files: None,
             audio: None,
             models: Some(models),
             gpu_available: false,
@@ -1804,6 +2128,13 @@ mod tests {
             ("GET", "/control/history"),
             ("GET", "/control/sessions"),
             ("GET", "/control/permissions"),
+            ("GET", "/control/memory"),
+            ("GET", "/control/actions"),
+            ("POST", "/control/actions/act_1/revert"),
+            ("GET", "/control/approvals"),
+            ("POST", "/control/approvals/act_1/approve"),
+            ("POST", "/control/approvals/act_1/deny"),
+            ("GET", "/control/tasks"),
             ("POST", "/control/input"),
             ("POST", "/control/permission"),
             ("POST", "/control/management/task-1/approve"),
@@ -2013,6 +2344,198 @@ mod tests {
         )
         .await;
         assert_eq!(reuse.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn memory_review_approval_and_revert_routes_work() {
+        use seneschal_common::action_policy::{ActionClass, ActionRequest, scope_provenance};
+        use seneschal_common::db::{DelegationContext, DelegationKind, NewDelegation};
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = test_router(Arc::clone(&state));
+        let auth = format!("Bearer {TEST_TOKEN}");
+        let context = state.context_files.clone().unwrap();
+        let policy = state.action_policy.clone().unwrap();
+
+        // Durable ledger row (issue #8) used for the task review surface.
+        let delegation_context = DelegationContext::new(state.db.clone(), "session", "/tmp");
+        let delegation_id = "delegation-review-1";
+        let mut new = NewDelegation::voice(
+            delegation_id,
+            "deep_worker",
+            DelegationKind::DeepWorker,
+            &delegation_context,
+            "Revisar el calendario y actualizar el perfil",
+        );
+        new.delivery_required = false;
+        state.db.start_delegation(&new).await.unwrap();
+
+        // Apply one reversible memory mutation after approval.
+        let undo = context
+            .upsert_profile_fact_with_origin("city", "Madrid", 0.9, "user")
+            .await
+            .unwrap();
+        let policy_for_task = Arc::clone(&policy);
+        let task = tokio::spawn(async move {
+            scope_provenance(Some(delegation_id.to_string()), None, async move {
+                policy_for_task
+                    .authorize(ActionRequest::new(
+                        "personal_context",
+                        "profile",
+                        ActionClass::ReversibleWrite,
+                        "personal_context profile city = Madrid",
+                    ))
+                    .await
+            })
+            .await
+        });
+        let pending = loop {
+            if let Some(row) = policy.pending_approvals().await.unwrap().into_iter().next() {
+                break row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending.delegation_id.as_deref(), Some(delegation_id));
+
+        // Pending approval is visible through the review routes.
+        let response = request(
+            &app,
+            "GET",
+            "/control/approvals",
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(json["permissions"].as_array().unwrap().len(), 1);
+
+        let approve = request(
+            &app,
+            "POST",
+            &format!("/control/approvals/{}/approve", pending.id),
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(approve.status(), StatusCode::NO_CONTENT);
+        let authorization = task.await.unwrap();
+        let audit_id = authorization.audit_id().unwrap().to_string();
+        policy
+            .record_result(
+                &audit_id,
+                true,
+                "Perfil actualizado",
+                Some(&serde_json::to_value(&undo).unwrap()),
+            )
+            .await;
+
+        // Task review joins pending approvals with the durable delegation ledger.
+        let pending_again = {
+            let policy = Arc::clone(&policy);
+            let policy_for_task = Arc::clone(&policy);
+            let task = tokio::spawn(async move {
+                scope_provenance(Some(delegation_id.to_string()), None, async move {
+                    policy_for_task
+                        .authorize(ActionRequest::new(
+                            "personal_context",
+                            "rule",
+                            ActionClass::ReversibleWrite,
+                            "personal_context rule units",
+                        ))
+                        .await
+                })
+                .await
+            });
+            loop {
+                if !policy.pending_approvals().await.unwrap().is_empty() {
+                    break Some(task);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let response = request(
+            &app,
+            "GET",
+            "/control/tasks",
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let tasks = json["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["delegation_id"], delegation_id);
+        assert_eq!(tasks[0]["status"], "running");
+        assert_eq!(tasks[0]["pending_approvals"].as_array().unwrap().len(), 1);
+        assert_eq!(json["pending_approvals"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            json["pending_approvals"][0]["task_objective"],
+            "Revisar el calendario y actualizar el perfil"
+        );
+        if let Some(task) = pending_again {
+            // Deny the pending action so the spawned task completes cleanly.
+            let deny_id = json["pending_approvals"][0]["id"].as_str().unwrap();
+            let deny = request(
+                &app,
+                "POST",
+                &format!("/control/approvals/{deny_id}/deny"),
+                &[("authorization", auth.as_str())],
+                axum::body::Body::empty(),
+            )
+            .await;
+            assert_eq!(deny.status(), StatusCode::NO_CONTENT);
+            let _ = task.await;
+        }
+
+        // Memory review shows provenance/confidence and actions.
+        let response = request(
+            &app,
+            "GET",
+            "/control/memory",
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["profile"][0]["key"], "city");
+        assert_eq!(json["profile"][0]["origin"], "user");
+        assert_eq!(json["profile"][0]["confidence"], 0.9);
+        assert!(
+            json["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| { action["id"] == audit_id && action["undo_available"] == true })
+        );
+
+        // Revert the applied memory mutation through the authenticated route.
+        let revert = request(
+            &app,
+            "POST",
+            &format!("/control/actions/{audit_id}/revert"),
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(revert.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(revert.into_body(), 65536)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "reverted");
+        assert!(context.load_profile_records().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -134,6 +134,9 @@ impl Database {
         // sibling module so the state machine and its SQL live together.
         super::delegations::migrate(&self.pool).await?;
 
+        // Unified external-action audit/approval ledger (issue #60).
+        crate::action_policy::migrate(&self.pool).await?;
+
         // User profile: one row per fact key, updated in place.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS user_profile (

@@ -29,7 +29,7 @@ instalación, debe decirlo en vez de inventarlo.
 - `presentation-board`: tablero web de resultados del conserje, acceso y seguridad.
 - `skills`: skills nativas, formato, uso y aprobación de cambios.
 - `integrations`: MCP, plugins y agentes externos.
-- `control-and-desktop`: Control API, escritorio y onboarding.
+- `control-and-desktop`: Control API, escritorio, revisión de memoria/tareas y onboarding.
 - `troubleshooting`: diagnóstico de problemas frecuentes.
 
 ## Estado de esta guía

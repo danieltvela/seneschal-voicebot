@@ -162,7 +162,11 @@ impl Tool for WebSearchTool {
         }
 
         // Format raw results.
-        format_results(&body.results, max_results)
+        let formatted = format_results(&body.results, max_results);
+        seneschal_common::action_policy::note_untrusted(
+            seneschal_common::action_policy::ContentOrigin::Web,
+        );
+        formatted
     }
 }
 

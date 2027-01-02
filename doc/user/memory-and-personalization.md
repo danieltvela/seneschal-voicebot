@@ -80,17 +80,52 @@ Cuando el contexto se acerca al límite, Seneschal resume turnos antiguos y
 extrae hechos y recuerdos. La consolidación puede ser anunciada o silenciosa
 en periodos de inactividad. S-DREAM consolida en frío y archiva los resultados.
 
-## Edición
+## Edición y confirmación
 
 Puedes pedir al concierge que recuerde, olvide o corrija algo. La herramienta
 `personal_context` escribe en estos archivos mediante el mismo almacén atómico
 y reconstruye el prompt para el siguiente turno:
 
 - `profile`: hecho del perfil con confianza.
-- `remember`: recuerdo nuevo con categoría.
+- `remember`: recuerdo nuevo con categoría y confianza.
 - `rule`: corrección permanente.
 - `forget`: elimina un recuerdo por id.
-- `list`: muestra el contexto actual.
+- `list`: muestra el contexto actual con origen y confianza.
+
+Todas las escrituras (`profile`, `remember`, `rule`, `forget`) pasan por la
+misma política de permisos que el calendario, los recordatorios y los mensajes
+externos: requieren confirmación humana explícita (aprobación en Control o
+escritorio, o respuesta por voz a la solicitud pendiente) antes de tocar los
+archivos. Si la confirmación caduca (120 s por defecto, configurable con
+`SENESCHAL_ACTION_APPROVAL_TIMEOUT_SECS`), la escritura se deniega y no se
+modifica nada.
+
+Cada cambio guarda su **origen** (`user`, `web`, `file`, `buzz`, `migration` o
+`unknown`) y su **confianza** en el archivo:
+
+```markdown
+## Memory 1 — preference
+<!-- origin: user -->
+<!-- confidence: 0.80 -->
+Prefiere respuestas breves.
+```
+
+Si el contenido procede de la web, un archivo leído o un mensaje de Buzz, se
+marca como **no confiable**; cualquier escritura derivada de él exige
+confirmación humana y la solicitud de aprobación lo indica explícitamente.
+
+## Auditoría y reversión
+
+Cada decisión y cada cambio aplicado se guarda en la auditoría durable
+(`action_audit`), que sobrevive a reinicios. Las aprobaciones pendientes de un
+proceso anterior se deniegan al arrancar (fail-closed).
+
+Desde la vista **Review** del escritorio o desde Control puedes:
+
+- revisar perfil, reglas y recuerdos con su origen y confianza;
+- ver las acciones aplicadas y si se pueden revertir;
+- revertir un cambio de memoria (restaura el valor anterior o elimina la
+  entrada creada) mediante `POST /control/actions/{id}/revert`.
 
 Son escrituras reales y solo deben usarse cuando el usuario lo pida. Para
 cambiar el prompt base `SENESCHAL.md` se sigue editando el archivo; esa edición

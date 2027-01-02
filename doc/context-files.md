@@ -118,6 +118,15 @@ Prefiere respuestas concisas.
 - Every active entry in the file is injected into the prompt; the L1 saturation
   check warns when `[USER PROFILE] + [MEMORIES]` exceed the configured budget.
 
+## Provenance metadata (issue #60)
+
+Writes record optional `<!-- origin: ... -->` and `<!-- confidence: ... -->`
+comment lines per entry (the same comment syntax as confidence above). The
+parser accepts older files without them (`origin = unknown`, confidence `1.0`)
+and `ContextFiles` exposes detailed record APIs for the Control/desktop review
+surfaces. Writes requested by `personal_context` also persist audit/undo data
+in `action_audit`, so applied memory changes can be reverted.
+
 ## Failure handling
 
 - Missing files are treated as empty and created with a header.

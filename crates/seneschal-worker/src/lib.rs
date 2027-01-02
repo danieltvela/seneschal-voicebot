@@ -31,7 +31,7 @@ pub use engine::{DeepWorkerEngine, DeepWorkerParams, ThinkingMode, WorkerEvent};
 pub use present_content::{PRESENTATION_WORKER_GUIDANCE, PresentContentTool};
 pub use run_deep_task::RunDeepTaskTool;
 pub use task::{CancelResult, TaskOutcome, TaskState};
-pub use task_context::{TaskScope, current_task_scope, scope_task};
+pub use task_context::{TaskScope, current_task_scope, scope_task, scope_task_with_origin};
 pub use task_control::DeepTaskControlTool;
 
 /// Agent name under which the worker surfaces in session events / TUI rows.

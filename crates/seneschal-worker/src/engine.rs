@@ -471,17 +471,22 @@ impl DeepWorkerEngine {
                 };
                 let scope_label = task_label.clone();
                 let scope_id = spawned_task_id.clone();
-                crate::task_context::scope_task(scope_id, scope_label, async move {
-                    engine
-                        .run_task(
-                            spawned_task_id,
-                            task_prompt,
-                            task_label,
-                            announcement_prefix,
-                            cancel,
-                        )
-                        .await;
-                })
+                crate::task_context::scope_task_with_origin(
+                    scope_id,
+                    scope_label,
+                    Some(seneschal_common::action_policy::ContentOrigin::Buzz),
+                    async move {
+                        engine
+                            .run_task(
+                                spawned_task_id,
+                                task_prompt,
+                                task_label,
+                                announcement_prefix,
+                                cancel,
+                            )
+                            .await;
+                    },
+                )
                 .await;
             });
         } else {
