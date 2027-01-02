@@ -5,9 +5,22 @@ on:
   push:
     tags:
       - 'v[0-9]*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (must match manifest versions, e.g. v0.1.0-alpha.11)'
+        required: true
+        type: string
+      publish:
+        description: 'Publish the release and update the preview feed (false = draft verification only)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 # Serialize releases so updater manifests and the preview feed are not raced.
 concurrency:
@@ -17,6 +30,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   # ── Blocking QA gate ──────────────────────────────────────────────────────
@@ -39,7 +53,7 @@ jobs:
           node-version: lts/*
 
       - name: Check manifest versions against tag
-        run: node scripts/check-release-version.mjs "${{ github.ref_name }}"
+        run: node scripts/check-release-version.mjs "${{ env.RELEASE_TAG }}"
 
   # ── Voice quality regression budgets ──────────────────────────────────────
   voice-quality:
@@ -76,6 +90,28 @@ jobs:
           path: target/voice-quality/
           if-no-files-found: error
 
+  # ── SBOM ───────────────────────────────────────────────────────────────────
+  sbom:
+    name: SBOM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: seneschal-${{ env.RELEASE_TAG }}.spdx.json
+          upload-artifact: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: seneschal-${{ env.RELEASE_TAG }}.spdx.json
+          if-no-files-found: error
+          retention-days: 5
+
   # ── Draft release ─────────────────────────────────────────────────────────
   prepare-release:
     name: Prepare release
@@ -92,7 +128,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ env.RELEASE_TAG }}"
           if [[ "${TAG}" == *-* ]]; then
             PRERELEASE=true
           else
@@ -102,7 +138,7 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --draft=true
           else
-            ARGS=(--draft --title "Seneschal ${TAG}" --notes "Release ${TAG}.")
+            ARGS=(--draft --title "Seneschal ${TAG}" --notes "Release ${TAG}." --target "${GITHUB_SHA}")
             if [[ "${PRERELEASE}" = "true" ]]; then
               ARGS+=(--prerelease)
             fi
@@ -300,8 +336,8 @@ jobs:
         with:
           projectPath: desktop
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
-          tagName: ${{ github.ref_name }}
-          releaseName: Seneschal ${{ github.ref_name }}
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseName: Seneschal ${{ env.RELEASE_TAG }}
           releaseDraft: true
           prerelease: ${{ needs.prepare-release.outputs.prerelease == 'true' }}
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
@@ -316,7 +352,7 @@ jobs:
   # ── Publish and updater feeds ─────────────────────────────────────────────
   release:
     name: GitHub Release
-    needs: [qa, prepare-release, build-cli-macos, build-cli-linux, build-desktop, voice-quality]
+    needs: [qa, sbom, prepare-release, build-cli-macos, build-cli-linux, build-desktop, voice-quality]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -332,21 +368,28 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Download SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: artifacts
+
       - name: Upload CLI artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ env.RELEASE_TAG }}"
           gh release upload "${TAG}" \
             artifacts/seneschal-*.tar.gz \
             artifacts/seneschal-*.tar.gz.sha256 \
+            artifacts/*.spdx.json \
             install.sh --clobber
 
       - name: Verify desktop release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ env.RELEASE_TAG }}"
           REQUIRED=(
             '*.dmg'
             '*.deb'
@@ -371,9 +414,14 @@ jobs:
             --verify-artifacts release-assets \
             --pubkey-config desktop/src-tauri/tauri.conf.json
 
+      - name: Attest release artifact provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
       - name: Build release notes
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ env.RELEASE_TAG }}"
           {
             echo "## Desktop app"
             echo ""
@@ -396,10 +444,11 @@ jobs:
           } > release-notes.md
 
       - name: Publish release
+        if: github.event_name == 'push' || inputs.publish == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ env.RELEASE_TAG }}"
           PRERELEASE="${{ needs.prepare-release.outputs.prerelease }}"
           ARGS=(--draft=false --title "Seneschal ${TAG}" --notes-file release-notes.md)
           if [[ "${PRERELEASE}" = "true" ]]; then
@@ -410,6 +459,7 @@ jobs:
           gh release edit "${TAG}" "${ARGS[@]}"
 
       - name: Update preview updater feed
+        if: github.event_name == 'push' || inputs.publish == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -424,3 +474,51 @@ jobs:
               --notes "Technical release carrying the latest desktop updater manifest for alpha, beta and rc builds." \
               --prerelease
           fi
+
+  # ── Clean target verification ─────────────────────────────────────────────
+  verify-linux:
+    name: Verify Linux clean install · ${{ matrix.os }}
+    needs: [release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}"             --dir release-assets --clobber
+
+      - name: Install and start release packages on clean target
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ca-certificates
+          bash scripts/verify-release-assets-linux.sh "$PWD/release-assets"
+
+  verify-macos:
+    name: Verify macOS clean install · ${{ matrix.runner }}
+    needs: [release]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}"             --dir release-assets --clobber
+
+      - name: Install and start release packages on clean target
+        run: bash scripts/verify-release-assets-macos.sh "$PWD/release-assets"
