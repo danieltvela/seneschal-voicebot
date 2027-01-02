@@ -435,6 +435,7 @@ pub async fn consolidation_task(
             transcript_tx
                 .send(PipelineFrame::SystemNotification {
                     text: i18n::get_notification("reorganize_memory", &language).to_string(),
+                    delivery_id: None,
                 })
                 .await
                 .ok();
@@ -495,6 +496,7 @@ pub async fn consolidation_task(
                     text: i18n::get_notification("memory_reorganized", &language)
                         .replace("{now}", &now)
                         .to_string(),
+                    delivery_id: None,
                 })
                 .await
                 .ok();

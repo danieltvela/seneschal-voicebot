@@ -184,3 +184,36 @@ cargo run --bin test_stt_plus --release
 - Real-LLM / real-audio integration: `#[ignore]` + check env at top of fn. Add to `test-llm` / `test-stt` filter patterns.
 - Real Phonon checkpoints: `make test-phonon` runs `cargo test -p seneschal-core --features phonon --test phonon_live -- --ignored`; default `models/...` paths resolve from the workspace root (not the crate cwd), and it skips cleanly only when the checkpoint is truly absent. An explicit `PHONON_TEST_MODEL_DIR_ES`/`PHONON_TEST_MODEL_DIR_MULTILINGUAL`/`PHONON_TEST_VOICE_CATALOG` that does not exist fails the run instead of skipping.
 - Zero-coverage modules: **add unit tests**, do not ignore them.
+## Delegation recovery (issue #8)
+
+Deterministic layers (no models, services, credentials or audio hardware):
+
+- `seneschal-common/src/db/delegations.rs`: tempfile SQLite round-trip,
+  idempotent start, first-result-wins completion, atomic `pending -> in_flight`
+  claim, downstream acknowledgement, unacknowledged `in_flight` recovery,
+  claim release after a failed handoff, current-owner skip, cancellation vs
+  late completion, one-shot terminal-event claims separate from Cancelled
+  state, nested `not_required` delivery and list previews.
+- `seneschal-extras/src/delegation_recovery.rs`: scripted `RecoveryBackend`
+  fakes cover pending-result scheduling, lost in-process work, ACP reattach
+  (ledger stays `recovering`), `session/load`-only rejection, `-32002` →
+  failed, cancellation, handshake timeout, recovered-failure projection and
+  ambiguous sibling prompts. Recovered ACP ownership tests cover receiver
+  acquisition before prompt send and status/cancel visibility. Fakes assert zero objective replay/prompt calls.
+  A real scripted ACP process (`/bin/sh` JSON-RPC peer) exercises the
+  production `recover_acp_delegation` path: `session/resume`, a permission
+  request answered through the proactive channel, delayed completion, ledger
+  persistence and the normal `ProactiveEvent::AgentResult` handoff.
+- `seneschal-agents`: pre-warm refuses busy/needs-input sessions (no warm-up
+  traffic may enter a recovered prompt collector).
+- `seneschal-worker`: Running persisted before spawn, pending delivery before
+  `AgentResult`, duplicate finish suppressed, cancellation persisted before
+  the token.
+- `seneschal-core`: announcement queue dedupe and durable survival across
+  `interrupt()`; delivery acknowledgement only after the assistant message is
+  durably committed (released on cancellation/failure);
+  `bg_*` delegation acknowledgements are not terminal results.
+- `src/e2e_tests.rs::e2e_delegated_result_recovery_delivers_once`: a completed
+  result survives a simulated restart, an interrupted claim is recovered and
+  delivered once, a failed handoff is released and retried, and a delivered
+  tombstone suppresses later delivery.

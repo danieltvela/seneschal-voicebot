@@ -34,6 +34,73 @@ pub fn jsonrpc_notification(method: &str, params: Value) -> Value {
     })
 }
 
+/// Capabilities advertised by the ACP agent during `initialize`.
+///
+/// Recovery must not treat `session/load` (history restore) as proof that an
+/// in-flight prompt can be resumed. Only `sessionCapabilities.resume` allows
+/// the reattachment path (issue #8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpCapabilities {
+    pub session_resume: bool,
+    pub session_load: bool,
+}
+
+/// Parse `agentCapabilities` from an `initialize` response.
+pub fn parse_agent_capabilities(result: &Value) -> AcpCapabilities {
+    let session = result
+        .get("agentCapabilities")
+        .and_then(|v| v.get("sessionCapabilities"));
+    let resume = session
+        .and_then(|v| v.get("resume"))
+        .map(|v| !v.is_null() && v != &Value::Bool(false))
+        .unwrap_or(false);
+    let load = result
+        .get("agentCapabilities")
+        .and_then(|v| v.get("loadSession"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            session
+                .and_then(|v| v.get("load"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+    AcpCapabilities {
+        session_resume: resume,
+        session_load: load,
+    }
+}
+
+/// Error returned when `session/resume` cannot restore the external session.
+#[derive(Debug, Clone)]
+pub struct AcpResumeError {
+    pub unknown_session: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for AcpResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for AcpResumeError {}
+
+/// ACP uses JSON-RPC `-32002` for a session that no longer exists. Some
+/// agents use an equivalent textual message instead; both map to `Failed`.
+pub fn jsonrpc_error_means_unknown_session(error: &Value) -> bool {
+    if error.get("code").and_then(|c| c.as_i64()) == Some(-32002) {
+        return true;
+    }
+    let message = error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    message.contains("unknown session")
+        || message.contains("session not found")
+        || message.contains("no such session")
+}
+
 /// A parsed JSON-RPC 2.0 message received from the ACP process.
 #[derive(Debug, Clone)]
 pub enum JsonRpcMessage {
@@ -88,6 +155,9 @@ pub fn parse_jsonrpc(v: &Value) -> Option<JsonRpcMessage> {
 #[derive(Debug)]
 pub struct AcpWriter {
     pub session_id: Option<String>,
+    /// Capabilities retained from `initialize` so recovery can require
+    /// `sessionCapabilities.resume` before any reattachment.
+    pub capabilities: AcpCapabilities,
     stdin: ChildStdin,
     #[allow(dead_code)]
     child: std::mem::ManuallyDrop<Child>,
@@ -116,6 +186,7 @@ impl AcpWriter {
         let mut man = std::mem::ManuallyDrop::new(child);
         Self {
             session_id: None,
+            capabilities: AcpCapabilities::default(),
             stdin: man.stdin.take().expect("no stdin"),
             child: man,
             next_id: 0,
@@ -197,6 +268,7 @@ impl AcpWriter {
         Ok((
             Self {
                 session_id: None,
+                capabilities: AcpCapabilities::default(),
                 stdin,
                 child: std::mem::ManuallyDrop::new(child),
                 next_id: 0,
@@ -221,8 +293,27 @@ impl AcpWriter {
 
     /// Send a JSON-RPC request and return the assigned request id.
     pub async fn send_request(&mut self, method: &str, params: Value) -> anyhow::Result<u64> {
+        let id = self.reserve_request_id();
+        self.send_request_with_id(id, method, params).await?;
+        Ok(id)
+    }
+
+    /// Reserve the next JSON-RPC request id without writing anything. Callers
+    /// that must persist the id before dispatch (issue #8 ACP recovery) use
+    /// this together with [`Self::send_request_with_id`].
+    pub fn reserve_request_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// Send a request with a previously reserved id.
+    pub async fn send_request_with_id(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<u64> {
         let msg = jsonrpc_request(id, method, params);
         let json_str = serde_json::to_string(&msg).unwrap_or_default();
         debug!(target: "acp", "→ {}", json_str);
@@ -248,13 +339,12 @@ impl AcpWriter {
         Ok(())
     }
 
-    /// Perform the full ACP initialize + session/new handshake.
-    /// Blocks until both responses arrive on `rx`.
-    pub async fn initialize(
+    /// Perform only the ACP `initialize` handshake and retain agent
+    /// capabilities. Recovery uses this to avoid creating a fresh session.
+    pub async fn initialize_only(
         &mut self,
         rx: &mut mpsc::Receiver<JsonRpcMessage>,
-        cwd: &str,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<AcpCapabilities> {
         let init_id = self
             .send_request(
                 "initialize",
@@ -268,18 +358,33 @@ impl AcpWriter {
 
         loop {
             match rx.recv().await {
-                Some(JsonRpcMessage::Response { id, error, .. }) if id == init_id => {
+                Some(JsonRpcMessage::Response { id, result, error }) if id == init_id => {
                     if let Some(err) = error {
                         anyhow::bail!("ACP initialize error: {}", err);
                     }
-                    debug!(target: "acp", "initialize response received");
-                    break;
+                    let capabilities = parse_agent_capabilities(&result.unwrap_or_default());
+                    self.capabilities = capabilities;
+                    debug!(
+                        target: "acp",
+                        resume = capabilities.session_resume,
+                        load = capabilities.session_load,
+                        "initialize response received"
+                    );
+                    return Ok(capabilities);
                 }
                 Some(other) => debug!(target: "acp", "init: ignoring {:?}", other),
                 None => anyhow::bail!("ACP process closed before initialize response"),
             }
         }
+    }
 
+    /// Create a new session after `initialize_only` (or `initialize`).
+    /// Never called during recovery.
+    pub async fn create_session(
+        &mut self,
+        rx: &mut mpsc::Receiver<JsonRpcMessage>,
+        cwd: &str,
+    ) -> anyhow::Result<String> {
         let session_id = self
             .send_request(
                 "session/new",
@@ -313,7 +418,18 @@ impl AcpWriter {
         };
 
         self.session_id = Some(sid.clone());
+        Ok(sid)
+    }
 
+    /// Perform the full ACP initialize + session/new handshake.
+    /// Blocks until both responses arrive on `rx`.
+    pub async fn initialize(
+        &mut self,
+        rx: &mut mpsc::Receiver<JsonRpcMessage>,
+        cwd: &str,
+    ) -> anyhow::Result<String> {
+        self.initialize_only(rx).await?;
+        let sid = self.create_session(rx, cwd).await?;
         info!(target: "acp", "ACP initialized, sessionId={}", sid);
         Ok(sid)
     }
@@ -321,6 +437,24 @@ impl AcpWriter {
     /// Send a session/prompt request and return the request id.
     pub async fn send_prompt(&mut self, session_id: &str, text: &str) -> anyhow::Result<u64> {
         self.send_request(
+            "session/prompt",
+            serde_json::json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": text}]
+            }),
+        )
+        .await
+    }
+
+    /// Send a prompt using a previously reserved request id.
+    pub async fn send_prompt_with_id(
+        &mut self,
+        request_id: u64,
+        session_id: &str,
+        text: &str,
+    ) -> anyhow::Result<u64> {
+        self.send_request_with_id(
+            request_id,
             "session/prompt",
             serde_json::json!({
                 "sessionId": session_id,
@@ -455,5 +589,76 @@ impl Drop for AcpWriter {
                 let _ = libc::kill(pid, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn parses_present_resume_capability() {
+        let result = serde_json::json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "resume": {} }
+            }
+        });
+        let caps = parse_agent_capabilities(&result);
+        assert!(caps.session_resume);
+        assert!(caps.session_load);
+    }
+
+    #[test]
+    fn absent_resume_capability_is_not_inferred_from_load() {
+        let result = serde_json::json!({
+            "agentCapabilities": { "loadSession": true }
+        });
+        let caps = parse_agent_capabilities(&result);
+        assert!(!caps.session_resume, "session/load must not imply resume");
+        assert!(caps.session_load);
+    }
+
+    #[test]
+    fn resume_false_is_unsupported() {
+        let result = serde_json::json!({
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": false }
+            }
+        });
+        assert!(!parse_agent_capabilities(&result).session_resume);
+    }
+
+    #[test]
+    fn missing_capabilities_default_to_no_recovery() {
+        let caps = parse_agent_capabilities(&serde_json::json!({}));
+        assert!(!caps.session_resume);
+        assert!(!caps.session_load);
+    }
+
+    #[test]
+    fn unknown_session_errors_are_recognized() {
+        assert!(jsonrpc_error_means_unknown_session(&serde_json::json!({
+            "code": -32002,
+            "message": "Session not found"
+        })));
+        assert!(jsonrpc_error_means_unknown_session(&serde_json::json!({
+            "code": -1,
+            "message": "Unknown session: abc"
+        })));
+        assert!(!jsonrpc_error_means_unknown_session(&serde_json::json!({
+            "code": -32601,
+            "message": "Method not found"
+        })));
+    }
+
+    #[tokio::test]
+    async fn prompt_request_ids_are_reserved_before_the_prompt_is_written() {
+        let mut writer = AcpWriter::dummy();
+        assert_eq!(writer.reserve_request_id(), 0);
+        assert_eq!(writer.reserve_request_id(), 1);
+        // The reserved id can be persisted before `send_prompt_with_id`.
+        assert_eq!(writer.next_id, 2);
     }
 }

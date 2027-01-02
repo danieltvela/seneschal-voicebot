@@ -17,6 +17,9 @@ El modelo de voz solo ve herramientas ligeras y de respuesta rápida:
 - `seneschal_help`: guía de usuario y estado real de capacidades.
 - `run_deep_task` y `deep_task_control`: puerta y control del concierge,
   cuando `DEEP_WORKER_ENABLED=1`.
+- `list_tasks`: estado durable de las tareas delegadas (en curso, recuperando,
+  completada pendiente de anuncio, entregada, interrumpida, fallida o
+  cancelada), incluidas las que sobreviven a un reinicio.
 
 La disponibilidad real depende de la compilación y la configuración; la acción
 `capabilities` de `seneschal_help` la muestra.
@@ -48,6 +51,15 @@ Para consultar o cancelar:
 - `deep_task_control` con `action=status`.
 - `deep_task_control` con `action=cancel` y un `task_id` concreto.
 - `task_id="all"` cancela todo de forma explícita.
+- `list_tasks` muestra el estado durable de todas las delegaciones, también
+  después de reiniciar.
+
+Las tareas delegadas se registran antes de empezar y su resultado se guarda
+antes de anunciarlo. Si Seneschal se reinicia, un resultado ya completado se
+anuncia una sola vez; una tarea en proceso que no se puede reanudar se marca
+como interrumpida (resultado desconocido) y no se reintenta automáticamente.
+Las sesiones ACP recuperables pueden reconectarse a la petición original sin
+reenviar el objetivo.
 
 ## Especialistas externos
 

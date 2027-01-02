@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::frames::{DispatchOrigin, PipelineFrame, PlaybackFeedback};
 use super::fsm::PipelineState;
@@ -182,6 +182,18 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
     }
 }
 
+/// Background tools that represent a *delegation*: their immediate placeholder
+/// is an acknowledgement, not the delegated task's terminal result. The
+/// durable ledger records the real outcome later (issue #8).
+pub fn is_delegated_background_tool(name: &str) -> bool {
+    if name == "run_deep_task" {
+        return true;
+    }
+    // Generic shell background execution is not a delegation: its immediate
+    // result is terminal and must stay tracked.
+    name.starts_with("run_") && name != "run_shell"
+}
+
 /// Stable Control wire origin for a finalized user utterance (issue #41).
 fn transcript_source(is_text_input: bool) -> Option<String> {
     Some(if is_text_input { "text" } else { "voice" }.to_string())
@@ -248,7 +260,7 @@ async fn commit_turn_history(
     spoken: Vec<String>,
     exchanges: Vec<serde_json::Value>,
     pending_user_original: Option<&str>,
-) {
+) -> bool {
     let assistant = spoken.join(" ");
     let reconcile = {
         let mut s = session.lock().unwrap();
@@ -275,10 +287,12 @@ async fn commit_turn_history(
     {
         warn!(target: "db", "Failed to save tool exchanges: {}", e);
     }
-    if !assistant.is_empty()
-        && let Err(e) = db.save_message(session_id, "Assistant", &assistant).await
-    {
-        warn!(target: "db", "Failed to save assistant message: {}", e);
+    let mut assistant_saved = false;
+    if !assistant.is_empty() {
+        match db.save_message(session_id, "Assistant", &assistant).await {
+            Ok(()) => assistant_saved = true,
+            Err(e) => warn!(target: "db", "Failed to save assistant message: {}", e),
+        }
     }
     if let Some((original, new_text)) = reconcile
         && let Err(e) = db
@@ -286,6 +300,40 @@ async fn commit_turn_history(
             .await
     {
         warn!(target: "db", "Failed to reconcile user message on commit: {}", e);
+    }
+    assistant_saved
+}
+
+/// Settle a durable delegation delivery after the turn reaches a final state.
+/// Acknowledge only after the assistant message was durably committed; release
+/// the in-flight claim on cancellation/failure so a later safe window retries.
+async fn settle_delivery(db: &Database, delivery_id: Option<&str>, committed: bool) {
+    let Some(id) = delivery_id else {
+        return;
+    };
+    if committed {
+        match db.ack_delivery(id).await {
+            Ok(true) => {
+                debug!(target: "delegation", "delivery {id} acknowledged after assistant commit")
+            }
+            Ok(false) => info!(
+                target: "delegation",
+                "delivery {id} was already acknowledged; duplicate frame"
+            ),
+            Err(e) => warn!(target: "delegation", "failed to acknowledge delivery {id}: {e}"),
+        }
+    } else {
+        match db.release_delivery(id).await {
+            Ok(true) => info!(
+                target: "delegation",
+                "delivery {id} released after cancelled/failed/uncommitted turn"
+            ),
+            Ok(false) => debug!(
+                target: "delegation",
+                "delivery {id} was not in flight; nothing to release"
+            ),
+            Err(e) => warn!(target: "delegation", "failed to release delivery {id}: {e}"),
+        }
     }
 }
 
@@ -350,28 +398,50 @@ pub async fn llm_task(
 
         // Decode the incoming frame into
         // (text, tool_continuation, is_text_input, is_system_notification,
-        //  frame_turn_id, origin). A controller-owned transcript carries a
-        // nonzero turn id that the actor reuses; text/system frames let the
-        // actor mint its own id.
-        let (text, tool_continuation, is_text_input, is_system_notification, frame_turn_id, origin) =
-            match frame {
-                PipelineFrame::TranscriptReady {
-                    utterance_id,
-                    text,
-                    origin,
-                } => (text, false, false, false, utterance_id, origin),
-                PipelineFrame::TextInput { text } => {
-                    (text, false, true, false, 0, DispatchOrigin::Legacy)
-                }
-                PipelineFrame::SystemNotification { text } => {
-                    (text, false, false, true, 0, DispatchOrigin::Legacy)
-                }
-                PipelineFrame::AgentResult {
-                    tool_call_id: Some(_),
-                    ..
-                } => (String::new(), true, false, false, 0, DispatchOrigin::Legacy),
-                _ => continue, // unexpected frame type — wait for next
-            };
+        //  frame_turn_id, origin, delivery_id). A controller-owned transcript
+        // carries a nonzero turn id that the actor reuses; text/system frames
+        // let the actor mint its own id. `delivery_id` is the durable ledger
+        // key carried by a recovered delegation result (issue #8).
+        let (
+            text,
+            tool_continuation,
+            is_text_input,
+            is_system_notification,
+            frame_turn_id,
+            origin,
+            delivery_id,
+        ) = match frame {
+            PipelineFrame::TranscriptReady {
+                utterance_id,
+                text,
+                origin,
+            } => (text, false, false, false, utterance_id, origin, None),
+            PipelineFrame::TextInput { text } => {
+                (text, false, true, false, 0, DispatchOrigin::Legacy, None)
+            }
+            PipelineFrame::SystemNotification { text, delivery_id } => (
+                text,
+                false,
+                false,
+                true,
+                0,
+                DispatchOrigin::Legacy,
+                delivery_id,
+            ),
+            PipelineFrame::AgentResult {
+                tool_call_id: Some(_),
+                ..
+            } => (
+                String::new(),
+                true,
+                false,
+                false,
+                0,
+                DispatchOrigin::Legacy,
+                None,
+            ),
+            _ => continue, // unexpected frame type — wait for next
+        };
 
         // Wait for consolidation to finish before starting a new turn.
         loop {
@@ -454,6 +524,8 @@ pub async fn llm_task(
                 s.add_internal_notification(&text);
             }
             turn_commit_counter.fetch_add(1, Ordering::SeqCst);
+            // The delivery is acknowledged only after this turn's assistant
+            // response is durably committed below (issue #8 review).
         } else if !tool_continuation {
             // Agent-owned logical turns carry text already merged by the turn
             // assembler. They must never be appended to a cancelled pending
@@ -507,6 +579,7 @@ pub async fn llm_task(
                 "[pipe={}] Cancelled before start — user message kept in session",
                 pipeline_id
             );
+            settle_delivery(&db, delivery_id.as_deref(), false).await;
             continue;
         }
 
@@ -523,6 +596,7 @@ pub async fn llm_task(
         let mut ui_closed = false;
         let mut committed = false;
         let mut cancelled = false;
+        let mut turn_failed = false;
         let mut first_token_logged = false;
 
         // Phase 2 private speculation: a completed shadow answer with an exact
@@ -553,6 +627,7 @@ pub async fn llm_task(
                     "[pipe={}] Speculative answer dropped — turn cancelled before promotion",
                     pipeline_id
                 );
+                settle_delivery(&db, delivery_id.as_deref(), false).await;
                 continue;
             }
             info!(
@@ -663,6 +738,7 @@ pub async fn llm_task(
                     let (token_rx, stream_handle) = match stream_result {
                         Ok(stream) => stream,
                         Err(error) => {
+                            turn_failed = true;
                             error!(target: "llm", "LLM error: {}", error);
                             if let Some(ref tx) = tui_tx {
                                 tx.send(TuiEvent::Error(format!("LLM error: {error}"))).ok();
@@ -939,7 +1015,10 @@ pub async fn llm_task(
                                     || placeholder.starts_with("Unknown tool:")
                                 {
                                     tracker.fail(&tc_id, placeholder.clone());
-                                } else {
+                                } else if !is_delegated_background_tool(&name) {
+                                    // The immediate placeholder of a delegated
+                                    // task is only an acknowledgement; its real
+                                    // terminal result arrives through the ledger.
                                     tracker.complete(&tc_id, placeholder.clone());
                                 }
                                 proactive_tx
@@ -1168,8 +1247,9 @@ pub async fn llm_task(
             pipeline_id,
         )
         .await;
+        let mut assistant_committed = false;
         if !spoken.is_empty() || !history_exchanges.is_empty() {
-            commit_turn_history(
+            assistant_committed = commit_turn_history(
                 &db,
                 session_id,
                 &llm_session,
@@ -1179,6 +1259,12 @@ pub async fn llm_task(
             )
             .await;
         }
+        settle_delivery(
+            &db,
+            delivery_id.as_deref(),
+            assistant_committed && !cancelled && !turn_failed,
+        )
+        .await;
         if !committed && cancelled {
             info!(
                 target: "pipeline",
@@ -1272,6 +1358,15 @@ mod tests {
     fn transcript_source_distinguishes_text_and_voice() {
         assert_eq!(transcript_source(true), Some("text".to_string()));
         assert_eq!(transcript_source(false), Some("voice".to_string()));
+    }
+
+    #[test]
+    fn delegated_ack_is_not_the_terminal_result() {
+        assert!(is_delegated_background_tool("run_deep_task"));
+        assert!(is_delegated_background_tool("run_hermes"));
+        assert!(!is_delegated_background_tool("run_shell"));
+        assert!(!is_delegated_background_tool("web_search"));
+        assert!(!is_delegated_background_tool("current_time"));
     }
 
     /// Streams one token per request, enough for a full `Transcript` →
@@ -1479,5 +1574,361 @@ mod tests {
         // One over: keep `n` chars + ellipsis (total n+1).
         assert_eq!(truncate_chars("áéíó", 3), "áéí…");
         assert_eq!(truncate_chars("áéíó", 3).chars().count(), 4);
+    }
+
+    struct ErrorLlm;
+
+    #[async_trait]
+    impl LlmProvider for ErrorLlm {
+        fn provider_name(&self) -> &'static str {
+            "error-test"
+        }
+
+        async fn stream(
+            &self,
+            _messages: &[serde_json::Value],
+            _tools: &[serde_json::Value],
+            _options: RequestOptions,
+        ) -> anyhow::Result<(mpsc::Receiver<StreamToken>, tokio::task::JoinHandle<()>)> {
+            anyhow::bail!("simulated LLM failure")
+        }
+
+        async fn complete(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn complete_short(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn complete_multimodal(
+            &self,
+            _image_data_url: &str,
+            _text_prompt: &str,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    struct HangingLlm;
+
+    #[async_trait]
+    impl LlmProvider for HangingLlm {
+        fn provider_name(&self) -> &'static str {
+            "hanging-test"
+        }
+
+        async fn stream(
+            &self,
+            _messages: &[serde_json::Value],
+            _tools: &[serde_json::Value],
+            _options: RequestOptions,
+        ) -> anyhow::Result<(mpsc::Receiver<StreamToken>, tokio::task::JoinHandle<()>)> {
+            let (tx, rx) = mpsc::channel(1);
+            let handle = tokio::spawn(async move {
+                let _keep = tx;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+            Ok((rx, handle))
+        }
+
+        async fn complete(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn complete_short(&self, _messages: &[Message]) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn complete_multimodal(
+            &self,
+            _image_data_url: &str,
+            _text_prompt: &str,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    async fn claimed_delegation(db: &Database, id: &str) -> uuid::Uuid {
+        let session_id = db.get_or_create_session().await.unwrap();
+        let ctx = seneschal_common::db::DelegationContext::new(db.clone(), "chat", "/work");
+        let new = seneschal_common::db::delegations::NewDelegation::voice(
+            id,
+            "deep_worker",
+            seneschal_common::db::DelegationKind::DeepWorker,
+            &ctx,
+            "objetivo",
+        );
+        db.start_delegation(&new).await.unwrap();
+        assert!(
+            db.complete_delegation(id, "resultado durable")
+                .await
+                .unwrap()
+        );
+        assert!(db.claim_delivery(id).await.unwrap());
+        session_id
+    }
+
+    async fn wait_delivery_status(
+        db: &Database,
+        id: &str,
+        wanted: seneschal_common::db::DeliveryStatus,
+    ) -> seneschal_common::db::DelegationRecord {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let row = db.get_delegation(id).await.unwrap().unwrap();
+            if row.delivery_status == wanted {
+                return row;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "delivery status stuck at {:?}, wanted {:?}",
+                    row.delivery_status, wanted
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Issue #8 review: a system-notification delivery is acknowledged only
+    /// after the assistant announcement is durably persisted.
+    #[tokio::test]
+    async fn delivery_ack_happens_only_after_assistant_commit() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let db = Database::new(db_dir.path().join("delivery.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let session_id = claimed_delegation(&db, "delivery-commit").await;
+
+        let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let state_tx = Arc::new(state_tx);
+        let (sentences_tx, _sentences_rx) = mpsc::channel(16);
+        let (llm_tx, _llm_rx) = mpsc::channel(16);
+        let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let (playback_tx, playback_rx) = mpsc::unbounded_channel();
+        let control = ControlBroadcast::new(64);
+        let mut control_rx = control.subscribe();
+        let events = Arc::new(PipelineEvents::new());
+        let events_obs = Arc::clone(&events);
+        let filler = Arc::new(FillerController::new(Arc::new(AudioOutput::null()), 16_000));
+
+        let task = tokio::spawn(llm_task(
+            Arc::clone(&events),
+            Arc::clone(&state_tx),
+            state_rx,
+            sentences_tx,
+            llm_tx,
+            transcript_rx,
+            playback_rx,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::Mutex::new(LlmSession::new("test"))),
+            Arc::new(SingleTokenLlm),
+            db.clone(),
+            session_id,
+            Arc::new(std::sync::Mutex::new(ToolRegistry::new())),
+            Arc::new(AtomicU64::new(0)),
+            mpsc::channel(8).0,
+            filler,
+            0.0,
+            false,
+            None,
+            Some(control),
+        ));
+
+        transcript_tx
+            .send(PipelineFrame::SystemNotification {
+                text: "resultado de la tarea".to_string(),
+                delivery_id: Some("delivery-commit".to_string()),
+            })
+            .await
+            .unwrap();
+        events_obs.llm_post_finished.notified().await;
+
+        // Before any playback settlement the assistant row is not committed
+        // and the delivery must still be in flight.
+        let row = db.get_delegation("delivery-commit").await.unwrap().unwrap();
+        assert_eq!(
+            row.delivery_status,
+            seneschal_common::db::DeliveryStatus::InFlight
+        );
+
+        let utterance_id = loop {
+            match control_rx.try_recv() {
+                Ok(ControlEvent::LlmToken { utterance_id, .. }) => break utterance_id,
+                Ok(_) => continue,
+                Err(_) => {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        playback_tx
+            .send(PlaybackFeedback::SentencePlayed {
+                utterance_id,
+                sentence: "respuesta".to_string(),
+            })
+            .unwrap();
+        playback_tx
+            .send(PlaybackFeedback::TurnSettled { utterance_id })
+            .unwrap();
+
+        let row = wait_delivery_status(
+            &db,
+            "delivery-commit",
+            seneschal_common::db::DeliveryStatus::Delivered,
+        )
+        .await;
+        assert_eq!(
+            row.status,
+            seneschal_common::db::DelegationStatus::Delivered
+        );
+        let (_, messages) = db.get_session_context(session_id, 10).await.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|(role, content)| role == "Assistant" && content == "respuesta"),
+            "assistant message must be durably committed before ack: {messages:?}"
+        );
+        task.abort();
+    }
+
+    /// Issue #8 review: cancellation before commit releases the in-flight
+    /// delivery so it can be retried later instead of being lost.
+    #[tokio::test]
+    async fn cancelled_delivery_turn_releases_inflight_claim() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let db = Database::new(db_dir.path().join("delivery-cancel.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let session_id = claimed_delegation(&db, "delivery-cancel").await;
+
+        let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let state_tx = Arc::new(state_tx);
+        let mut state_obs = state_rx.clone();
+        let (sentences_tx, _sentences_rx) = mpsc::channel(16);
+        let (llm_tx, _llm_rx) = mpsc::channel(16);
+        let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let (playback_tx, playback_rx) = mpsc::unbounded_channel();
+        drop(playback_tx);
+        let events = Arc::new(PipelineEvents::new());
+        let events_obs = Arc::clone(&events);
+        let filler = Arc::new(FillerController::new(Arc::new(AudioOutput::null()), 16_000));
+
+        let task = tokio::spawn(llm_task(
+            Arc::clone(&events),
+            Arc::clone(&state_tx),
+            state_rx,
+            sentences_tx,
+            llm_tx,
+            transcript_rx,
+            playback_rx,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::Mutex::new(LlmSession::new("test"))),
+            Arc::new(HangingLlm),
+            db.clone(),
+            session_id,
+            Arc::new(std::sync::Mutex::new(ToolRegistry::new())),
+            Arc::new(AtomicU64::new(0)),
+            mpsc::channel(8).0,
+            filler,
+            0.0,
+            false,
+            None,
+            None,
+        ));
+
+        transcript_tx
+            .send(PipelineFrame::SystemNotification {
+                text: "resultado de la tarea".to_string(),
+                delivery_id: Some("delivery-cancel".to_string()),
+            })
+            .await
+            .unwrap();
+        let utterance_id = loop {
+            state_obs.changed().await.unwrap();
+            if let PipelineState::Thinking { utterance_id } = &*state_obs.borrow() {
+                break *utterance_id;
+            }
+        };
+        events_obs.barge_in_tx.send(utterance_id).unwrap();
+
+        wait_delivery_status(
+            &db,
+            "delivery-cancel",
+            seneschal_common::db::DeliveryStatus::Pending,
+        )
+        .await;
+        let (_, messages) = db.get_session_context(session_id, 10).await.unwrap();
+        assert!(
+            !messages.iter().any(|(role, _)| role == "Assistant"),
+            "cancelled notification must not commit an assistant row: {messages:?}"
+        );
+        task.abort();
+    }
+
+    /// Issue #8 review: an LLM failure before commit releases the in-flight
+    /// delivery rather than marking it delivered.
+    #[tokio::test]
+    async fn failed_delivery_turn_releases_inflight_claim() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let db = Database::new(db_dir.path().join("delivery-fail.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let session_id = claimed_delegation(&db, "delivery-fail").await;
+
+        let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let state_tx = Arc::new(state_tx);
+        let (sentences_tx, _sentences_rx) = mpsc::channel(16);
+        let (llm_tx, _llm_rx) = mpsc::channel(16);
+        let (transcript_tx, transcript_rx) = mpsc::channel(16);
+        let (playback_tx, playback_rx) = mpsc::unbounded_channel();
+        drop(playback_tx);
+        let events = Arc::new(PipelineEvents::new());
+        let events_obs = Arc::clone(&events);
+        let filler = Arc::new(FillerController::new(Arc::new(AudioOutput::null()), 16_000));
+
+        let task = tokio::spawn(llm_task(
+            Arc::clone(&events),
+            Arc::clone(&state_tx),
+            state_rx,
+            sentences_tx,
+            llm_tx,
+            transcript_rx,
+            playback_rx,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::Mutex::new(LlmSession::new("test"))),
+            Arc::new(ErrorLlm),
+            db.clone(),
+            session_id,
+            Arc::new(std::sync::Mutex::new(ToolRegistry::new())),
+            Arc::new(AtomicU64::new(0)),
+            mpsc::channel(8).0,
+            filler,
+            0.0,
+            false,
+            None,
+            None,
+        ));
+
+        transcript_tx
+            .send(PipelineFrame::SystemNotification {
+                text: "resultado de la tarea".to_string(),
+                delivery_id: Some("delivery-fail".to_string()),
+            })
+            .await
+            .unwrap();
+        events_obs.llm_post_finished.notified().await;
+
+        wait_delivery_status(
+            &db,
+            "delivery-fail",
+            seneschal_common::db::DeliveryStatus::Pending,
+        )
+        .await;
+        let (_, messages) = db.get_session_context(session_id, 10).await.unwrap();
+        assert!(
+            !messages.iter().any(|(role, _)| role == "Assistant"),
+            "failed notification must not commit an assistant row: {messages:?}"
+        );
+        task.abort();
     }
 }

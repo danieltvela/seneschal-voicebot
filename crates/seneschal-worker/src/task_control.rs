@@ -79,8 +79,8 @@ impl Tool for DeepTaskControlTool {
         match action.as_str() {
             "status" => self.engine.status(task_id.as_deref()),
             "cancel" => match task_id.as_deref() {
-                Some("all") => self.engine.cancel_active(),
-                Some(id) => self.engine.cancel_task(id),
+                Some("all") => self.engine.cancel_active().await,
+                Some(id) => self.engine.cancel_task(id).await,
                 None => "Error: cancel requiere task_id concreto; usa \"all\" para \
                          cancelar todas las tareas activas de forma explícita."
                     .to_string(),
@@ -125,7 +125,7 @@ mod tests {
     async fn status_reports_active_task() {
         let engine = hanging_engine();
         let tool = DeepTaskControlTool::new(Arc::clone(&engine));
-        let id = engine.spawn_task("tarea larga".into());
+        let id = engine.spawn_task("tarea larga".into()).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         let status = tool.run(r#"{"action":"status"}"#).await;
         assert!(status.contains(&id), "{status}");
@@ -139,8 +139,8 @@ mod tests {
     async fn cancel_requires_specific_id_or_all() {
         let engine = hanging_engine();
         let tool = DeepTaskControlTool::new(Arc::clone(&engine));
-        let a = engine.spawn_task("a".into());
-        let b = engine.spawn_task("b".into());
+        let a = engine.spawn_task("a".into()).await;
+        let b = engine.spawn_task("b".into()).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let result = tool
@@ -163,19 +163,19 @@ mod tests {
     async fn cancel_without_id_is_refused() {
         let engine = hanging_engine();
         let tool = DeepTaskControlTool::new(Arc::clone(&engine));
-        let id = engine.spawn_task("tarea".into());
+        let id = engine.spawn_task("tarea".into()).await;
         let result = tool.run(r#"{"action":"cancel"}"#).await;
         assert!(result.contains("Error: cancel requiere"), "{result}");
         assert_eq!(engine.active_count(), 1);
-        engine.cancel_task(&id);
+        engine.cancel_task(&id).await;
     }
 
     #[tokio::test]
     async fn cancel_all_is_explicit() {
         let engine = hanging_engine();
         let tool = DeepTaskControlTool::new(Arc::clone(&engine));
-        engine.spawn_task("a".into());
-        engine.spawn_task("b".into());
+        engine.spawn_task("a".into()).await;
+        engine.spawn_task("b".into()).await;
         let result = tool.run(r#"{"action":"cancel","task_id":"all"}"#).await;
         assert!(result.contains("Canceladas 2"), "{result}");
     }

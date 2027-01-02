@@ -98,8 +98,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     topic!(
         "tools-and-specialists",
         "Herramientas y especialistas",
-        "Herramientas de voz, concierge, tareas profundas, especialistas externos y skills actuales.",
-        "herramienta tool especialista agente concierge deep worker run_deep_task run_agent opencode hermes pi skills",
+        "Herramientas de voz, concierge, tareas profundas, estado durable de tareas tras reinicio, especialistas externos y skills actuales.",
+        "herramienta tool especialista agente concierge deep worker run_deep_task list_tasks run_agent opencode hermes pi skills tarea delegada reinicio recuperar estado durable",
         "tools-and-specialists.md"
     ),
     topic!(

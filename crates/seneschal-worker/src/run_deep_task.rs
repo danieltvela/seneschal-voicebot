@@ -76,8 +76,12 @@ impl Tool for RunDeepTaskTool {
             return "Error: run_deep_task requiere una descripción de la tarea.".to_string();
         }
 
-        let task_id = self.engine.spawn_task(task);
-        format!("[Tarea delegada al conserje ({task_id}). El resultado llegará en breve.]")
+        match self.engine.spawn_task_checked(task).await {
+            Ok(task_id) => {
+                format!("[Tarea delegada al conserje ({task_id}). El resultado llegará en breve.]")
+            }
+            Err(e) => format!("Error: no se pudo registrar la tarea del conserje: {e}"),
+        }
     }
 }
 

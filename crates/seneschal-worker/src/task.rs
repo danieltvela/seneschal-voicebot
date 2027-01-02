@@ -161,6 +161,15 @@ impl TaskRegistry {
         cancel
     }
 
+    /// IDs of tasks that have not reached a terminal state.
+    pub fn active_task_ids(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|entry| !entry.value().state.is_terminal())
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
     /// Number of tasks that can still produce work.
     pub fn active_count(&self) -> usize {
         self.tasks
