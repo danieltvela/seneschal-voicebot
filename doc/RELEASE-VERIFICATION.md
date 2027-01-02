@@ -5,6 +5,33 @@ target hardware needed to verify Seneschal release packages and the updater on
 supported platforms. It is an operational runbook for the owner; it does not
 contain secrets.
 
+## 0. Current repository secret inventory (verified 2027-01-02)
+
+The following GitHub Actions secrets are already configured in
+`danieltvela/seneschal-voicebot` (names/timestamps only; values are never
+printed by `gh secret list`):
+
+| Secret | Updated |
+|---|---|
+| `APPLE_CERTIFICATE` | 2026-11-23 |
+| `APPLE_CERTIFICATE_PASSWORD` | 2026-11-23 |
+| `APPLE_ID` | 2026-11-23 |
+| `APPLE_PASSWORD` | 2026-11-23 |
+| `APPLE_SIGNING_IDENTITY` | 2026-11-23 |
+| `APPLE_TEAM_ID` | 2026-11-23 |
+| `KEYCHAIN_PASSWORD` | 2026-11-23 |
+| `TAURI_SIGNING_PRIVATE_KEY` | 2026-11-23 |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 2026-11-23 |
+
+These secrets were successfully used by the 2026-12-29 macOS release run:
+the certificate imported into the CI keychain and notarization finished with
+status **Accepted** (run 52554077923). Do **not** regenerate/rotate the Tauri
+key unless intentionally rotating the updater. The steps below remain useful
+for rotation/recovery, but creating these secrets is **not** an open blocker for
+#55. Secret inventory does not include APNs keys, App Store Connect API keys,
+iOS distribution provisioning profiles, or TestFlight tester/device data; #62
+still needs those (and physical devices/testers).
+
 ## 1. Accounts and access checklist
 
 | Requirement | Why | How to obtain/configure |

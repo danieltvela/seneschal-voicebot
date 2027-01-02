@@ -35,20 +35,20 @@ elif [[ "$(uname -s)" = "Darwin" ]]; then
         FEATURES="${FEATURES},eot-smart-turn"
     fi
 else
-    FEATURES="control,kokoro,phonon,openai-tts,eot-smart-turn"
-    # Phonon CPU kernels benefit from AVX2/FMA; match the ptts x86-64-v3
-    # baseline unless the caller supplied their own flags.
+    # Phonon is excluded from public/commercial artifacts (CC BY-NC 4.0).
+    FEATURES="control,kokoro,openai-tts,eot-smart-turn"
+    # Keep a generic x86_64 baseline for clean Ubuntu 22.04+/Debian 12 targets.
     if [[ -z "${RUSTFLAGS:-}" ]]; then
         # Setting RUSTFLAGS replaces .cargo/config.toml's flags; ggml needs
         # libgomp at link time through OpenMP.
-        export RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-fopenmp"
+        export RUSTFLAGS="-C link-arg=-fopenmp"
     fi
 fi
 
 mkdir -p "${BINARIES_DIR}"
 
-# espeak-rs-sys has a fixed internal path buffer. Keep Cargo's target directory
-# short in CI with CARGO_TARGET_DIR to avoid truncated phoneme source paths.
+# Keep Cargo's target directory short in CI with CARGO_TARGET_DIR; espeak-ng
+# data is staged below for the Kokoro phonemizer subprocess.
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 
 echo "Building Seneschal sidecar for ${TARGET_TRIPLE} (features: ${FEATURES})..."

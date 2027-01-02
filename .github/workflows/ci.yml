@@ -45,6 +45,9 @@ jobs:
       - name: License audit
         run: python3 scripts/check-licenses.py
 
+      - name: Updater signature verifier self-check
+        run: node scripts/test-verify-updater.mjs
+
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04
@@ -294,7 +297,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      RUSTFLAGS: "-C link-arg=-lgomp -C target-cpu=x86-64-v3"
+      RUSTFLAGS: "-C link-arg=-lgomp"
       CARGO_TARGET_DIR: /tmp/seneschal-target
     steps:
       - uses: actions/checkout@v4
