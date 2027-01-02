@@ -3826,7 +3826,10 @@ async fn async_main() -> Result<()> {
                                     .replace("{kind}", kind_label)
                                     .replace("{text}", &text);
                                     transcript_tx
-                                        .send(PipelineFrame::SystemNotification { text: notification })
+                                        .send(PipelineFrame::SystemNotification {
+                                            text: notification,
+                                            delivery_id: None,
+                                        })
                                         .await
                                         .ok();
                                 }
