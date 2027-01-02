@@ -5023,8 +5023,8 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("tts="))
             .expect("tts line");
-        let stt: Vec<&str> = stt.split(',').collect();
-        let tts: Vec<&str> = tts.split(',').collect();
+        let stt: Vec<&str> = stt.split(',').filter(|s| !s.is_empty()).collect();
+        let tts: Vec<&str> = tts.split(',').filter(|s| !s.is_empty()).collect();
         assert!(stt.contains(&"nemotron"));
         assert!(stt.contains(&"whisper"));
         assert_eq!(tts, seneschal_core::tts::TtsEngine::supported_providers());
