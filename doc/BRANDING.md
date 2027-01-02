@@ -128,3 +128,53 @@ distribution dependent on acquiring `seneschal.com`/`.ai`/`.dev`/`.app`; if a
 dedicated domain is needed later, prefer a project-qualified name (e.g.
 `seneschal-voicebot.*` / `seneschal.veladan.org` subpaths) or acquire/transfer
 only after legal sign-off. No domain purchase or transfer was performed here.
+
+## 6. Trademark classes and the exact human input needed
+
+The issue text refers to **classes 9 and 42** (not class 8). Trademark offices
+use the international **Nice Classification** of goods and services:
+
+| Class | Covers | Relevance to Seneschal |
+|---|---|---|
+| **8** | Hand tools, cutlery, implements | Not relevant to voice software/SaaS; a search here is generally unnecessary |
+| **9** | Computers, software recorded on media, downloadable software, audio/video devices, peripherals | Core class for the Seneschal desktop/CLI binary and downloadable app |
+| **42** | Software design and development, SaaS/PaaS, hosting, cloud services, technical consulting | Core class for hosted/API/SaaS Seneschal or managed support offerings |
+
+### What a human/attorney must do
+
+1. **Choose the commercial/legal entity and markets.** The applicant/owner
+   (individual vs company) and jurisdictions (at minimum US and EU, plus any
+   country where the paid product will be sold or hosted) determine the search
+   scope and filing cost.
+2. **Commission a professional clearance search** in the chosen registries
+   (e.g. USPTO, EUIPO, WIPO/UKIPO as applicable) for `SENESCHAL` and confusingly
+   similar marks in classes **9 and 42** (and any additional class actually used,
+   e.g. class 35/38 for marketplace/telecom if offered). Automated/public
+   web search is not a clearance opinion; it does not reliably reveal pending
+   applications, common-law rights, oppositions, or confusing similarity.
+3. **Get a registrability/conflict opinion.** An attorney should assess the
+   crowded results already documented in section 4 (including the SENESCHAL
+   filings in classes 9/42), advise on distinctiveness/descriptive risk, and
+   recommend whether to file, amend the goods/services description, license a
+   third-party mark, or rename before commercial launch.
+4. **Decide the filing strategy and budget.** If filing, the attorney drafts
+   the goods/services wording (class 9 downloadable software; class 42 SaaS and
+   software development), handles office actions/oppositions, and records
+   ownership. The project currently claims no registered trademark.
+5. **Sign off branding and licensing.** A human must approve the final product
+   name, logo/CC BY 4.0 icon strategy, the commercial license terms, and any
+   App Store/website metadata. The logo remains CC BY 4.0 and is not an
+   exclusive brand asset; a distinct commissioned icon may be needed.
+6. **Reserve and review App Store/TestFlight metadata** (bundle ID
+   `org.veladan.seneschal-ios-companion*`, privacy labels, microphone/local
+   network purpose strings) before any upload, and confirm whether to rename the
+   GitHub repository slug while preserving release/download redirects.
+7. **Approve the paid launch.** No paid launch/App Store sale should occur
+   before the clearance/opinion and legal/brand sign-off are recorded.
+
+**Why this cannot be closed by an AI agent:** trademark clearance and filing
+are legal acts with personal/entity liability, require a qualified attorney in
+each relevant jurisdiction, and depend on product/market/budget decisions only
+the owner can make. The AI can keep the public surfaces clean and implement the
+engineering side; it cannot provide legal clearance, sign as applicant, or
+approve commercial distribution on the owner's behalf.
