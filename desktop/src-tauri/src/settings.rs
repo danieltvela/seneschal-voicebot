@@ -15,31 +15,34 @@ fn client() -> reqwest::Client {
         .expect("failed to build settings HTTP client")
 }
 
-pub async fn get_config(base_url: &str) -> anyhow::Result<Value> {
-    let response = client()
-        .get(format!("{base_url}/control/config"))
+pub async fn get_config(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(client().get(format!("{base_url}/control/config")), token)
         .send()
         .await?
         .error_for_status()?;
     Ok(response.json().await?)
 }
 
-pub async fn validate_config(base_url: &str, patch: &Value) -> anyhow::Result<Value> {
-    let response = client()
-        .post(format!("{base_url}/control/config/validate"))
-        .json(patch)
-        .send()
-        .await?
-        .error_for_status()?;
+pub async fn validate_config(base_url: &str, token: &str, patch: &Value) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(
+        client().post(format!("{base_url}/control/config/validate")),
+        token,
+    )
+    .json(patch)
+    .send()
+    .await?
+    .error_for_status()?;
     Ok(response.json().await?)
 }
 
-pub async fn apply_config(base_url: &str, patch: &Value) -> anyhow::Result<Value> {
-    let response = client()
-        .post(format!("{base_url}/control/config/apply"))
-        .json(patch)
-        .send()
-        .await?;
+pub async fn apply_config(base_url: &str, token: &str, patch: &Value) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(
+        client().post(format!("{base_url}/control/config/apply")),
+        token,
+    )
+    .json(patch)
+    .send()
+    .await?;
 
     let status = response.status();
     let body: Value = response.json().await?;
@@ -56,12 +59,14 @@ pub async fn apply_config(base_url: &str, patch: &Value) -> anyhow::Result<Value
     Ok(body)
 }
 
-pub async fn get_onboarding_defaults(base_url: &str) -> anyhow::Result<Value> {
-    let response = client()
-        .get(format!("{base_url}/control/onboarding/defaults"))
-        .send()
-        .await?
-        .error_for_status()?;
+pub async fn get_onboarding_defaults(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(
+        client().get(format!("{base_url}/control/onboarding/defaults")),
+        token,
+    )
+    .send()
+    .await?
+    .error_for_status()?;
     Ok(response.json().await?)
 }
 

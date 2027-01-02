@@ -399,7 +399,17 @@ s_dream_l2_min_messages = 50
 s_dream_jsonl_dir = "data/archives"
 
 # ── Remote device (WebSocket) ─────────────────────────────────────────────────
-ws_port = 9090
+# ws_port is disabled by default. When set, WS_HOST defaults to 127.0.0.1
+# and WS_ACCESS_TOKEN (>=32 chars) is required.
+# ws_port = 9090
+# ws_host = "127.0.0.1"
+# WS_ACCESS_TOKEN=           # e.g. output of: openssl rand -hex 32
+
+# Control API (issue #52): disabled unless control_port is set. Loopback by
+# default; CONTROL_ACCESS_TOKEN (>=32 chars) is required when enabled.
+# control_port = 9001
+# control_host = "127.0.0.1"
+# CONTROL_ACCESS_TOKEN=      # e.g. output of: openssl rand -hex 32
 
 # ── Presentation Board (issue #47) ────────────────────────────────────────────
 # Dedicated read-only browser board; disabled unless presentation_port is set.

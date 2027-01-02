@@ -100,6 +100,7 @@ pub struct ControlBridge {
     models: SharedModelHub,
     chat: SharedChatHub,
     base_url: String,
+    token: String,
     client: reqwest::Client,
     restart_rx: watch::Receiver<u64>,
 }
@@ -107,6 +108,7 @@ pub struct ControlBridge {
 impl ControlBridge {
     pub fn new(
         base_url: impl Into<String>,
+        token: impl Into<String>,
         status: SharedStatusHub,
         audio: SharedAudioHub,
         models: SharedModelHub,
@@ -119,6 +121,7 @@ impl ControlBridge {
             models,
             chat,
             base_url: base_url.into(),
+            token: token.into(),
             client: build_client(),
             restart_rx,
         }
@@ -131,6 +134,7 @@ impl ControlBridge {
             models,
             chat,
             base_url,
+            token,
             client,
             mut restart_rx,
         } = self;
@@ -138,7 +142,7 @@ impl ControlBridge {
         let mut backoff = MIN_RECONNECT_DELAY;
         loop {
             status.mark_connecting();
-            if !Self::health_check(&client, &base_url).await {
+            if !Self::health_check(&client, &base_url, &token).await {
                 status.set_daemon(DaemonStatus::Starting, None);
                 if Self::wait_or_restart(&mut restart_rx, backoff).await {
                     backoff = MIN_RECONNECT_DELAY;
@@ -151,7 +155,7 @@ impl ControlBridge {
             status.set_daemon(DaemonStatus::Running, None);
             status.mark_connecting();
             let connected = tokio::select! {
-                result = Self::connect_once(&status, &audio, &models, &chat, &base_url, &client) => result,
+                result = Self::connect_once(&status, &audio, &models, &chat, &base_url, &token, &client) => result,
                 _ = restart_rx.changed() => {
                     backoff = MIN_RECONNECT_DELAY;
                     status.mark_connecting();
@@ -182,9 +186,12 @@ impl ControlBridge {
         }
     }
 
-    async fn health_check(client: &reqwest::Client, base_url: &str) -> bool {
+    async fn health_check(client: &reqwest::Client, base_url: &str, token: &str) -> bool {
         let url = format!("{base_url}/control/health");
-        let result = client.get(url).timeout(HEALTH_TIMEOUT).send().await;
+        let result = crate::auth::bearer(client.get(url), token)
+            .timeout(HEALTH_TIMEOUT)
+            .send()
+            .await;
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -210,20 +217,20 @@ impl ControlBridge {
         models: &SharedModelHub,
         chat: &SharedChatHub,
         base_url: &str,
+        token: &str,
         client: &reqwest::Client,
     ) -> anyhow::Result<()> {
         let url = format!("{base_url}/control/events");
-        let response = client
-            .get(url)
+        let response = crate::auth::bearer(client.get(url), token)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .send()
             .await?
             .error_for_status()?;
 
-        let snapshot = Self::get_state(client, base_url).await?;
+        let snapshot = Self::get_state(client, base_url, token).await?;
         status.set_pipeline(snapshot);
-        rehydrate_history(base_url, chat).await;
+        rehydrate_history(base_url, token, chat).await;
         status.mark_connected();
 
         let mut stream = response.bytes_stream();
@@ -233,7 +240,10 @@ impl ControlBridge {
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(frame) = buffer.next_event() {
                 if let Some(event) = parse_control_event(&frame)
-                    && Self::apply_event(status, audio, models, chat, base_url, client, event).await
+                    && Self::apply_event(
+                        status, audio, models, chat, base_url, token, client, event,
+                    )
+                    .await
                 {
                     // Lag already lost deltas: reconnect so history is loaded
                     // before the next live event is consumed.
@@ -247,10 +257,10 @@ impl ControlBridge {
     async fn get_state(
         client: &reqwest::Client,
         base_url: &str,
+        token: &str,
     ) -> anyhow::Result<PipelineSnapshot> {
         let url = format!("{base_url}/control/state");
-        let response = client
-            .get(url)
+        let response = crate::auth::bearer(client.get(url), token)
             .timeout(STATE_TIMEOUT)
             .send()
             .await?
@@ -273,6 +283,7 @@ impl ControlBridge {
         models: &SharedModelHub,
         chat: &SharedChatHub,
         base_url: &str,
+        token: &str,
         client: &reqwest::Client,
         event: ControlEvent,
     ) -> bool {
@@ -339,10 +350,10 @@ impl ControlBridge {
                 let missed = message.contains("Missed");
                 status.apply_control_event(ControlEvent::Error(message.clone()));
                 if missed {
-                    if let Ok(snapshot) = Self::get_state(client, base_url).await {
+                    if let Ok(snapshot) = Self::get_state(client, base_url, token).await {
                         status.set_pipeline(snapshot);
                     }
-                    rehydrate_history(base_url, chat).await;
+                    rehydrate_history(base_url, token, chat).await;
                     return true;
                 }
                 chat.apply_error(message);
@@ -835,6 +846,7 @@ mod tests {
         tokio::spawn(
             ControlBridge::new(
                 base_url,
+                "",
                 hub.clone(),
                 std::sync::Arc::new(crate::audio::AudioHub::new()),
                 std::sync::Arc::new(crate::models::ModelHub::new()),

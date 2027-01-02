@@ -545,9 +545,13 @@ Most configuration is done via environment variables (or `.env` file):
 | `AMBIENT_BUFFER_MINUTES` | `3` | Rolling window duration for the ambient context buffer. |
 | `AMBIENT_BUFFER_MAX_ENTRIES` | `30` | Maximum buffered utterances. Oldest are evicted when full. |
 | **Remote Device (WebSocket)** | | |
-| `WS_PORT` | - (disabled) | WebSocket server port. Set to e.g. `9090` to enable remote device connectivity. Requires `--features remote`. |
+| `WS_PORT` | - (disabled) | WebSocket server port. Set to e.g. `9090` to enable remote audio. Requires `--features remote` and `WS_ACCESS_TOKEN` (32+ chars). |
+| `WS_ACCESS_TOKEN` | - (required with port) | Secret token for the WebSocket handshake (`Authorization: Bearer` or first `auth` message); never in query strings or logs. |
+| `WS_HOST` | `127.0.0.1` | Remote WebSocket bind address. |
 | **Control API (HTTP + SSE)** | | |
-| `CONTROL_PORT` | - (disabled) | HTTP control/SSE API port. Set to e.g. `9001` to enable. Requires `--features control`. Binds to `127.0.0.1` only. |
+| `CONTROL_PORT` | - (disabled) | HTTP control/SSE API port. Set to e.g. `9001` to enable. Requires `--features control` and `CONTROL_ACCESS_TOKEN` (32+ chars). Binds `127.0.0.1` by default; configure `CONTROL_HOST` for LAN. |
+| `CONTROL_ACCESS_TOKEN` | - (required with port) | Secret bearer token for every Control route (`Authorization: Bearer`). Never sent in query strings or logs; excluded from Settings and `seneschal_help`. |
+| `CONTROL_HOST` | `127.0.0.1` | Control API bind address. Use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
 | **Presentation Board (read-only HTTP + SSE)** | | |
 | `PRESENTATION_PORT` | - (disabled) | Dedicated Presentation Board port (`--features control`); independent from Control. |
 | `PRESENTATION_HOST` | `127.0.0.1` | Board bind IP; use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |

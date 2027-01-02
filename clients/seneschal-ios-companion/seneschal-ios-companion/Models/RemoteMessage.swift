@@ -11,55 +11,67 @@ import Foundation
 /// All message types use a `type` discriminator for polymorphic serialization.
 enum RemoteMessage: Codable, Equatable, Sendable {
     // MARK: - Client → Server
-    
+
+    /// Authenticates the WebSocket before any audio/session message.
+    case auth(token: String)
+
     /// Initiates a session with the Seneschal server.
     case sessionStart(sampleRate: UInt32)
-    
+
     /// Cancels the active LLM→TTS pipeline (barge-in).
     case bargeIn
-    
+
     // MARK: - Server → Client
-    
+
+    /// Acknowledges WebSocket authentication.
+    case authOk
+
     /// Acknowledges session start.
     case sessionReady
-    
+
     /// STT transcription (partial or final).
     case transcript(text: String)
-    
+
     /// LLM sentence ready for TTS synthesis.
     case responseText(text: String)
-    
+
     /// LLM generation complete.
     case responseEnd
-    
+
     /// TTS audio binary frames about to follow.
     case audioStart
-    
+
     /// TTS audio frames finished.
     case audioEnd
-    
+
     /// Error notification.
     case error(message: String)
-    
+
     // MARK: - Codable
-    
+
     enum CodingKeys: String, CodingKey {
         case type
+        case token
         case sampleRate
         case text
         case message
     }
-    
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(String.self, forKey: .type)
-        
+
         switch type {
+        case "auth":
+            let token = try container.decode(String.self, forKey: .token)
+            self = .auth(token: token)
         case "session.start":
             let sampleRate = try container.decode(UInt32.self, forKey: .sampleRate)
             self = .sessionStart(sampleRate: sampleRate)
         case "barge_in":
             self = .bargeIn
+        case "auth.ok":
+            self = .authOk
         case "session.ready":
             self = .sessionReady
         case "transcript":
@@ -85,16 +97,21 @@ enum RemoteMessage: Codable, Equatable, Sendable {
             )
         }
     }
-    
+
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        
+
         switch self {
+        case .auth(let token):
+            try container.encode("auth", forKey: .type)
+            try container.encode(token, forKey: .token)
         case .sessionStart(let sampleRate):
             try container.encode("session.start", forKey: .type)
             try container.encode(sampleRate, forKey: .sampleRate)
         case .bargeIn:
             try container.encode("barge_in", forKey: .type)
+        case .authOk:
+            try container.encode("auth.ok", forKey: .type)
         case .sessionReady:
             try container.encode("session.ready", forKey: .type)
         case .transcript(let text):
@@ -114,14 +131,14 @@ enum RemoteMessage: Codable, Equatable, Sendable {
             try container.encode(message, forKey: .message)
         }
     }
-    
+
     // MARK: - Helpers
-    
+
     /// Encode this message to JSON Data.
     func jsonData() throws -> Data {
         try JSONEncoder.default.encode(self)
     }
-    
+
     /// Decode a RemoteMessage from JSON Data.
     static func parse(_ data: Data) throws -> RemoteMessage {
         try JSONDecoder.default.decode(RemoteMessage.self, from: data)

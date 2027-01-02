@@ -125,6 +125,8 @@ companion port. Override it for manual QA with
 
 ## Packaging and updates
 
+The shell generates a per-run 256-bit `CONTROL_ACCESS_TOKEN`, passes it to the
+sidecar, and attaches it as `Authorization: Bearer` on every REST/SSE request.
 The packaged app launches the same sidecar with `CONTROL_HOST=127.0.0.1`, uses
 the per-user data/config directories prepared by onboarding (#36), and checks a
 signed updater feed on release builds. Update install remains an explicit user

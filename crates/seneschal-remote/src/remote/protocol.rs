@@ -2,9 +2,13 @@ use serde::{Deserialize, Serialize};
 
 // ── Client → Server (text frames) ───────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
+    /// First message on an unauthenticated WebSocket upgrade. Tokens are sent
+    /// here (or in `Authorization: Bearer`) and never in query strings.
+    #[serde(rename = "auth")]
+    Auth { token: String },
     #[serde(rename = "session.start")]
     SessionStart {
         #[serde(default = "default_sample_rate")]
@@ -20,10 +24,12 @@ fn default_sample_rate() -> u32 {
 
 // ── Server → Client (text frames) ───────────────────────────────────────────
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code)]
 pub enum ServerMessage {
+    #[serde(rename = "auth.ok")]
+    AuthOk,
     #[serde(rename = "session.ready")]
     SessionReady,
     #[serde(rename = "transcript")]

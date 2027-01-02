@@ -11,6 +11,7 @@ import Foundation
 /// Unknown event types are logged and skipped (never terminate the stream).
 final class ControlSSEClient: @unchecked Sendable {
     private let baseURL: String
+    private let token: String
     private let session: URLSession
     private var task: Task<Void, Never>?
     private var continuation: AsyncStream<ControlEvent>.Continuation?
@@ -19,8 +20,9 @@ final class ControlSSEClient: @unchecked Sendable {
     private let minBackoff: TimeInterval = 1
     private let maxBackoff: TimeInterval = 30
 
-    init(host: String, controlPort: String, session: URLSession? = nil) {
+    init(host: String, controlPort: String, token: String = "", session: URLSession? = nil) {
         self.baseURL = "http://\(host):\(controlPort)"
+        self.token = token
         if let session {
             self.session = session
         } else {
@@ -80,6 +82,9 @@ final class ControlSSEClient: @unchecked Sendable {
             throw ControlClientError.invalidURL
         }
         var request = URLRequest(url: url)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 

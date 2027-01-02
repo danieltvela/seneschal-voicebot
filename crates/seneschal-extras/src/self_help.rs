@@ -685,7 +685,9 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     }
 
     output.push_str(&format!(
-        "Control API: {}\nRemote WebSocket: {}\nSkills nativas: {}\n\
+        "Control API: {} (autenticación de token obligatoria en todas las rutas)\n\
+         Remote WebSocket: {} (autenticación de token obligatoria en el handshake)\n\
+         Skills nativas: {}\n\
          Configuración inspeccionable: {} campo(s) (action=config)\n",
         enabled_label(capabilities.control_enabled),
         enabled_label(capabilities.remote_enabled),

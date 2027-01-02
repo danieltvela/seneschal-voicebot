@@ -23,6 +23,20 @@ fn merge_env_string(field: &mut String, var: &str) {
     }
 }
 
+/// First present environment variable from a preference-ordered list.
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| env::var(name).ok())
+}
+
+fn parse_csv_env(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Agent configuration loaded from TOML.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentTomlConfig {
@@ -792,10 +806,47 @@ pub struct Config {
     // ── Remote device (WebSocket) ──────────────────────────────────────────────
     /// WebSocket server port. None = disabled (WS_PORT).
     pub ws_port: Option<u16>,
+    /// Bind address for the remote WebSocket server (WS_HOST). Defaults to
+    /// loopback; a non-loopback bind is an explicit exposure choice.
+    #[serde(default = "default_loopback_host")]
+    pub ws_host: String,
+    /// Token required for the remote WebSocket handshake (WS_ACCESS_TOKEN).
+    /// Secret: never exposed through Settings or capability snapshots.
+    #[serde(default)]
+    pub ws_access_token: String,
+    /// Additional allowed Host header values for the remote WebSocket server.
+    #[serde(default)]
+    pub ws_allowed_hosts: Vec<String>,
+    /// Additional allowed Origin header values for the remote WebSocket server.
+    #[serde(default)]
+    pub ws_allowed_origins: Vec<String>,
+    /// Maximum WebSocket frame size in bytes (WS_MAX_FRAME_BYTES, default 64 KiB).
+    #[serde(default = "default_ws_max_frame_bytes")]
+    pub ws_max_frame_bytes: usize,
+    /// Maximum WebSocket message size in bytes (WS_MAX_MESSAGE_BYTES, default 64 KiB).
+    #[serde(default = "default_ws_max_message_bytes")]
+    pub ws_max_message_bytes: usize,
+    /// Seconds a WebSocket client has to authenticate before being closed
+    /// (WS_PREAUTH_TIMEOUT_SECS, default 10).
+    #[serde(default = "default_ws_preauth_timeout_secs")]
+    pub ws_preauth_timeout_secs: u64,
 
     // ── Control API (HTTP + SSE) ──────────────────────────────────────────────
     /// HTTP control/SSE API port. None = disabled (CONTROL_PORT).
     pub control_port: Option<u16>,
+    /// Bind address for the Control API (CONTROL_HOST). Defaults to loopback.
+    #[serde(default = "default_loopback_host")]
+    pub control_host: String,
+    /// Bearer token required by every Control route (CONTROL_ACCESS_TOKEN).
+    /// Secret: never exposed through Settings or capability snapshots.
+    #[serde(default)]
+    pub control_access_token: String,
+    /// Additional allowed Host header values for the Control API.
+    #[serde(default)]
+    pub control_allowed_hosts: Vec<String>,
+    /// Additional allowed Origin header values for the Control API.
+    #[serde(default)]
+    pub control_allowed_origins: Vec<String>,
 
     // ── Presentation Board (issue #47) ────────────────────────────────────────
     /// Dedicated read-only HTTP/SSE board port. None = disabled
@@ -912,6 +963,22 @@ fn default_scheduler_timezone() -> String {
 
 fn default_presentation_host() -> String {
     "127.0.0.1".to_string()
+}
+
+fn default_loopback_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_ws_max_frame_bytes() -> usize {
+    64 * 1024
+}
+
+fn default_ws_max_message_bytes() -> usize {
+    64 * 1024
+}
+
+fn default_ws_preauth_timeout_secs() -> u64 {
+    5
 }
 
 fn default_device_controls_enabled() -> bool {
@@ -2134,9 +2201,59 @@ impl Config {
         if let Ok(v) = env::var("WS_PORT") {
             self.ws_port = Some(v.parse().context("Invalid WS_PORT")?);
         }
+        if let Ok(v) = env::var("WS_HOST") {
+            self.ws_host = v;
+        }
+        if let Some(v) = env_first(&[
+            "WS_ACCESS_TOKEN",
+            "WS_API_TOKEN",
+            "WS_AUTH_TOKEN",
+            "WS_API_KEY",
+            "REMOTE_ACCESS_TOKEN",
+            "REMOTE_WS_TOKEN",
+            "REMOTE_TOKEN",
+            "WS_TOKEN",
+        ]) {
+            self.ws_access_token = v;
+        }
+        if let Ok(v) = env::var("WS_ALLOWED_HOSTS") {
+            self.ws_allowed_hosts = parse_csv_env(&v);
+        }
+        if let Ok(v) = env::var("WS_ALLOWED_ORIGINS") {
+            self.ws_allowed_origins = parse_csv_env(&v);
+        }
+        if let Ok(v) = env::var("WS_MAX_FRAME_BYTES") {
+            self.ws_max_frame_bytes = v.parse().context("Invalid WS_MAX_FRAME_BYTES")?;
+        }
+        if let Ok(v) = env::var("WS_MAX_MESSAGE_BYTES") {
+            self.ws_max_message_bytes = v.parse().context("Invalid WS_MAX_MESSAGE_BYTES")?;
+        }
+        if let Ok(v) = env::var("WS_PREAUTH_TIMEOUT_SECS") {
+            self.ws_preauth_timeout_secs = v.parse().context("Invalid WS_PREAUTH_TIMEOUT_SECS")?;
+        }
 
         if let Ok(v) = env::var("CONTROL_PORT") {
             self.control_port = Some(v.parse().context("Invalid CONTROL_PORT")?);
+        }
+        if let Ok(v) = env::var("CONTROL_HOST") {
+            self.control_host = v;
+        }
+        if let Some(v) = env_first(&[
+            "CONTROL_ACCESS_TOKEN",
+            "CONTROL_API_TOKEN",
+            "CONTROL_AUTH_TOKEN",
+            "CONTROL_API_KEY",
+            "CONTROL_TOKEN",
+            "SENESCHAL_CONTROL_TOKEN",
+            "SENESCHAL_CONTROL_ACCESS_TOKEN",
+        ]) {
+            self.control_access_token = v;
+        }
+        if let Ok(v) = env::var("CONTROL_ALLOWED_HOSTS") {
+            self.control_allowed_hosts = parse_csv_env(&v);
+        }
+        if let Ok(v) = env::var("CONTROL_ALLOWED_ORIGINS") {
+            self.control_allowed_origins = parse_csv_env(&v);
         }
 
         // Presentation Board (issue #47)
@@ -2386,6 +2503,84 @@ impl Config {
         }
 
         self.validate_scheduler_config()?;
+        // Control API security (issue #52): loopback by default and a
+        // mandatory long-lived token whenever the port is enabled.
+        if self.control_host.parse::<std::net::IpAddr>().is_err() {
+            anyhow::bail!(
+                "Invalid CONTROL_HOST '{}': expected an IP address such as 127.0.0.1 or 0.0.0.0",
+                self.control_host
+            );
+        }
+        if self.ws_host.parse::<std::net::IpAddr>().is_err() {
+            anyhow::bail!(
+                "Invalid WS_HOST '{}': expected an IP address such as 127.0.0.1 or 0.0.0.0",
+                self.ws_host
+            );
+        }
+        if let Some(port) = self.control_port {
+            if port == 0 {
+                anyhow::bail!("CONTROL_PORT must be between 1 and 65535");
+            }
+            if self.ws_port == Some(port) || self.presentation_port == Some(port) {
+                anyhow::bail!(
+                    "CONTROL_PORT {port} must be different from WS_PORT and PRESENTATION_PORT"
+                );
+            }
+            let token = &self.control_access_token;
+            if token.trim() != token {
+                anyhow::bail!("CONTROL_ACCESS_TOKEN must not have surrounding whitespace");
+            }
+            if token.len() < 32 {
+                anyhow::bail!(
+                    "CONTROL_ACCESS_TOKEN must be at least 32 characters when CONTROL_PORT is set"
+                );
+            }
+            if token.chars().any(char::is_control) {
+                anyhow::bail!("CONTROL_ACCESS_TOKEN must not contain control characters");
+            }
+        } else if !self.control_access_token.is_empty()
+            && (self.control_access_token.trim() != self.control_access_token
+                || self.control_access_token.len() < 32
+                || self.control_access_token.chars().any(char::is_control))
+        {
+            anyhow::bail!("CONTROL_ACCESS_TOKEN is invalid (minimum 32 clean characters)");
+        }
+        if let Some(port) = self.ws_port {
+            if port == 0 {
+                anyhow::bail!("WS_PORT must be between 1 and 65535");
+            }
+            if self.control_port == Some(port) || self.presentation_port == Some(port) {
+                anyhow::bail!(
+                    "WS_PORT {port} must be different from CONTROL_PORT and PRESENTATION_PORT"
+                );
+            }
+            let token = &self.ws_access_token;
+            if token.trim() != token {
+                anyhow::bail!("WS_ACCESS_TOKEN must not have surrounding whitespace");
+            }
+            if token.len() < 32 {
+                anyhow::bail!("WS_ACCESS_TOKEN must be at least 32 characters when WS_PORT is set");
+            }
+            if token.chars().any(char::is_control) {
+                anyhow::bail!("WS_ACCESS_TOKEN must not contain control characters");
+            }
+            if self.ws_max_frame_bytes == 0 || self.ws_max_frame_bytes > 4 * 1024 * 1024 {
+                anyhow::bail!("WS_MAX_FRAME_BYTES must be between 1 and 4194304");
+            }
+            if self.ws_max_message_bytes == 0 || self.ws_max_message_bytes > 4 * 1024 * 1024 {
+                anyhow::bail!("WS_MAX_MESSAGE_BYTES must be between 1 and 4194304");
+            }
+            if !(1..=300).contains(&self.ws_preauth_timeout_secs) {
+                anyhow::bail!("WS_PREAUTH_TIMEOUT_SECS must be between 1 and 300");
+            }
+        } else if !self.ws_access_token.is_empty()
+            && (self.ws_access_token.trim() != self.ws_access_token
+                || self.ws_access_token.len() < 32
+                || self.ws_access_token.chars().any(char::is_control))
+        {
+            anyhow::bail!("WS_ACCESS_TOKEN is invalid (minimum 32 clean characters)");
+        }
+
         self.validate_buzz_config()?;
         Ok(())
     }
@@ -3504,5 +3699,118 @@ mod tests {
         config.presentation_host = "127.0.0.1".into();
         config.presentation_port = Some(0);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn control_and_ws_defaults_are_loopback_and_disabled() {
+        use temp_env::with_vars;
+        with_vars(
+            [
+                ("CONTROL_PORT", None::<&str>),
+                ("CONTROL_HOST", None),
+                ("CONTROL_ACCESS_TOKEN", None),
+                ("CONTROL_API_TOKEN", None),
+                ("CONTROL_TOKEN", None),
+                ("SENESCHAL_CONTROL_TOKEN", None),
+                ("WS_PORT", None),
+                ("WS_HOST", None),
+                ("WS_ACCESS_TOKEN", None),
+                ("REMOTE_ACCESS_TOKEN", None),
+                ("REMOTE_WS_TOKEN", None),
+                ("WS_TOKEN", None),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(config.control_port.is_none());
+                assert_eq!(config.control_host, "127.0.0.1");
+                assert!(config.control_access_token.is_empty());
+                assert!(config.ws_port.is_none());
+                assert_eq!(config.ws_host, "127.0.0.1");
+                assert!(config.ws_access_token.is_empty());
+                assert_eq!(config.ws_max_frame_bytes, 64 * 1024);
+                assert_eq!(config.ws_max_message_bytes, 64 * 1024);
+                assert_eq!(config.ws_preauth_timeout_secs, 5);
+            },
+        );
+    }
+
+    #[test]
+    fn control_and_ws_require_clean_long_tokens_when_enabled() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut config = Config::embedded_defaults();
+        config.control_port = Some(9001);
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("CONTROL_ACCESS_TOKEN"), "{error}");
+        config.control_access_token = "short".into();
+        assert!(config.validate().is_err());
+        config.control_access_token = token.into();
+        config.validate().unwrap();
+
+        config.control_port = None;
+        config.ws_port = Some(9090);
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("WS_ACCESS_TOKEN"), "{error}");
+        config.ws_access_token = format!(" {token}");
+        assert!(config.validate().is_err());
+        config.ws_access_token = token.into();
+        config.validate().unwrap();
+
+        config.ws_preauth_timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.ws_preauth_timeout_secs = 5;
+        config.ws_max_message_bytes = 0;
+        assert!(config.validate().is_err());
+        config.ws_max_message_bytes = 64 * 1024;
+        config.ws_host = "not-an-ip".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn control_and_ws_tokens_are_never_exposed_in_settings_or_env_snapshots() {
+        use temp_env::with_vars;
+        let token = "fedcba9876543210fedcba9876543210";
+        with_vars(
+            [
+                ("CONTROL_PORT", Some("9001")),
+                ("CONTROL_HOST", Some("0.0.0.0")),
+                ("CONTROL_ACCESS_TOKEN", Some(token)),
+                ("CONTROL_API_TOKEN", None),
+                ("CONTROL_TOKEN", None),
+                ("SENESCHAL_CONTROL_TOKEN", None),
+                ("WS_PORT", Some("9090")),
+                ("WS_HOST", Some("127.0.0.1")),
+                ("WS_ACCESS_TOKEN", Some(token)),
+                ("REMOTE_ACCESS_TOKEN", None),
+                ("REMOTE_WS_TOKEN", None),
+                ("WS_TOKEN", None),
+                ("WS_ALLOWED_ORIGINS", Some("https://app.example")),
+                (
+                    "CONTROL_ALLOWED_HOSTS",
+                    Some("seneschal.local, other.local"),
+                ),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert_eq!(config.control_port, Some(9001));
+                assert_eq!(config.control_host, "0.0.0.0");
+                assert_eq!(config.control_access_token, token);
+                assert_eq!(config.ws_port, Some(9090));
+                assert_eq!(config.ws_access_token, token);
+                assert_eq!(
+                    config.control_allowed_hosts,
+                    vec!["seneschal.local", "other.local"]
+                );
+                assert_eq!(config.ws_allowed_origins, vec!["https://app.example"]);
+                let fields =
+                    crate::settings::inspect_settings(&config, &std::collections::HashSet::new());
+                let keys: Vec<&str> = fields.iter().map(|field| field.key).collect();
+                assert!(keys.contains(&"control_host"));
+                assert!(keys.contains(&"ws_host"));
+                assert!(keys.contains(&"ws_preauth_timeout_secs"));
+                assert!(!keys.contains(&"control_access_token"));
+                assert!(!keys.contains(&"ws_access_token"));
+                assert!(!serde_json::to_string(&fields).unwrap().contains(token));
+            },
+        );
     }
 }

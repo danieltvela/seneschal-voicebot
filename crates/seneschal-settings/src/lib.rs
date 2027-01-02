@@ -629,6 +629,20 @@ impl SettingsService {
                 );
             }
         }
+        if let Some(value) = &patch.control_host {
+            consider("control_host", SettingTier::Restart);
+            check(
+                "control_host",
+                if value.trim().parse::<std::net::IpAddr>().is_ok() {
+                    Ok(())
+                } else {
+                    Err(
+                        "Control host must be an IP address such as 127.0.0.1 or 0.0.0.0"
+                            .to_string(),
+                    )
+                },
+            );
+        }
         if let Some(value) = patch.presentation_port {
             consider("presentation_port", SettingTier::Restart);
             if let Some(port) = value {
@@ -658,6 +672,53 @@ impl SettingsService {
                     validate_port(port, "WebSocket port must be between 1 and 65535"),
                 );
             }
+        }
+        if let Some(value) = &patch.ws_host {
+            consider("ws_host", SettingTier::Restart);
+            check(
+                "ws_host",
+                if value.trim().parse::<std::net::IpAddr>().is_ok() {
+                    Ok(())
+                } else {
+                    Err(
+                        "WebSocket host must be an IP address such as 127.0.0.1 or 0.0.0.0"
+                            .to_string(),
+                    )
+                },
+            );
+        }
+        if let Some(value) = patch.ws_max_frame_bytes {
+            consider("ws_max_frame_bytes", SettingTier::Restart);
+            check(
+                "ws_max_frame_bytes",
+                if (1..=4 * 1024 * 1024).contains(&value) {
+                    Ok(())
+                } else {
+                    Err("WebSocket max frame bytes must be between 1 and 4194304".to_string())
+                },
+            );
+        }
+        if let Some(value) = patch.ws_max_message_bytes {
+            consider("ws_max_message_bytes", SettingTier::Restart);
+            check(
+                "ws_max_message_bytes",
+                if (1..=4 * 1024 * 1024).contains(&value) {
+                    Ok(())
+                } else {
+                    Err("WebSocket max message bytes must be between 1 and 4194304".to_string())
+                },
+            );
+        }
+        if let Some(value) = patch.ws_preauth_timeout_secs {
+            consider("ws_preauth_timeout_secs", SettingTier::Restart);
+            check(
+                "ws_preauth_timeout_secs",
+                if (1..=300).contains(&value) {
+                    Ok(())
+                } else {
+                    Err("WebSocket pre-auth timeout must be between 1 and 300 seconds".to_string())
+                },
+            );
         }
 
         // Also run the full config validation so a patch cannot persist a
@@ -818,6 +879,9 @@ pub(crate) fn apply_patch_to_config(
     if let Some(value) = patch.control_port {
         config.control_port = value;
     }
+    if let Some(value) = &patch.control_host {
+        config.control_host = value.trim().to_string();
+    }
     if let Some(value) = patch.presentation_port {
         config.presentation_port = value;
     }
@@ -826,6 +890,18 @@ pub(crate) fn apply_patch_to_config(
     }
     if let Some(value) = patch.ws_port {
         config.ws_port = value;
+    }
+    if let Some(value) = &patch.ws_host {
+        config.ws_host = value.trim().to_string();
+    }
+    if let Some(value) = patch.ws_max_frame_bytes {
+        config.ws_max_frame_bytes = value;
+    }
+    if let Some(value) = patch.ws_max_message_bytes {
+        config.ws_max_message_bytes = value;
+    }
+    if let Some(value) = patch.ws_preauth_timeout_secs {
+        config.ws_preauth_timeout_secs = value;
     }
 }
 
@@ -1022,6 +1098,11 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
                 }
             }
             "control_port" => set_optional_u16(&mut document, "control_port", patch.control_port),
+            "control_host" => {
+                if let Some(value) = &patch.control_host {
+                    document["control_host"] = toml_edit::value(value.trim());
+                }
+            }
             "presentation_port" => {
                 set_optional_u16(&mut document, "presentation_port", patch.presentation_port)
             }
@@ -1031,6 +1112,26 @@ fn write_patch(path: &Path, patch: &SettingsPatch, changed: &[&'static str]) -> 
                 }
             }
             "ws_port" => set_optional_u16(&mut document, "ws_port", patch.ws_port),
+            "ws_host" => {
+                if let Some(value) = &patch.ws_host {
+                    document["ws_host"] = toml_edit::value(value.trim());
+                }
+            }
+            "ws_max_frame_bytes" => {
+                if let Some(value) = patch.ws_max_frame_bytes {
+                    document["ws_max_frame_bytes"] = toml_edit::value(value as i64);
+                }
+            }
+            "ws_max_message_bytes" => {
+                if let Some(value) = patch.ws_max_message_bytes {
+                    document["ws_max_message_bytes"] = toml_edit::value(value as i64);
+                }
+            }
+            "ws_preauth_timeout_secs" => {
+                if let Some(value) = patch.ws_preauth_timeout_secs {
+                    document["ws_preauth_timeout_secs"] = toml_edit::value(value as i64);
+                }
+            }
             _ => {}
         }
     }
@@ -1532,6 +1633,78 @@ pub(crate) mod tests {
                     let persisted = std::fs::read_to_string(&path).unwrap();
                     assert!(persisted.contains("presentation_port = 9005"));
                     assert!(persisted.contains("presentation_host = \"0.0.0.0\""));
+                    assert!(!persisted.contains(secret));
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn control_and_ws_settings_persist_and_never_expose_tokens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "# config\n").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let _guard = config_env_lock().lock().unwrap();
+        temp_env::with_vars(
+            [
+                ("SENECHAL_CONFIG_FILE", Some(path_str.as_str())),
+                ("CONTROL_PORT", None),
+                ("CONTROL_HOST", None),
+                ("CONTROL_ACCESS_TOKEN", None),
+                ("WS_PORT", None),
+                ("WS_HOST", None),
+                ("WS_ACCESS_TOKEN", None),
+            ],
+            || {
+                runtime().block_on(async {
+                    let mut config = seneschal_common::config::Config::embedded_defaults();
+                    config.control_access_token = secret.to_string();
+                    config.ws_access_token = secret.to_string();
+                    let (service, _tts, _output, _hot, _rx) = service_with_config(&path, config);
+
+                    let invalid_host: SettingsPatch = serde_json::from_value(json!({
+                        "control_host": "not-an-ip"
+                    }))
+                    .unwrap();
+                    assert!(service.apply(&invalid_host).await.is_err());
+                    let invalid_limit: SettingsPatch = serde_json::from_value(json!({
+                        "ws_max_frame_bytes": 0
+                    }))
+                    .unwrap();
+                    assert!(service.apply(&invalid_limit).await.is_err());
+
+                    let patch: SettingsPatch = serde_json::from_value(json!({
+                        "control_port": 9001,
+                        "control_host": "127.0.0.1",
+                        "ws_port": 9090,
+                        "ws_host": "127.0.0.1",
+                        "ws_max_frame_bytes": 32768,
+                        "ws_max_message_bytes": 32768,
+                        "ws_preauth_timeout_secs": 3
+                    }))
+                    .unwrap();
+                    let response = service.apply(&patch).await.unwrap();
+                    assert_eq!(response.tier, SettingTier::Restart);
+                    let serialized = serde_json::to_string(&response.snapshot).unwrap();
+                    assert!(!serialized.contains(secret));
+                    let keys: Vec<&str> = response
+                        .snapshot
+                        .fields
+                        .iter()
+                        .map(|field| field.key)
+                        .collect();
+                    assert!(keys.contains(&"control_host"));
+                    assert!(keys.contains(&"ws_host"));
+                    assert!(keys.contains(&"ws_preauth_timeout_secs"));
+                    assert!(!keys.contains(&"control_access_token"));
+                    assert!(!keys.contains(&"ws_access_token"));
+                    let persisted = std::fs::read_to_string(&path).unwrap();
+                    assert!(persisted.contains("control_port = 9001"));
+                    assert!(persisted.contains("ws_port = 9090"));
+                    assert!(persisted.contains("ws_max_frame_bytes = 32768"));
+                    assert!(persisted.contains("ws_preauth_timeout_secs = 3"));
                     assert!(!persisted.contains(secret));
                 });
             },

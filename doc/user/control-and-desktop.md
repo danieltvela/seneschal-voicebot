@@ -3,6 +3,9 @@
 ## Control API
 
 Con la feature `control`, Seneschal expone HTTP y SSE en `CONTROL_PORT`.
+Todas las rutas exigen autenticación con token, incluidas `state`, `events`,
+`history`, `sessions`, `input`, `permission`, `config`, `management`, `models`,
+`nemo`, `audio` y `health`.
 
 Endpoints principales:
 
@@ -20,12 +23,52 @@ Endpoints principales:
   herramienta para el preset BYO; devuelve comprobaciones con pistas guiadas.
 - `GET /control/models` y acciones de descarga/activación.
 - `GET /control/audio/*`: dispositivos, pruebas y diagnóstico.
+- `GET /control/pairing`: código de emparejamiento y URI para QR (requiere token).
+- `POST /control/pair`: canjea un código de emparejamiento de un solo uso por un
+  token de sesión temporal (sin token previo; limitado por tasa).
 
-`CONTROL_HOST` decide la interfaz de escucha. El valor por defecto es
-`0.0.0.0` para companions y uso headless. El escritorio empaquetado fija
-`127.0.0.1`.
+### Seguridad y exposición
 
-La API no tiene autenticación. No la expongas a una red no confiable.
+- `CONTROL_HOST` decide la interfaz de escucha. El valor por defecto es
+  `127.0.0.1` (solo loopback). Para companions en LAN hay que fijar
+  explícitamente `CONTROL_HOST=0.0.0.0` (o la IP concreta).
+- `CONTROL_ACCESS_TOKEN` (o `control_access_token`) es obligatorio cuando
+  `CONTROL_PORT` está activo: al menos 32 caracteres, sin espacios al borde ni
+  caracteres de control. Es un secreto: no aparece en Settings, logs,
+  `seneschal_help` ni instantáneas de capacidades.
+- El cliente envía el token en `Authorization: Bearer <token>` (también se
+  aceptan cabeceras dedicadas como `X-Seneschal-Token`). **Nunca** se acepta un
+  token en la query string; esas peticiones se rechazan con 401.
+- Las peticiones con `Host` u `Origin` no permitidos se rechazan con 403. Los
+  orígenes loopback (`localhost`, `127.0.0.1`, `[::1]`) están permitidos;
+  `CONTROL_ALLOWED_HOSTS` y `CONTROL_ALLOWED_ORIGINS` añaden valores explícitos
+  (separados por comas). Las peticiones `Sec-Fetch-Site: cross-site` se
+  rechazan.
+- Los fallos de autenticación se limitan a 10 por minuto y las peticiones a 120
+  por minuto; al superar el límite se responde 429 con `Retry-After`. Los
+  cuerpos HTTP se limitan a 1 MiB.
+- El emparejamiento para móviles usa un código de un solo uso (10 minutos) y
+  una URI `seneschal://pair?host=...&port=...&code=...` apta para generar un QR.
+  El canje devuelve un token de sesión temporal (24 h) y rota el código. La URI
+  nunca contiene el token de acceso permanente.
+- Para acceso WAN, no publiques el puerto en claro: usa un túnel privado HTTPS
+  (por ejemplo Tailscale Serve) o reenvío SSH. El daemon habla HTTP plano en su
+  listener local.
+
+### Emparejamiento móvil
+
+1. Arranca Seneschal con `CONTROL_PORT=9001`, `CONTROL_HOST=127.0.0.1` (o la IP
+   de LAN) y `CONTROL_ACCESS_TOKEN` (32+ caracteres).
+2. Desde una superficie ya autenticada (escritorio o CLI) consulta
+   `GET /control/pairing` para obtener el código y la URI del QR.
+3. La app móvil escanea el QR y llama a `POST /control/pair` con
+   `{"code":"..."}` sin token. Recibe un token de sesión temporal que usa como
+   `Authorization: Bearer` en REST/SSE.
+4. El código caduca a los 10 minutos y se invalida tras el primer canje.
+
+Si el companion antiguo usaba `CONTROL_HOST=0.0.0.0` sin token, debe migrarse:
+configura el token, empareja el dispositivo y no expongas el puerto en claro
+fuera de la LAN o de un túnel privado.
 
 ## Tablero de presentación
 
@@ -68,8 +111,16 @@ nunca guarda secretos.
 
 ## Companion remoto
 
-Con la feature `remote`, `WS_PORT` abre el servidor WebSocket para audio
-remoto. Requiere `control` para los eventos compartidos. Consulta
+Con la feature `remote`, `WS_PORT` abre el servidor WebSocket `/ws` para audio
+remoto. Requiere token obligatorio (`WS_ACCESS_TOKEN`) y escucha por defecto en
+`127.0.0.1` (`WS_HOST`). El cliente puede autenticarse en la cabecera
+`Authorization: Bearer <token>` o enviando un primer mensaje
+`{"type":"auth","token":"..."}` antes de `session.start`; la autenticación tiene
+un timeout (`WS_PREAUTH_TIMEOUT_SECS`, 5 s por defecto). Los tokens en query
+string se rechazan. Se rechazan `Origin`/`Host` ajenos, el audio antes de
+autenticar y los frames/mensajes mayores que los límites configurados
+(`WS_MAX_FRAME_BYTES` y `WS_MAX_MESSAGE_BYTES`, 64 KiB por defecto). Solo hay un
+cliente de audio a la vez: el segundo recibe HTTP 409. Consulta
 `doc/IOS_COMPANION.md` para el protocolo y las limitaciones de red.
 
 La app companion de iOS y watchOS se muestra con el nombre **Seneschal**. Sus

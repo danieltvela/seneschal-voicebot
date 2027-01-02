@@ -39,8 +39,20 @@ cargo run --features "remote,control" --release
 ```
 
 - Features: **`remote`** + **`control`**
-- Control binds **`0.0.0.0`** (LAN reachable). Treat the LAN as trusted; no API key in alpha.
+- Both listeners default to loopback (`127.0.0.1`). For LAN companions set
+  `CONTROL_HOST=0.0.0.0` / `WS_HOST=0.0.0.0` explicitly and configure strong
+  tokens (`CONTROL_ACCESS_TOKEN`, `WS_ACCESS_TOKEN`, 32+ characters).
+- Control requires `Authorization: Bearer <token>` on every route; tokens in
+  query strings, foreign Host/Origin values and cross-site fetches are rejected.
+  Pair a mobile client with `GET /control/pairing` + `POST /control/pair` (one-time
+  code/QR URI; exchanges for a 24 h session token).
+- WS requires `Authorization: Bearer <token>` on the upgrade or a first
+  `{"type":"auth","token":"..."}` message within `WS_PREAUTH_TIMEOUT_SECS`
+  (default 5 s). Tokens are never accepted in the URL; unauthenticated audio is
+  rejected immediately.
 - Single remote **audio** client: a second phone gets **HTTP 409** on WS → companion enters **Control-only** mode (text/mute/status; no mic).
+- For WAN access use a private HTTPS tunnel (Tailscale Serve) or SSH forwarding;
+  never expose cleartext listeners to the internet.
 
 ### App defaults
 
@@ -48,6 +60,7 @@ cargo run --features "remote,control" --release
 |-------|---------|
 | WebSocket port | `9090` |
 | Control port | `9001` |
+| Access tokens | Required; stored in Keychain/UserDefaults, sent only in headers/auth handshake |
 
 If WS works but Control health fails, the UI shows a banner suggesting Control port **9001**.
 

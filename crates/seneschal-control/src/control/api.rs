@@ -1,10 +1,13 @@
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
+#[cfg(test)]
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,31 +19,26 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::error;
 
-/// Resolve the bind address. `CONTROL_HOST` lets a packaged desktop shell pin
-/// the Control API to loopback while the default stays LAN-reachable for
-/// companions and headless use.
-fn control_bind_host() -> anyhow::Result<IpAddr> {
-    parse_bind_host(std::env::var("CONTROL_HOST").ok().as_deref())
-}
-
+#[cfg(test)]
 fn parse_bind_host(value: Option<&str>) -> anyhow::Result<IpAddr> {
     match value {
         Some(host) => host
             .parse::<IpAddr>()
             .map_err(|error| anyhow::anyhow!("invalid CONTROL_HOST '{host}': {error}")),
-        None => Ok(Ipv4Addr::UNSPECIFIED.into()),
+        None => Ok(Ipv4Addr::LOCALHOST.into()),
     }
 }
 
 #[cfg(test)]
 mod bind_tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn control_bind_defaults_to_all_interfaces() {
+    fn control_bind_defaults_to_loopback() {
         assert_eq!(
             parse_bind_host(None).expect("default host"),
-            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+            IpAddr::from(Ipv4Addr::LOCALHOST)
         );
     }
 
@@ -50,10 +48,16 @@ mod bind_tests {
             parse_bind_host(Some("127.0.0.1")).expect("valid host"),
             IpAddr::from(Ipv4Addr::LOCALHOST)
         );
+        assert_eq!(
+            parse_bind_host(Some("0.0.0.0")).expect("valid host"),
+            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+        );
         assert!(parse_bind_host(Some("not-an-address")).is_err());
     }
 }
 use uuid::Uuid;
+
+use super::security::{AuthFailure, ControlSecurity, auth_failure_response, query_has_credentials};
 
 use super::audio::{
     AudioControl, AudioTestError, AudioTestErrorCode, AudioTestKind, TestDurationBody,
@@ -66,7 +70,18 @@ use super::state::ControlState;
 use seneschal_common::settings::SettingsPatch;
 use seneschal_core::pipeline::frames::PipelineFrame;
 
+/// Build the Control router using environment-configured authentication.
+/// Without a configured token the router fails closed (every request 401).
 pub fn router(state: Arc<ControlState>) -> Router {
+    let port = std::env::var("CONTROL_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    router_with_security(state, Arc::new(ControlSecurity::from_env(port)))
+}
+
+/// Build the authenticated Control router with explicit security state.
+pub fn router_with_security(state: Arc<ControlState>, security: Arc<ControlSecurity>) -> Router {
     Router::new()
         .route("/control/sessions", get(get_sessions))
         .route("/control/sessions/{id}/messages", get(get_session_messages))
@@ -74,6 +89,8 @@ pub fn router(state: Arc<ControlState>) -> Router {
         .route("/control/state", get(get_state))
         .route("/control/history", get(get_history))
         .route("/control/health", get(get_health))
+        .route("/control/pair", post(post_pair))
+        .route("/control/pairing", get(get_pairing))
         .route("/control/mute", post(post_mute))
         .route("/control/barge_in", post(post_barge_in))
         .route("/control/input", post(post_input))
@@ -126,13 +143,114 @@ pub fn router(state: Arc<ControlState>) -> Router {
         .route("/control/audio/mic-test", post(post_audio_mic_test))
         .route("/control/audio/loopback", post(post_audio_loopback))
         .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&security),
+            security_middleware,
+        ))
+}
+
+async fn security_middleware(
+    State(security): State<Arc<ControlSecurity>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    if let Err(message) = security
+        .policy()
+        .check_request_headers(Some(&method), request.headers())
+    {
+        return error_json(StatusCode::FORBIDDEN, message);
+    }
+    if query_has_credentials(request.uri()) {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            "credentials must not be sent in query strings",
+        );
+    }
+    if let Err(retry_after) = security.limiter().check_request() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&retry_after.to_string())
+                    .unwrap_or(HeaderValue::from_static("60")),
+            )],
+            Json(serde_json::json!({ "error": "rate limit exceeded; try again later" })),
+        )
+            .into_response();
+    }
+    request.extensions_mut().insert(Arc::clone(&security));
+    let path = request.uri().path().to_string();
+    let pairing_exchange = path == "/control/pair" && method == axum::http::Method::POST;
+    if !pairing_exchange && let Err(failure) = security.authenticate_headers(request.headers()) {
+        return auth_failure_http(failure);
+    }
+    next.run(request).await
+}
+
+fn error_json(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+fn auth_failure_http(failure: AuthFailure) -> Response {
+    let (status, message) = auth_failure_response(failure);
+    let mut response = error_json(status, message);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    code: String,
+}
+
+async fn post_pair(
+    Extension(security): Extension<Arc<ControlSecurity>>,
+    Json(body): Json<PairBody>,
+) -> Response {
+    match security.redeem_pairing_code(&body.code) {
+        Ok((token, expires_in_secs)) => Json(serde_json::json!({
+            "token": token,
+            "token_type": "Bearer",
+            "expires_in_secs": expires_in_secs,
+        }))
+        .into_response(),
+        Err(failure) => auth_failure_http(failure),
+    }
+}
+
+async fn get_pairing(Extension(security): Extension<Arc<ControlSecurity>>) -> Response {
+    let view = security.pairing_view();
+    Json(serde_json::json!({
+        "code": view.code,
+        "expires_in_secs": view.expires_in_secs,
+        "qr_uri": view.qr_uri,
+    }))
+    .into_response()
 }
 
 pub async fn start_control_server(port: u16, state: Arc<ControlState>) -> anyhow::Result<()> {
-    let app = router(state);
-    let host = control_bind_host()?;
+    let security = Arc::new(ControlSecurity::from_env(port));
+    start_control_server_with_security(port, state, security).await
+}
+
+pub async fn start_control_server_with_security(
+    port: u16,
+    state: Arc<ControlState>,
+    security: Arc<ControlSecurity>,
+) -> anyhow::Result<()> {
+    let app = router_with_security(state, Arc::clone(&security));
+    let host = security.bind_host();
     let addr = SocketAddr::new(host, port);
-    tracing::info!(target: "control", "Control API listening on {addr}");
+    tracing::info!(
+        target: "control",
+        "Control API listening on {addr} (authentication required)"
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -785,6 +903,20 @@ mod tests {
 
     use seneschal_core::pipeline::{PauseReason, PipelineState};
 
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn test_router(state: Arc<ControlState>) -> Router {
+        router_with_security(state, Arc::new(ControlSecurity::new(TEST_TOKEN))).layer(
+            middleware::from_fn(|mut req: Request, next: Next| async move {
+                req.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer 0123456789abcdef0123456789abcdef"),
+                );
+                next.run(req).await
+            }),
+        )
+    }
+
     /// Build a `ControlState` with the given pipeline state. The `/control/state`
     /// handler only reads the watch channel, so the DB is never queried.
     ///
@@ -863,7 +995,7 @@ mod tests {
     }
 
     async fn get_state_json(state: Arc<ControlState>) -> (StatusCode, serde_json::Value) {
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/state")
@@ -976,7 +1108,7 @@ mod tests {
             )],
         );
         let (state, _db_dir) = build_state_with_models(PipelineState::Idle, manager).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/models")
@@ -1017,7 +1149,7 @@ mod tests {
             vec![test_spec("test-model", "test-model.bin", &url)],
         );
         let (state, _db_dir) = build_state_with_models(PipelineState::Idle, manager).await;
-        let app = router(state);
+        let app = test_router(state);
 
         let response = app
             .clone()
@@ -1073,7 +1205,7 @@ mod tests {
             )],
         );
         let (state, _db_dir) = build_state_with_models(PipelineState::Idle, manager).await;
-        let app = router(state);
+        let app = test_router(state);
 
         let response = app
             .clone()
@@ -1140,7 +1272,7 @@ mod tests {
                     std::fs::write(root.join("test-model.bin"), MODEL_PAYLOAD).unwrap();
                     let (state, _db_dir) =
                         build_state_with_models(PipelineState::Idle, manager).await;
-                    let response = router(state)
+                    let response = test_router(state)
                         .oneshot(
                             axum::http::Request::builder()
                                 .method("POST")
@@ -1211,7 +1343,7 @@ mod tests {
                         }))
                         .unwrap();
                     state.settings.apply(&patch).await.unwrap();
-                    let response = router(state)
+                    let response = test_router(state)
                         .oneshot(
                             axum::http::Request::builder()
                                 .method("DELETE")
@@ -1238,7 +1370,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let manager = ModelManager::with_catalog(dir.path().join("root"), dir.path(), Vec::new());
         let (state, _db_dir) = build_state_with_models(PipelineState::Idle, manager).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/nemo/services")
@@ -1266,7 +1398,7 @@ mod tests {
     #[tokio::test]
     async fn get_config_exposes_fields_origins_and_providers() {
         let (state, _db_dir) = build_state(PipelineState::Idle).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/config")
@@ -1296,7 +1428,7 @@ mod tests {
     #[tokio::test]
     async fn onboarding_defaults_endpoint_returns_recommendation() {
         let (state, _db_dir) = build_state(PipelineState::Idle).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/onboarding/defaults")
@@ -1361,7 +1493,7 @@ mod tests {
     #[tokio::test]
     async fn apply_invalid_settings_returns_field_errors() {
         let (state, _db_dir) = build_state(PipelineState::Idle).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -1386,7 +1518,7 @@ mod tests {
     #[tokio::test]
     async fn audio_devices_endpoint_returns_inventory_shape() {
         let (state, _db_dir) = build_state_with_audio(PipelineState::Idle, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/audio/devices")
@@ -1414,7 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn audio_status_exposes_capture_output_permission_and_providers() {
         let (state, _db_dir) = build_state_with_audio(PipelineState::Idle, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/control/audio/status")
@@ -1439,7 +1571,7 @@ mod tests {
     #[tokio::test]
     async fn mic_test_requires_active_capture_and_valid_duration() {
         let (state, _db_dir) = build_state_with_audio(PipelineState::Idle, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -1458,7 +1590,7 @@ mod tests {
         assert_eq!(json["error"]["code"], "capture_unavailable");
 
         let (state, _db_dir) = build_state_with_audio(PipelineState::Idle, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -1476,7 +1608,7 @@ mod tests {
     async fn audio_playback_tests_reject_busy_pipeline_or_null_output() {
         let (state, _db_dir) =
             build_state_with_audio(PipelineState::Speaking { utterance_id: 1 }, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -1489,7 +1621,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
 
         let (state, _db_dir) = build_state_with_audio(PipelineState::Idle, true).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -1634,5 +1766,272 @@ mod tests {
         }
 
         assert_eq!(received, N);
+    }
+
+    // ── Security (issue #52) ─────────────────────────────────────────────────
+
+    fn raw_router(state: Arc<ControlState>) -> Router {
+        router_with_security(state, Arc::new(ControlSecurity::new(TEST_TOKEN)))
+    }
+
+    async fn request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: axum::body::Body,
+    ) -> Response {
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_sensitive_routes_return_401() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = raw_router(state);
+        let auth = ("authorization", "Bearer some-token-without-valid-value");
+        let _ = auth;
+        for (method, uri) in [
+            ("GET", "/control/health"),
+            ("GET", "/control/state"),
+            ("GET", "/control/events"),
+            ("GET", "/control/history"),
+            ("GET", "/control/sessions"),
+            ("GET", "/control/permissions"),
+            ("POST", "/control/input"),
+            ("POST", "/control/permission"),
+            ("POST", "/control/management/task-1/approve"),
+            ("POST", "/control/management/task-1/apply"),
+            ("GET", "/control/config"),
+            ("POST", "/control/config/validate"),
+            ("POST", "/control/config/apply"),
+            ("GET", "/control/models"),
+            ("GET", "/control/nemo/services"),
+            ("POST", "/control/nemo/services/stt/start"),
+        ] {
+            let response = request(&app, method, uri, &[], axum::body::Body::empty()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} must require authentication"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_string_tokens_are_rejected_even_with_a_header() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = raw_router(state);
+        let token_header = format!("Bearer {TEST_TOKEN}");
+        for uri in [
+            format!("/control/history?token={TEST_TOKEN}"),
+            format!("/control/config?access_token={TEST_TOKEN}"),
+        ] {
+            let response = request(
+                &app,
+                "GET",
+                &uri,
+                &[("authorization", &token_header)],
+                axum::body::Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert!(
+                !String::from_utf8_lossy(
+                    &axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap()
+                )
+                .contains(TEST_TOKEN)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_host_and_origin_are_rejected_even_with_valid_token() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = raw_router(state);
+        let auth = format!("Bearer {TEST_TOKEN}");
+        let response = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[
+                ("authorization", auth.as_str()),
+                ("host", "evil.example:9001"),
+            ],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[
+                ("authorization", auth.as_str()),
+                ("origin", "https://evil.example"),
+            ],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[
+                ("authorization", auth.as_str()),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[
+                ("authorization", auth.as_str()),
+                ("host", "127.0.0.1:9001"),
+                ("origin", "http://127.0.0.1:9001"),
+            ],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn failed_auth_attempts_are_rate_limited() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = raw_router(state);
+        for _ in 0..super::super::security::MAX_AUTH_FAILURES {
+            let response = request(
+                &app,
+                "GET",
+                "/control/state",
+                &[("authorization", "Bearer definitely-wrong")],
+                axum::body::Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[("authorization", "Bearer definitely-wrong")],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().get(header::RETRY_AFTER).is_some());
+
+        let valid = request(
+            &app,
+            "GET",
+            "/control/state",
+            &[("authorization", &format!("Bearer {TEST_TOKEN}"))],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn pairing_exchanges_one_time_code_for_session_token() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let security = Arc::new(ControlSecurity::new(TEST_TOKEN).with_pairing_code("ABCD1234"));
+        let app = router_with_security(state, Arc::clone(&security));
+        let auth = format!("Bearer {TEST_TOKEN}");
+
+        let pairings = request(
+            &app,
+            "GET",
+            "/control/pairing",
+            &[("authorization", auth.as_str())],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(pairings.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(pairings.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "ABCD1234");
+        assert!(
+            json["qr_uri"]
+                .as_str()
+                .unwrap()
+                .contains("seneschal://pair")
+        );
+        assert!(!json["qr_uri"].as_str().unwrap().contains(TEST_TOKEN));
+
+        let exchange = request(
+            &app,
+            "POST",
+            "/control/pair",
+            &[("content-type", "application/json")],
+            axum::body::Body::from(r#"{"code":"ABCD1234"}"#),
+        )
+        .await;
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(exchange.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let session = json["token"].as_str().unwrap().to_string();
+        assert_ne!(session, TEST_TOKEN);
+
+        let history = request(
+            &app,
+            "GET",
+            "/control/history",
+            &[("authorization", &format!("Bearer {session}"))],
+            axum::body::Body::empty(),
+        )
+        .await;
+        assert_eq!(history.status(), StatusCode::OK);
+
+        let reuse = request(
+            &app,
+            "POST",
+            "/control/pair",
+            &[("content-type", "application/json")],
+            axum::body::Body::from(r#"{"code":"ABCD1234"}"#),
+        )
+        .await;
+        assert_eq!(reuse.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn control_rejects_oversized_json_payloads() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let app = raw_router(state);
+        let auth = format!("Bearer {TEST_TOKEN}");
+        let huge = vec![b' '; 1024 * 1024 + 64];
+        let response = request(
+            &app,
+            "POST",
+            "/control/config/apply",
+            &[
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            axum::body::Body::from(huge),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

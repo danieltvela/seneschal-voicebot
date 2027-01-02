@@ -15,11 +15,13 @@ use tracing::{debug, error, trace, warn};
 pub struct ControlClient {
     client: Client,
     base_url: String,
+    token: Option<String>,
 }
 
 /// Builder for configuring `ControlClient` instances.
 pub struct ControlClientBuilder {
     base_url: String,
+    token: Option<String>,
     timeout: Duration,
     connect_timeout: Duration,
 }
@@ -203,6 +205,7 @@ impl ControlClientBuilder {
     pub fn new() -> Self {
         Self {
             base_url: "http://127.0.0.1:8080".to_string(),
+            token: None,
             timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(5),
         }
@@ -211,6 +214,14 @@ impl ControlClientBuilder {
     /// Set the base URL for the control API.
     pub fn base_url(mut self, url: &str) -> Self {
         self.base_url = url.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Set the Control API bearer token. Credentials are sent only in the
+    /// `Authorization` header, never in URLs.
+    pub fn token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        self.token = if token.is_empty() { None } else { Some(token) };
         self
     }
 
@@ -241,6 +252,7 @@ impl ControlClientBuilder {
         Ok(ControlClient {
             client,
             base_url: self.base_url,
+            token: self.token,
         })
     }
 }
@@ -252,9 +264,30 @@ impl Default for ControlClientBuilder {
 }
 
 impl ControlClient {
-    /// Create a new client with default settings.
+    /// Create a new client with default settings. When no explicit token is
+    /// configured, `CONTROL_ACCESS_TOKEN` (and accepted aliases) is used.
     pub async fn new(base_url: &str) -> Result<Self> {
-        Self::builder().base_url(base_url).build()
+        let token = super::security::env_first(&[
+            "CONTROL_ACCESS_TOKEN",
+            "CONTROL_API_TOKEN",
+            "CONTROL_AUTH_TOKEN",
+            "CONTROL_API_KEY",
+            "CONTROL_TOKEN",
+            "SENESCHAL_CONTROL_TOKEN",
+            "SENESCHAL_CONTROL_ACCESS_TOKEN",
+        ]);
+        let mut builder = Self::builder().base_url(base_url);
+        if let Some(token) = token {
+            builder = builder.token(token);
+        }
+        builder.build()
+    }
+
+    fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
 
     /// Create a builder for custom configuration.
@@ -270,8 +303,7 @@ impl ControlClient {
     pub async fn health_check(&self) -> Result<HealthResponse, ControlClientError> {
         let url = format!("{}/control/health", self.base_url);
         let response = self
-            .client
-            .get(&url)
+            .authorize(self.client.get(&url))
             .send()
             .await
             .map_err(ControlClientError::HttpError)?;
@@ -295,8 +327,7 @@ impl ControlClient {
     pub async fn get_state(&self) -> Result<StateResponse, ControlClientError> {
         let url = format!("{}/control/state", self.base_url);
         let response = self
-            .client
-            .get(&url)
+            .authorize(self.client.get(&url))
             .send()
             .await
             .map_err(ControlClientError::HttpError)?;
@@ -320,8 +351,7 @@ impl ControlClient {
     pub async fn get_history(&self) -> Result<Vec<serde_json::Value>, ControlClientError> {
         let url = format!("{}/control/history", self.base_url);
         let response = self
-            .client
-            .get(&url)
+            .authorize(self.client.get(&url))
             .send()
             .await
             .map_err(ControlClientError::HttpError)?;
@@ -351,8 +381,7 @@ impl ControlClient {
         let body = MuteRequest { muted };
 
         let response = self
-            .client
-            .post(&url)
+            .authorize(self.client.post(&url))
             .json(&body)
             .send()
             .await
@@ -375,8 +404,7 @@ impl ControlClient {
         let url = format!("{}/control/barge_in", self.base_url);
 
         let response = self
-            .client
-            .post(&url)
+            .authorize(self.client.post(&url))
             .send()
             .await
             .map_err(ControlClientError::HttpError)?;
@@ -401,8 +429,7 @@ impl ControlClient {
         };
 
         let response = self
-            .client
-            .post(&url)
+            .authorize(self.client.post(&url))
             .json(&body)
             .send()
             .await
@@ -434,14 +461,14 @@ impl ControlClient {
         let url = format!("{}/control/events", self.base_url);
         let (tx, rx) = mpsc::channel(100);
         let client = self.client.clone();
+        let token = self.token.clone();
 
         tokio::spawn(async move {
-            let response = match client
-                .get(&url)
-                .header(header::ACCEPT, "text/event-stream")
-                .send()
-                .await
-            {
+            let mut request = client.get(&url).header(header::ACCEPT, "text/event-stream");
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
                 Ok(resp) => resp,
                 Err(e) => {
                     error!(target: "control_client", "Failed to connect to SSE stream: {}", e);

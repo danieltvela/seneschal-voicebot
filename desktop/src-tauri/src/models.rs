@@ -99,9 +99,13 @@ fn client(timeout: Duration) -> reqwest::Client {
         .expect("failed to build model HTTP client")
 }
 
-async fn get_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Result<Value> {
-    let response = client(timeout)
-        .get(format!("{base_url}{path}"))
+async fn get_json(
+    base_url: &str,
+    token: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(client(timeout).get(format!("{base_url}{path}")), token)
         .send()
         .await?;
     let status = response.status();
@@ -112,9 +116,13 @@ async fn get_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Resu
     Ok(body)
 }
 
-async fn post_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Result<Value> {
-    let response = client(timeout)
-        .post(format!("{base_url}{path}"))
+async fn post_json(
+    base_url: &str,
+    token: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(client(timeout).post(format!("{base_url}{path}")), token)
         .json(&serde_json::json!({}))
         .send()
         .await?;
@@ -126,9 +134,13 @@ async fn post_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Res
     Ok(body)
 }
 
-async fn delete_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Result<Value> {
-    let response = client(timeout)
-        .delete(format!("{base_url}{path}"))
+async fn delete_json(
+    base_url: &str,
+    token: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(client(timeout).delete(format!("{base_url}{path}")), token)
         .send()
         .await?;
     let status = response.status();
@@ -182,66 +194,78 @@ fn model_error_message(body: &Value, status: reqwest::StatusCode) -> String {
     }
 }
 
-pub async fn catalog(base_url: &str) -> anyhow::Result<Value> {
-    get_json(base_url, "/control/models", QUICK_TIMEOUT).await
+pub async fn catalog(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    get_json(base_url, token, "/control/models", QUICK_TIMEOUT).await
 }
 
-pub async fn download_model(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn download_model(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/models/{id}/download"),
         DOWNLOAD_TIMEOUT,
     )
     .await
 }
 
-pub async fn cancel_model_download(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn cancel_model_download(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/models/{id}/cancel"),
         QUICK_TIMEOUT,
     )
     .await
 }
 
-pub async fn delete_model(base_url: &str, id: &str) -> anyhow::Result<Value> {
-    delete_json(base_url, &format!("/control/models/{id}"), QUICK_TIMEOUT).await
+pub async fn delete_model(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
+    delete_json(
+        base_url,
+        token,
+        &format!("/control/models/{id}"),
+        QUICK_TIMEOUT,
+    )
+    .await
 }
 
-pub async fn activate_model(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn activate_model(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/models/{id}/activate"),
         QUICK_TIMEOUT,
     )
     .await
 }
 
-pub async fn nemo_services(base_url: &str) -> anyhow::Result<Value> {
-    get_json(base_url, "/control/nemo/services", QUICK_TIMEOUT).await
+pub async fn nemo_services(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    get_json(base_url, token, "/control/nemo/services", QUICK_TIMEOUT).await
 }
 
-pub async fn nemo_start(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn nemo_start(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/nemo/services/{id}/start"),
         COMPOSE_TIMEOUT,
     )
     .await
 }
 
-pub async fn nemo_stop(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn nemo_stop(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/nemo/services/{id}/stop"),
         COMPOSE_TIMEOUT,
     )
     .await
 }
 
-pub async fn nemo_weights(base_url: &str, id: &str) -> anyhow::Result<Value> {
+pub async fn nemo_weights(base_url: &str, token: &str, id: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         &format!("/control/nemo/services/{id}/download-weights"),
         DOWNLOAD_TIMEOUT,
     )

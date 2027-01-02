@@ -36,6 +36,8 @@ final class CompanionViewModel: ObservableObject {
     @Published var selectedHost: String = ""
     @Published var selectedPort: String = "9090"
     @Published var selectedControlPort: String = "9001"
+    @Published var selectedControlToken: String = ""
+    @Published var selectedWsToken: String = ""
     @Published var isGenerating = false
     @Published var composerText: String = ""
 
@@ -121,6 +123,8 @@ final class CompanionViewModel: ObservableObject {
         self.selectedHost = self.discoveryManager.selectedHost
         self.selectedPort = self.discoveryManager.selectedPort
         self.selectedControlPort = self.discoveryManager.selectedControlPort
+        self.selectedControlToken = self.discoveryManager.selectedControlToken
+        self.selectedWsToken = self.discoveryManager.selectedWsToken
 
         loadLocalHistory()
     }
@@ -160,13 +164,13 @@ final class CompanionViewModel: ObservableObject {
             return
         }
 
-        historyClient = HistoryClient(host: selectedHost, controlPort: selectedControlPort)
-        controlClient = ControlClient(host: selectedHost, controlPort: selectedControlPort)
-        controlSSE = ControlSSEClient(host: selectedHost, controlPort: selectedControlPort)
+        historyClient = HistoryClient(host: selectedHost, controlPort: selectedControlPort, token: selectedControlToken)
+        controlClient = ControlClient(host: selectedHost, controlPort: selectedControlPort, token: selectedControlToken)
+        controlSSE = ControlSSEClient(host: selectedHost, controlPort: selectedControlPort, token: selectedControlToken)
 
         startControlPlane(generation: generation)
 
-        webSocketManager = WebSocketManager(url: url)
+        webSocketManager = WebSocketManager(url: url, token: selectedWsToken)
         relayService = WatchRelayService(websocketManager: webSocketManager!)
         relayService?.setAudioCallback { [weak self] data in
             self?.handleIncomingAudio(data)
@@ -819,7 +823,7 @@ final class CompanionViewModel: ObservableObject {
             }
             stopMicOnly()
 
-        case .sessionStart, .bargeIn:
+        case .auth, .authOk, .sessionStart, .bargeIn:
             break
         }
     }

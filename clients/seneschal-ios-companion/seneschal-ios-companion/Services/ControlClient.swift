@@ -33,11 +33,21 @@ enum ControlClientError: Error, LocalizedError, Equatable {
 /// Synchronous-style REST helpers for the Control plane (not SSE).
 final class ControlClient: Sendable {
     private let baseURL: String
+    private let token: String
     private let session: URLSession
 
-    init(host: String, controlPort: String, session: URLSession = .shared) {
+    init(host: String, controlPort: String, token: String = "", session: URLSession = .shared) {
         self.baseURL = "http://\(host):\(controlPort)"
+        self.token = token
         self.session = session
+    }
+
+    private func authorizedRequest(url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
     }
 
     // MARK: - Health & state
@@ -86,9 +96,10 @@ final class ControlClient: Sendable {
 
     private func getJSON<T: Decodable>(path: String) async throws -> T {
         let requestURL = try url(path: path)
+        let request = authorizedRequest(url: requestURL)
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(from: requestURL)
+            (data, response) = try await session.data(for: request)
         } catch {
             throw ControlClientError.transport(error.localizedDescription)
         }
@@ -101,7 +112,7 @@ final class ControlClient: Sendable {
     }
 
     private func postEmpty(path: String) async throws {
-        var request = URLRequest(url: try url(path: path))
+        var request = authorizedRequest(url: try url(path: path))
         request.httpMethod = "POST"
         let (data, response): (Data, URLResponse)
         do {
@@ -113,7 +124,7 @@ final class ControlClient: Sendable {
     }
 
     private func postJSON(path: String, body: [String: Any]) async throws {
-        var request = URLRequest(url: try url(path: path))
+        var request = authorizedRequest(url: try url(path: path))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

@@ -86,9 +86,13 @@ fn client(timeout: Duration) -> reqwest::Client {
         .expect("failed to build audio HTTP client")
 }
 
-async fn get_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Result<Value> {
-    let response = client(timeout)
-        .get(format!("{base_url}{path}"))
+async fn get_json(
+    base_url: &str,
+    token: &str,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let response = crate::auth::bearer(client(timeout).get(format!("{base_url}{path}")), token)
         .send()
         .await?;
     let status = response.status();
@@ -101,12 +105,12 @@ async fn get_json(base_url: &str, path: &str, timeout: Duration) -> anyhow::Resu
 
 async fn post_json(
     base_url: &str,
+    token: &str,
     path: &str,
     body: Value,
     timeout: Duration,
 ) -> anyhow::Result<Value> {
-    let response = client(timeout)
-        .post(format!("{base_url}{path}"))
+    let response = crate::auth::bearer(client(timeout).post(format!("{base_url}{path}")), token)
         .json(&body)
         .send()
         .await?;
@@ -133,17 +137,18 @@ fn audio_error_message(body: &Value, status: reqwest::StatusCode) -> String {
     }
 }
 
-pub async fn devices(base_url: &str) -> anyhow::Result<Value> {
-    get_json(base_url, "/control/audio/devices", QUICK_TIMEOUT).await
+pub async fn devices(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    get_json(base_url, token, "/control/audio/devices", QUICK_TIMEOUT).await
 }
 
-pub async fn status(base_url: &str) -> anyhow::Result<Value> {
-    get_json(base_url, "/control/audio/status", QUICK_TIMEOUT).await
+pub async fn status(base_url: &str, token: &str) -> anyhow::Result<Value> {
+    get_json(base_url, token, "/control/audio/status", QUICK_TIMEOUT).await
 }
 
-pub async fn request_permission(base_url: &str) -> anyhow::Result<Value> {
+pub async fn request_permission(base_url: &str, token: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         "/control/audio/permission",
         serde_json::json!({}),
         QUICK_TIMEOUT,
@@ -151,9 +156,10 @@ pub async fn request_permission(base_url: &str) -> anyhow::Result<Value> {
     .await
 }
 
-pub async fn tts_preview(base_url: &str) -> anyhow::Result<Value> {
+pub async fn tts_preview(base_url: &str, token: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         "/control/audio/preview-tts",
         serde_json::json!({}),
         TTS_PREVIEW_TIMEOUT,
@@ -161,9 +167,10 @@ pub async fn tts_preview(base_url: &str) -> anyhow::Result<Value> {
     .await
 }
 
-pub async fn speaker_test(base_url: &str) -> anyhow::Result<Value> {
+pub async fn speaker_test(base_url: &str, token: &str) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         "/control/audio/speaker-test",
         serde_json::json!({}),
         PLAYBACK_TIMEOUT,
@@ -171,9 +178,14 @@ pub async fn speaker_test(base_url: &str) -> anyhow::Result<Value> {
     .await
 }
 
-pub async fn mic_test(base_url: &str, duration_secs: Option<u64>) -> anyhow::Result<Value> {
+pub async fn mic_test(
+    base_url: &str,
+    token: &str,
+    duration_secs: Option<u64>,
+) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         "/control/audio/mic-test",
         serde_json::json!({ "duration_secs": duration_secs }),
         CAPTURE_TEST_TIMEOUT,
@@ -181,9 +193,14 @@ pub async fn mic_test(base_url: &str, duration_secs: Option<u64>) -> anyhow::Res
     .await
 }
 
-pub async fn loopback_test(base_url: &str, duration_secs: Option<u64>) -> anyhow::Result<Value> {
+pub async fn loopback_test(
+    base_url: &str,
+    token: &str,
+    duration_secs: Option<u64>,
+) -> anyhow::Result<Value> {
     post_json(
         base_url,
+        token,
         "/control/audio/loopback",
         serde_json::json!({ "duration_secs": duration_secs }),
         CAPTURE_TEST_TIMEOUT,

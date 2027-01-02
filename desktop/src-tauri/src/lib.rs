@@ -1,4 +1,5 @@
 mod audio;
+mod auth;
 mod chat;
 mod control;
 mod daemon;
@@ -119,7 +120,7 @@ async fn refresh_chat_history(
     runtime: State<'_, Arc<AppRuntime>>,
     chat: State<'_, SharedChatHub>,
 ) -> Result<chat::ChatSnapshot, String> {
-    let entries = chat::fetch_history(&runtime.base_url())
+    let entries = chat::fetch_history(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())?;
     chat.replace_history(entries);
@@ -128,7 +129,7 @@ async fn refresh_chat_history(
 
 #[tauri::command]
 async fn send_chat_input(runtime: State<'_, Arc<AppRuntime>>, text: String) -> Result<(), String> {
-    chat::send_text_input(&runtime.base_url(), &text)
+    chat::send_text_input(&runtime.base_url(), &runtime.token(), &text)
         .await
         .map_err(|error| error.to_string())
 }
@@ -137,7 +138,7 @@ async fn send_chat_input(runtime: State<'_, Arc<AppRuntime>>, text: String) -> R
 async fn get_onboarding_defaults(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    settings::get_onboarding_defaults(&runtime.base_url())
+    settings::get_onboarding_defaults(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -173,7 +174,7 @@ fn set_onboarding_greeting(
 
 #[tauri::command]
 async fn get_settings(runtime: State<'_, Arc<AppRuntime>>) -> Result<serde_json::Value, String> {
-    settings::get_config(&runtime.base_url())
+    settings::get_config(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -183,7 +184,7 @@ async fn validate_settings(
     runtime: State<'_, Arc<AppRuntime>>,
     patch: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    settings::validate_config(&runtime.base_url(), &patch)
+    settings::validate_config(&runtime.base_url(), &runtime.token(), &patch)
         .await
         .map_err(|error| error.to_string())
 }
@@ -193,7 +194,7 @@ async fn apply_settings(
     runtime: State<'_, Arc<AppRuntime>>,
     patch: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let result = settings::apply_config(&runtime.base_url(), &patch)
+    let result = settings::apply_config(&runtime.base_url(), &runtime.token(), &patch)
         .await
         .map_err(|error| error.to_string())?;
     // The wire token is `restart` (issue #33 ADR originally said
@@ -212,7 +213,7 @@ async fn apply_settings(
 async fn get_audio_devices(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    audio::devices(&runtime.base_url())
+    audio::devices(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -221,7 +222,7 @@ async fn get_audio_devices(
 async fn get_audio_status(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    audio::status(&runtime.base_url())
+    audio::status(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -230,21 +231,21 @@ async fn get_audio_status(
 async fn request_audio_permission(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    audio::request_permission(&runtime.base_url())
+    audio::request_permission(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn tts_preview(runtime: State<'_, Arc<AppRuntime>>) -> Result<serde_json::Value, String> {
-    audio::tts_preview(&runtime.base_url())
+    audio::tts_preview(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn speaker_test(runtime: State<'_, Arc<AppRuntime>>) -> Result<serde_json::Value, String> {
-    audio::speaker_test(&runtime.base_url())
+    audio::speaker_test(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -254,7 +255,7 @@ async fn mic_test(
     runtime: State<'_, Arc<AppRuntime>>,
     duration_secs: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    audio::mic_test(&runtime.base_url(), duration_secs)
+    audio::mic_test(&runtime.base_url(), &runtime.token(), duration_secs)
         .await
         .map_err(|error| error.to_string())
 }
@@ -264,14 +265,14 @@ async fn loopback_test(
     runtime: State<'_, Arc<AppRuntime>>,
     duration_secs: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    audio::loopback_test(&runtime.base_url(), duration_secs)
+    audio::loopback_test(&runtime.base_url(), &runtime.token(), duration_secs)
         .await
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 async fn get_models(runtime: State<'_, Arc<AppRuntime>>) -> Result<serde_json::Value, String> {
-    models::catalog(&runtime.base_url())
+    models::catalog(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -281,7 +282,7 @@ async fn download_model(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::download_model(&runtime.base_url(), &id)
+    models::download_model(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -291,7 +292,7 @@ async fn cancel_model_download(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::cancel_model_download(&runtime.base_url(), &id)
+    models::cancel_model_download(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -301,7 +302,7 @@ async fn delete_model(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::delete_model(&runtime.base_url(), &id)
+    models::delete_model(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -314,7 +315,7 @@ async fn activate_model(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    let result = models::activate_model(&runtime.base_url(), &id)
+    let result = models::activate_model(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())?;
     if result.get("tier").and_then(|tier| tier.as_str()) == Some("restart") {
@@ -331,7 +332,7 @@ async fn activate_model(
 async fn get_nemo_services(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    models::nemo_services(&runtime.base_url())
+    models::nemo_services(&runtime.base_url(), &runtime.token())
         .await
         .map_err(|error| error.to_string())
 }
@@ -341,7 +342,7 @@ async fn start_nemo_service(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::nemo_start(&runtime.base_url(), &id)
+    models::nemo_start(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -351,7 +352,7 @@ async fn stop_nemo_service(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::nemo_stop(&runtime.base_url(), &id)
+    models::nemo_stop(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -361,7 +362,7 @@ async fn download_nemo_weights(
     runtime: State<'_, Arc<AppRuntime>>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    models::nemo_weights(&runtime.base_url(), &id)
+    models::nemo_weights(&runtime.base_url(), &runtime.token(), &id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -433,6 +434,7 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
 
     let bridge = ControlBridge::new(
         base_url,
+        runtime.token(),
         Arc::clone(&status_hub),
         Arc::clone(&audio_hub),
         Arc::clone(&model_hub),

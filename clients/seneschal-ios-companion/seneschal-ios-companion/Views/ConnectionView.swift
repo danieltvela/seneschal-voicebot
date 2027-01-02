@@ -12,11 +12,15 @@ struct ConnectionControlsView: View {
     @State private var tempHost = ""
     @State private var tempPort = ""
     @State private var tempControlPort = ""
+    @State private var tempControlToken = ""
+    @State private var tempWsToken = ""
 
     private enum Defaults {
         static let hostKey = "lastUsedHost"
         static let portKey = "lastUsedPort"
         static let controlPortKey = "lastUsedControlPort"
+        static let controlTokenKey = "lastUsedControlToken"
+        static let wsTokenKey = "lastUsedWsToken"
     }
 
     var body: some View {
@@ -40,10 +44,22 @@ struct ConnectionControlsView: View {
                     .accessibilityIdentifier("controlPortTextField")
                     .accessibilityLabel("Control port")
                     .accessibilityHint("Control API port, usually 9001")
+
+                SecureField("Control Token", text: $tempControlToken)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("controlTokenField")
+                    .accessibilityLabel("Control access token")
+
+                SecureField("WebSocket Token", text: $tempWsToken)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("wsTokenField")
+                    .accessibilityLabel("WebSocket access token")
             } header: {
                 Text("Server")
             } footer: {
-                Text("WS carries mic and TTS audio. Control carries status, mute, text, and timeline events.")
+                Text("WS carries mic and TTS audio. Control carries status, mute, text, and timeline events. Tokens are sent only in headers/auth messages; never enter them in URLs.")
                     .font(.footnote)
             }
 
@@ -54,6 +70,8 @@ struct ConnectionControlsView: View {
                     vm.selectedHost = tempHost
                     vm.selectedPort = tempPort
                     vm.selectedControlPort = tempControlPort
+                    vm.selectedControlToken = tempControlToken
+                    vm.selectedWsToken = tempWsToken
                     Task { await vm.connect() }
                 }
                 .accessibilityIdentifier("connectButton")
@@ -80,12 +98,16 @@ struct ConnectionControlsView: View {
         tempHost = UserDefaults.standard.string(forKey: Defaults.hostKey) ?? vm.selectedHost
         tempPort = UserDefaults.standard.string(forKey: Defaults.portKey) ?? vm.selectedPort
         tempControlPort = UserDefaults.standard.string(forKey: Defaults.controlPortKey) ?? vm.selectedControlPort
+        tempControlToken = UserDefaults.standard.string(forKey: Defaults.controlTokenKey) ?? vm.selectedControlToken
+        tempWsToken = UserDefaults.standard.string(forKey: Defaults.wsTokenKey) ?? vm.selectedWsToken
     }
 
     private func saveConnectionSettings() {
         UserDefaults.standard.set(tempHost, forKey: Defaults.hostKey)
         UserDefaults.standard.set(tempPort, forKey: Defaults.portKey)
         UserDefaults.standard.set(tempControlPort, forKey: Defaults.controlPortKey)
+        UserDefaults.standard.set(tempControlToken, forKey: Defaults.controlTokenKey)
+        UserDefaults.standard.set(tempWsToken, forKey: Defaults.wsTokenKey)
     }
 
     private func dismissKeyboard() {

@@ -186,9 +186,19 @@ non-blocking so disk I/O never stalls the microphone or playback callbacks.
 | `SPEAKER_ENABLED` | `true` | Enable/disable speaker verification at runtime (`0`/`false` = disabled, `1`/`true` = enabled). When disabled, the speaker model is not loaded and the associated 50-200ms latency per utterance is avoided. |
 | `AMBIENT_CLEAR_SECS` | `300` | Seconds of inactivity in Active mode before auto-switching to Ambient. `0` disables the inactivity transition; `SPEAKER_AMBIENT_TRIGGER` and explicit mode changes still apply. |
 | `SPEAKER_AMBIENT_TRIGGER` | `3` | Consecutive non-main-speaker segments before auto-switching Active → Ambient (only with speaker verification enabled). |
-| `WS_PORT` | `9090` | WebSocket server port for remote audio (`--features remote`). Companion mic/TTS path. |
-| `CONTROL_PORT` | — (optional) | HTTP/SSE Control API port (`--features control`). Recommended **9001** for iOS companion dual-channel. Binds `0.0.0.0` by default. See [`IOS_COMPANION.md`](IOS_COMPANION.md). |
-| `CONTROL_HOST` | `0.0.0.0` | Control API bind address. The desktop shell sets `127.0.0.1` for packaged installs; headless/companion defaults are unchanged. |
+| `WS_PORT` | — (disabled) | WebSocket server port for remote audio (`--features remote`). Requires `WS_ACCESS_TOKEN`. See [`IOS_COMPANION.md`](IOS_COMPANION.md). |
+| `WS_HOST` | `127.0.0.1` | Remote WebSocket bind address. Use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
+| `WS_ACCESS_TOKEN` | — (required when `WS_PORT` set) | Secret token for the WebSocket handshake (`Authorization: Bearer` or first `auth` message); at least 32 clean characters. Never accepted in query strings, never logged, never shown in Settings/`seneschal_help`. |
+| `WS_ALLOWED_HOSTS` | — | Comma-separated extra `Host` values accepted by the remote WebSocket server (loopback and IP literals are allowed by default). |
+| `WS_ALLOWED_ORIGINS` | — | Comma-separated extra `Origin` values accepted by the remote WebSocket server. |
+| `WS_MAX_FRAME_BYTES` | `65536` | Maximum WebSocket frame size. |
+| `WS_MAX_MESSAGE_BYTES` | `65536` | Maximum WebSocket message size. |
+| `WS_PREAUTH_TIMEOUT_SECS` | `5` | Seconds an unauthenticated WebSocket client has to send `auth` before being disconnected. |
+| `CONTROL_PORT` | — (optional) | HTTP/SSE Control API port (`--features control`). Recommended **9001** for iOS companion dual-channel. Requires `CONTROL_ACCESS_TOKEN`. See [`IOS_COMPANION.md`](IOS_COMPANION.md). |
+| `CONTROL_HOST` | `127.0.0.1` | Control API bind address. Loopback by default; `0.0.0.0` is an explicit LAN choice. |
+| `CONTROL_ACCESS_TOKEN` | — (required when `CONTROL_PORT` set) | Secret bearer token for every Control route; at least 32 clean characters. Send as `Authorization: Bearer`; never in query strings. Never logged or shown in Settings/`seneschal_help`. |
+| `CONTROL_ALLOWED_HOSTS` | — | Comma-separated extra `Host` values accepted by Control. |
+| `CONTROL_ALLOWED_ORIGINS` | — | Comma-separated extra `Origin` values accepted by Control. |
 | `PRESENTATION_PORT` | — (optional) | Dedicated read-only Presentation Board HTTP/SSE port (issue #47; requires `--features control`). Independent from Control; unset = disabled. See [`design/47-presentation-board.md`](design/47-presentation-board.md). |
 | `PRESENTATION_HOST` | `127.0.0.1` | Presentation Board bind address. Use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
 | `PRESENTATION_ACCESS_TOKEN` | — (required when port set) | Secret login token for the Presentation Board; at least 32 characters. Never exposed in Settings, logs or `seneschal_help`. Rotate by changing the env/TOML and restarting. |

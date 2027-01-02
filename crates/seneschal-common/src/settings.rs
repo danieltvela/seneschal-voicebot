@@ -130,11 +130,21 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_port: Option<Option<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_port: Option<Option<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_port: Option<Option<u16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_max_frame_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_max_message_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_preauth_timeout_secs: Option<u64>,
 }
 
 /// One Settings field on the wire.
@@ -472,6 +482,13 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         tier: SettingTier::Restart,
     },
     SettingSpec {
+        key: "control_host",
+        label: "Control host",
+        category: "network",
+        env_var: "CONTROL_HOST",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
         key: "presentation_port",
         label: "Presentation Board port",
         category: "network",
@@ -490,6 +507,34 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         label: "WebSocket port",
         category: "network",
         env_var: "WS_PORT",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "ws_host",
+        label: "WebSocket host",
+        category: "network",
+        env_var: "WS_HOST",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "ws_max_frame_bytes",
+        label: "WebSocket max frame bytes",
+        category: "network",
+        env_var: "WS_MAX_FRAME_BYTES",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "ws_max_message_bytes",
+        label: "WebSocket max message bytes",
+        category: "network",
+        env_var: "WS_MAX_MESSAGE_BYTES",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
+        key: "ws_preauth_timeout_secs",
+        label: "WebSocket pre-auth timeout",
+        category: "network",
+        env_var: "WS_PREAUTH_TIMEOUT_SECS",
         tier: SettingTier::Restart,
     },
 ];
@@ -580,9 +625,14 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
             serde_json::json!(config.device_controls_device_filter)
         }
         "control_port" => serde_json::json!(config.control_port),
+        "control_host" => serde_json::json!(config.control_host),
         "presentation_port" => serde_json::json!(config.presentation_port),
         "presentation_host" => serde_json::json!(config.presentation_host),
         "ws_port" => serde_json::json!(config.ws_port),
+        "ws_host" => serde_json::json!(config.ws_host),
+        "ws_max_frame_bytes" => serde_json::json!(config.ws_max_frame_bytes),
+        "ws_max_message_bytes" => serde_json::json!(config.ws_max_message_bytes),
+        "ws_preauth_timeout_secs" => serde_json::json!(config.ws_preauth_timeout_secs),
         _ => serde_json::Value::Null,
     }
 }

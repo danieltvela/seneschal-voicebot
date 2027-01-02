@@ -20,14 +20,24 @@ struct HistoryMessage: Codable, Identifiable {
 
 class HistoryClient {
     private let baseURL: String
+    private let token: String
 
-    init(host: String, controlPort: String) {
+    init(host: String, controlPort: String, token: String = "") {
         self.baseURL = "http://\(host):\(controlPort)"
+        self.token = token
+    }
+
+    private func fetch(url: URL) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: url)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return try await URLSession.shared.data(for: request)
     }
 
     func fetchSessions() async throws -> [SessionInfo] {
         let url = URL(string: "\(baseURL)/control/sessions")!
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await fetch(url: url)
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
             throw URLError(.badServerResponse)
@@ -43,7 +53,7 @@ class HistoryClient {
 
     func fetchMessages(sessionId: String) async throws -> [StoredMessage] {
         let url = URL(string: "\(baseURL)/control/sessions/\(sessionId)/messages")!
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await fetch(url: url)
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
             throw URLError(.badServerResponse)

@@ -3042,9 +3042,27 @@ async fn async_main() -> Result<()> {
             #[cfg(feature = "control")]
             control_broadcast_tx: control_broadcast.tx.clone(),
         });
+        let ws_host = config
+            .ws_host
+            .parse::<std::net::IpAddr>()
+            .context("Invalid WS_HOST")?;
+        let ws_security =
+            seneschal_remote::remote::server::RemoteSecurity::new(config.ws_access_token.clone())
+                .with_bind_host(ws_host)
+                .with_allowed_hosts(config.ws_allowed_hosts.clone())
+                .with_allowed_origins(config.ws_allowed_origins.clone())
+                .with_max_frame_bytes(config.ws_max_frame_bytes)
+                .with_max_message_bytes(config.ws_max_message_bytes)
+                .with_preauth_timeout(std::time::Duration::from_secs(
+                    config.ws_preauth_timeout_secs,
+                ));
         tokio::spawn(async move {
-            if let Err(e) =
-                seneschal_remote::remote::server::start_server(ws_port, remote_state).await
+            if let Err(e) = seneschal_remote::remote::server::start_server_with_security(
+                ws_port,
+                remote_state,
+                ws_security,
+            )
+            .await
             {
                 error!(target: "remote", "WebSocket server error: {e}");
             }
@@ -3098,9 +3116,24 @@ async fn async_main() -> Result<()> {
             models: Some(models_control),
             gpu_available: !gpu_devices.is_empty(),
         });
+        let control_host = config
+            .control_host
+            .parse::<std::net::IpAddr>()
+            .context("Invalid CONTROL_HOST")?;
+        let control_security = seneschal_control::control::security::ControlSecurity::new(
+            config.control_access_token.clone(),
+        )
+        .with_bind_host(control_host)
+        .with_port(ctrl_port)
+        .with_allowed_hosts(config.control_allowed_hosts.clone())
+        .with_allowed_origins(config.control_allowed_origins.clone());
         tokio::spawn(async move {
-            if let Err(e) =
-                seneschal_control::control::api::start_control_server(ctrl_port, ctrl_state).await
+            if let Err(e) = seneschal_control::control::api::start_control_server_with_security(
+                ctrl_port,
+                ctrl_state,
+                Arc::new(control_security),
+            )
+            .await
             {
                 error!(target: "control", "Control API error: {e}");
             }

@@ -434,11 +434,13 @@ fn client(timeout: Duration) -> reqwest::Client {
         .expect("failed to build chat HTTP client")
 }
 
-async fn get_json(base_url: &str, path: &str) -> anyhow::Result<serde_json::Value> {
-    let response = client(HISTORY_TIMEOUT)
-        .get(format!("{base_url}{path}"))
-        .send()
-        .await?;
+async fn get_json(base_url: &str, token: &str, path: &str) -> anyhow::Result<serde_json::Value> {
+    let response = crate::auth::bearer(
+        client(HISTORY_TIMEOUT).get(format!("{base_url}{path}")),
+        token,
+    )
+    .send()
+    .await?;
     let status = response.status();
     let body: serde_json::Value = response.json().await?;
     if !status.is_success() {
@@ -449,8 +451,8 @@ async fn get_json(base_url: &str, path: &str) -> anyhow::Result<serde_json::Valu
 
 /// Active-session history, mapped to the same shape as live events. Historical
 /// users have no persisted origin; the TUI uses `Text` as that default.
-pub async fn fetch_history(base_url: &str) -> anyhow::Result<Vec<ChatEntry>> {
-    let session_value = get_json(base_url, "/control/sessions").await?;
+pub async fn fetch_history(base_url: &str, token: &str) -> anyhow::Result<Vec<ChatEntry>> {
+    let session_value = get_json(base_url, token, "/control/sessions").await?;
     let sessions: Vec<SessionWire> = serde_json::from_value(session_value)?;
     let session = sessions
         .iter()
@@ -460,6 +462,7 @@ pub async fn fetch_history(base_url: &str) -> anyhow::Result<Vec<ChatEntry>> {
 
     let message_value = get_json(
         base_url,
+        token,
         &format!("/control/sessions/{}/messages", session.id),
     )
     .await?;
@@ -490,19 +493,21 @@ pub async fn fetch_history(base_url: &str) -> anyhow::Result<Vec<ChatEntry>> {
 }
 
 /// History failure must not take the whole Control connection down.
-pub async fn rehydrate_history(base_url: &str, hub: &ChatHub) {
-    match fetch_history(base_url).await {
+pub async fn rehydrate_history(base_url: &str, token: &str, hub: &ChatHub) {
+    match fetch_history(base_url, token).await {
         Ok(entries) => hub.replace_history(entries),
         Err(error) => warn!(target: "desktop_chat", "chat history refresh failed: {error:#}"),
     }
 }
 
-pub async fn send_text_input(base_url: &str, text: &str) -> anyhow::Result<()> {
-    let response = client(INPUT_TIMEOUT)
-        .post(format!("{base_url}/control/input"))
-        .json(&serde_json::json!({ "text": text }))
-        .send()
-        .await?;
+pub async fn send_text_input(base_url: &str, token: &str, text: &str) -> anyhow::Result<()> {
+    let response = crate::auth::bearer(
+        client(INPUT_TIMEOUT).post(format!("{base_url}/control/input")),
+        token,
+    )
+    .json(&serde_json::json!({ "text": text }))
+    .send()
+    .await?;
     let status = response.status();
     if status.is_success() {
         return Ok(());

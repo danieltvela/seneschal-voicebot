@@ -16,6 +16,7 @@ pub struct AppRuntime {
     app: AppHandle,
     pub(crate) status: SharedStatusHub,
     control_port: u16,
+    control_token: String,
     restart_tx: watch::Sender<u64>,
     restart_lock: Mutex<()>,
     child: Mutex<Option<tauri_plugin_shell::process::CommandChild>>,
@@ -38,10 +39,12 @@ impl AppRuntime {
         onboarding_active: bool,
     ) -> Self {
         let (exit_tx, _) = watch::channel(0u64);
+        let control_token = generate_control_token();
         Self {
             app,
             status,
             control_port,
+            control_token,
             restart_tx,
             restart_lock: Mutex::new(()),
             child: Mutex::new(None),
@@ -69,6 +72,10 @@ impl AppRuntime {
 
     pub(crate) fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    pub(crate) fn token(&self) -> String {
+        self.control_token.clone()
     }
 
     pub async fn start(&self) -> Result<(), String> {
@@ -108,10 +115,11 @@ impl AppRuntime {
             .map_err(|error| format!("failed to resolve Seneschal sidecar: {error}"))?;
         command = command
             .env("CONTROL_PORT", self.control_port.to_string())
-            // Packaged desktop installs must not expose the unauthenticated
-            // Control API to the LAN; the default remains 0.0.0.0 for headless
-            // use and companions.
+            // The Control API is authenticated even on loopback (issue #52).
+            // The shell generates a per-run token and passes it to both the
+            // sidecar and its own REST/SSE clients.
             .env("CONTROL_HOST", "127.0.0.1")
+            .env("CONTROL_ACCESS_TOKEN", &self.control_token)
             .env(
                 "SENECHAL_CONFIG_FILE",
                 self.config_path.to_string_lossy().into_owned(),
@@ -322,6 +330,38 @@ pub fn spawn_status_emitter(app: AppHandle, status: SharedStatusHub) {
             }
         }
     });
+}
+
+/// Generate a 256-bit hex token from the OS CSPRNG for the loopback sidecar.
+fn generate_control_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+        && file.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    // Fallback for non-Unix targets: still 64 hex characters, derived from
+    // process-specific entropy. Desktop packaging targets macOS/Linux where
+    // /dev/urandom is always available.
+    let seed = format!(
+        "{}{}{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default(),
+        std::thread::current().id()
+    );
+    let mut out = String::new();
+    for byte in seed.as_bytes() {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    while out.len() < 64 {
+        out.push_str("5a");
+    }
+    out.truncate(64);
+    out
 }
 
 #[cfg(test)]

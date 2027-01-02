@@ -35,6 +35,7 @@ final class WebSocketManager: ObservableObject {
     private var session: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private let url: URL
+    private let token: String
     private var messageContinuation: AsyncStream<RemoteMessage>.Continuation?
     private var errorContinuation: AsyncStream<Error>.Continuation?
     private var audioContinuation: AsyncStream<Data>.Continuation?
@@ -46,11 +47,12 @@ final class WebSocketManager: ObservableObject {
     private let maxReconnectAttempts = 5
     private let baseReconnectDelay: TimeInterval = 1.0
     private var isManuallyDisconnected = false
-    
-    init(url: URL) {
+
+    init(url: URL, token: String = "") {
         self.url = url
+        self.token = token
     }
-    
+
     var messages: AsyncStream<RemoteMessage> {
         if messageStream == nil {
             messageStream = AsyncStream { continuation in
@@ -59,7 +61,7 @@ final class WebSocketManager: ObservableObject {
         }
         return messageStream!
     }
-    
+
     var errors: AsyncStream<Error> {
         if errorStream == nil {
             errorStream = AsyncStream { continuation in
@@ -68,7 +70,7 @@ final class WebSocketManager: ObservableObject {
         }
         return errorStream!
     }
-    
+
     var audioData: AsyncStream<Data> {
         if audioStream == nil {
             audioStream = AsyncStream { continuation in
@@ -77,35 +79,38 @@ final class WebSocketManager: ObservableObject {
         }
         return audioStream!
     }
-    
+
     func connect() async {
         isManuallyDisconnected = false
-        
+
         guard state != .connected else {
             errorMessage = "Already connected"
             return
         }
-        
+
         state = .connecting
         errorMessage = nil
-        
+
         if session == nil {
             session = URLSession(configuration: .default, delegate: nil, delegateQueue: nil)
         }
-        
+
         webSocketTask = session?.webSocketTask(with: url)
-        
+
         guard let webSocketTask else {
             await self.handleConnectionError(NSError(domain: "WebSocketManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create WebSocket task"]))
             return
         }
-        
+
         webSocketTask.resume()
-        
+
         do {
+            if !token.isEmpty {
+                try await send(.auth(token: token))
+            }
             let startMessage = RemoteMessage.sessionStart(sampleRate: 16000)
             try await send(startMessage)
-            
+
             for try await message in webSocketTask.messages {
                 await self.handleIncomingMessage(message)
             }
@@ -113,7 +118,7 @@ final class WebSocketManager: ObservableObject {
             await self.handleConnectionError(error)
         }
     }
-    
+
     func disconnect() {
         isManuallyDisconnected = true
         cancelReconnect()
@@ -121,7 +126,7 @@ final class WebSocketManager: ObservableObject {
         webSocketTask = nil
         state = .disconnected
     }
-    
+
     func send(_ message: RemoteMessage) async throws {
         guard let webSocketTask else {
             throw WebSocketError.sendFailed
@@ -140,7 +145,7 @@ final class WebSocketManager: ObservableObject {
             }
         }
     }
-    
+
     func send(audioData: Data) async throws {
         guard let webSocketTask else {
             throw WebSocketError.sendFailed
@@ -156,11 +161,11 @@ final class WebSocketManager: ObservableObject {
             }
         }
     }
-    
+
     func bargeIn() async throws {
         try await send(.bargeIn)
     }
-    
+
     private static func formatBuffer(_ data: Data) -> String {
         let preview = 10
         guard data.count > preview * 2 else {
@@ -170,20 +175,20 @@ final class WebSocketManager: ObservableObject {
         let tail = data.suffix(preview).map { String(format: "%02x", $0) }.joined()
         return "[\(head) ... \(tail)]"
     }
-    
+
     private func handleIncomingMessage(_ webSocketMessage: URLSessionWebSocketTask.Message) async {
         switch webSocketMessage {
         case .data(let data):
             // The server sends TTS audio as binary frames. JSON messages arrive as .string.
             Self.logger.info("WS recv binary: \(data.count) bytes")
             audioContinuation?.yield(data)
-            
+
         case .string(let string):
             do {
                 let data = string.data(using: .utf8)!
                 let message = try RemoteMessage.parse(data)
                 messageContinuation?.yield(message)
-                
+
                 if case .sessionReady = message {
                     state = .connected
                     reconnectAttempt = 0
@@ -198,10 +203,10 @@ final class WebSocketManager: ObservableObject {
             break
         }
     }
-    
+
     private func handleConnectionError(_ error: Error) async {
         guard !isManuallyDisconnected else { return }
-        
+
         let nsError = error as NSError
         // NSURLErrorBadServerResponse (-1011) is what URLSession reports when the
         // server returns a non-101 status code during the WebSocket handshake.
@@ -219,10 +224,10 @@ final class WebSocketManager: ObservableObject {
             errorContinuation?.yield(WebSocketError.connectionFailed(409))
             return
         }
-        
+
         errorMessage = error.localizedDescription
         state = .failed(error.localizedDescription)
-        
+
         if !isManuallyDisconnected && reconnectAttempt < maxReconnectAttempts {
             let delay = baseReconnectDelay * Double(reconnectAttempt)
             reconnectAttempt += 1
@@ -232,7 +237,7 @@ final class WebSocketManager: ObservableObject {
             }
         }
     }
-    
+
     private func cancelReconnect() {
         reconnectTimer?.invalidate()
         reconnectTimer = nil

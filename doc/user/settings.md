@@ -78,6 +78,15 @@ cambiarse desde Settings ni desde `seneschal_manage`: para rotarlo, edita el
 archivo o la variable y reinicia. El tablero solo muestra que la autenticación
 está activada.
 
+`CONTROL_ACCESS_TOKEN` y `WS_ACCESS_TOKEN` protegen respectivamente la Control
+API y el WebSocket remoto. Se configuran por entorno o TOML, requieren al menos
+32 caracteres y quedan fuera de Settings, `seneschal_manage`, los logs y las
+instantáneas de capacidades; para rotarlos se edita el archivo o la variable y
+se reinicia. `CONTROL_HOST`, `WS_HOST`, los límites WebSocket y los puertos
+asociados sí aparecen en Settings con tier `restart`. `CONTROL_ALLOWED_HOSTS`,
+`CONTROL_ALLOWED_ORIGINS`, `WS_ALLOWED_HOSTS` y `WS_ALLOWED_ORIGINS` son
+listas separadas por comas solo de archivo/entorno.
+
 ## Cambios asistidos con aprobación
 
 Seneschal puede preparar cambios de configuración desde la conversación:
