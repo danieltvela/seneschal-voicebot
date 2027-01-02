@@ -224,10 +224,12 @@ print(s.getsockname()[1])
 s.close()
 PY
 )
+CONTROL_TOKEN="smoke-token-0123456789abcdef0123456789abcdef"
 env \
     "XDG_RUNTIME_DIR=$TMP/runtime" \
     "CONTROL_PORT=$DAEMON_PORT" \
     "CONTROL_HOST=127.0.0.1" \
+    "CONTROL_ACCESS_TOKEN=$CONTROL_TOKEN" \
     "AUDIO_INPUT_DEVICE=__seneschal_no_input__" \
     "AUDIO_OUTPUT_DEVICE=__seneschal_no_output__" \
     "SENESCHAL_DEFER_STARTUP_GREETING=1" \
@@ -244,7 +246,8 @@ for _ in $(seq 1 300); do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
         fail "daemon exited before reaching ready state"
     fi
-    if "$REAL_CURL" -fsS "http://127.0.0.1:$DAEMON_PORT/control/health" >/dev/null 2>&1; then
+    if "$REAL_CURL" -fsS -H "Authorization: Bearer $CONTROL_TOKEN" \
+        "http://127.0.0.1:$DAEMON_PORT/control/health" >/dev/null 2>&1; then
         READY=1
         break
     fi
@@ -253,11 +256,13 @@ done
 [ "$READY" = "1" ] || fail "daemon did not reach Control health ready state"
 echo "  daemon ready on Control port $DAEMON_PORT"
 
-STATE="$( "$REAL_CURL" -fsS "http://127.0.0.1:$DAEMON_PORT/control/state" )"
+STATE="$( "$REAL_CURL" -fsS -H "Authorization: Bearer $CONTROL_TOKEN" \
+    "http://127.0.0.1:$DAEMON_PORT/control/state" )"
 echo "  initial state: $STATE"
 
 HTTP_CODE="$( "$REAL_CURL" -sS -o /dev/null -w '%{http_code}' \
-    -X POST -H 'Content-Type: application/json' \
+    -X POST -H "Authorization: Bearer $CONTROL_TOKEN" \
+    -H 'Content-Type: application/json' \
     -d '{"text":"Hola"}' \
     "http://127.0.0.1:$DAEMON_PORT/control/input" )"
 [ "$HTTP_CODE" = "204" ] || fail "POST /control/input returned HTTP $HTTP_CODE"
@@ -267,7 +272,8 @@ for _ in $(seq 1 300); do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
         fail "daemon exited during mock turn"
     fi
-    HISTORY="$("$REAL_CURL" -fsS "http://127.0.0.1:$DAEMON_PORT/control/history" 2>/dev/null || true)"
+    HISTORY="$("$REAL_CURL" -fsS -H "Authorization: Bearer $CONTROL_TOKEN" \
+        "http://127.0.0.1:$DAEMON_PORT/control/history" 2>/dev/null || true)"
     if grep -q 'Respuesta simulada\.' <<< "$HISTORY"; then
         TURN_OK=1
         break
