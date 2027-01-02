@@ -127,10 +127,7 @@ async fn refresh_chat_history(
 }
 
 #[tauri::command]
-async fn send_chat_input(
-    runtime: State<'_, Arc<AppRuntime>>,
-    text: String,
-) -> Result<(), String> {
+async fn send_chat_input(runtime: State<'_, Arc<AppRuntime>>, text: String) -> Result<(), String> {
     chat::send_text_input(&runtime.base_url(), &text)
         .await
         .map_err(|error| error.to_string())

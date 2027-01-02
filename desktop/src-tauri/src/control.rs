@@ -233,16 +233,7 @@ impl ControlBridge {
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(frame) = buffer.next_event() {
                 if let Some(event) = parse_control_event(&frame)
-                    && Self::apply_event(
-                        status,
-                        audio,
-                        models,
-                        chat,
-                        base_url,
-                        client,
-                        event,
-                    )
-                    .await
+                    && Self::apply_event(status, audio, models, chat, base_url, client, event).await
                 {
                     // Lag already lost deltas: reconnect so history is loaded
                     // before the next live event is consumed.
@@ -679,10 +670,9 @@ mod tests {
 
     #[test]
     fn state_wire_accepts_legacy_payload_without_conversation_mode() {
-        let wire: StateWire = serde_json::from_str(
-            r#"{"state":"idle","utterance_id":null,"tts_muted":false}"#,
-        )
-        .expect("legacy state");
+        let wire: StateWire =
+            serde_json::from_str(r#"{"state":"idle","utterance_id":null,"tts_muted":false}"#)
+                .expect("legacy state");
         assert_eq!(wire.conversation_mode, None);
 
         let wire: StateWire = serde_json::from_str(

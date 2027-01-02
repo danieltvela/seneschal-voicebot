@@ -33,8 +33,14 @@ of the desktop release matrix yet.
 
 | Platform | Feature flags | TTS backend |
 |----------|--------------|-------------|
-| macOS Apple Silicon | `--features speech,avspeech,tui,parakeet` | AVSpeechSynthesizer (system, no models needed) |
+| macOS Apple Silicon | `--features speech,avspeech,tui,parakeet,eot-smart-turn` | AVSpeechSynthesizer (system, no models needed) |
 | Linux x86_64 | `--features kokoro,phonon,eot-smart-turn` | Phonon 40m CPU (installer default) or Kokoro fallback |
+
+Desktop sidecar feature sets come from `desktop/scripts/build-sidecar.sh`:
+macOS Apple Silicon builds `control,avspeech,speech,openai-tts,eot-smart-turn`,
+macOS Intel builds `control,avspeech,speech,openai-tts`, and Linux x86_64
+builds `control,kokoro,phonon,openai-tts,eot-smart-turn`. CI checks every one
+of these release-shaped builds on pull requests.
 
 macOS Intel is **not released**: ONNX Runtime (>= 1.24) and `ort-sys` no
 longer publish binaries for Intel macOS, so the `parakeet` STT feature
@@ -49,9 +55,11 @@ bundled**. Users are expected to have them installed separately.
 ## GitHub Releases (Canonical / Public)
 
 This is the primary release path.  The workflow at `.github/workflows/release.yml`
-runs automatically whenever you push a version tag.  It builds the CLI targets
-and the desktop bundles in a macOS/Linux matrix, signs/notarizes macOS, and
-publishes signed desktop updater artifacts.
+runs automatically whenever you push a version tag.  Its `qa` job calls the same
+`.github/workflows/ci.yml` workflow used for PRs and pushes, and every packaging
+job requires that gate to pass.  It then builds the CLI targets and the desktop
+bundles in a macOS/Linux matrix, signs/notarizes macOS, and publishes signed
+desktop updater artifacts.
 
 ### Step-by-step
 
@@ -150,7 +158,7 @@ GitHub Actions.
 
 ```sh
 # Requires: Xcode Command Line Tools (xcode-select --install)
-cargo build --release --bin seneschal --features speech,avspeech,tui,parakeet
+cargo build --release --bin seneschal --features speech,avspeech,tui,parakeet,eot-smart-turn
 strip target/release/seneschal
 tar -czf voicebot-aarch64-apple-darwin.tar.gz -C target/release seneschal
 ```
@@ -172,7 +180,7 @@ strip target/release/seneschal
 # Build-time dependencies
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
 
-cargo build --release --bin seneschal --features kokoro
+cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
 strip target/release/seneschal
 tar -czf voicebot-x86_64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -184,7 +192,7 @@ AWS Graviton, or an OrbStack/QEMU VM):
 
 ```sh
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
-cargo build --release --bin seneschal --features kokoro
+cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
 strip target/release/seneschal
 tar -czf voicebot-aarch64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -319,9 +327,9 @@ The `readme.md` and `install.sh` already use the real GitHub URL
 
 - [ ] All versions match the tag: `node scripts/check-release-version.mjs vX.Y.Z`
 - [ ] `Cargo.lock` and desktop lockfiles updated (`cargo build` or `cargo update`)
-- [ ] All tests pass: `cargo test`
-- [ ] Clippy clean: `cargo clippy --all-targets --no-deps` (no errors)
-- [ ] Desktop checks pass: `cd desktop && npm run check && npm test`
+- [ ] All tests pass: `make qa` (fmt, clippy, workspace/default + full tests, E2E, build)
+- [ ] Desktop checks pass: `cd desktop && npm run check && npm test` and the desktop Rust checks from `.github/workflows/ci.yml`
+- [ ] Main branch protection requires the CI checks: `bash scripts/protect-main.sh --check`
 - [ ] No stale placeholders: `grep -Rn 'OWNER/REPO\|github.com/seneschal/seneschal\|origin main\|merge into main' Cargo.toml install.sh readme.md doc/PUBLISHING.md CONTRIBUTING.md`
 - [ ] No old VAD path references: `grep -Rn 'models/silero_vad.onnx' src/e2e_tests.rs readme.md .env.example doc/`
 - [ ] VAD model URL in installers is correct (`VAD_MODEL_URL` defaults to k2-fsa/sherpa-onnx release)

@@ -19,6 +19,13 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Blocking QA gate ──────────────────────────────────────────────────────
+  # Reuse the exact CI workflow so a tag cannot package code that would fail
+  # PR/push QA (fmt, clippy, workspace/feature tests, E2E and desktop checks).
+  qa:
+    name: QA gate
+    uses: ./.github/workflows/ci.yml
+
   # ── Version guard ─────────────────────────────────────────────────────────
   check-version:
     name: Check release version
@@ -37,7 +44,7 @@ jobs:
   # ── Draft release ─────────────────────────────────────────────────────────
   prepare-release:
     name: Prepare release
-    needs: [check-version]
+    needs: [check-version, qa]
     runs-on: ubuntu-latest
     outputs:
       release_id: ${{ steps.release.outputs.release_id }}
@@ -85,6 +92,7 @@ jobs:
   # build for that target. The desktop app does not enable `parakeet`.
   build-cli-macos:
     name: CLI · ${{ matrix.target }}
+    needs: [qa]
     # Build Apple Silicon binaries on Intel macOS runners; arm64 hosted
     # runners are capacity-constrained and frequently miss the queue window.
     runs-on: macos-15-intel
@@ -126,6 +134,7 @@ jobs:
   # ── CLI daemon — Linux x86_64 ─────────────────────────────────────────────
   build-cli-linux:
     name: CLI · x86_64-unknown-linux-gnu
+    needs: [qa]
     runs-on: ubuntu-24.04
     env:
       # Phonon's CPU kernels use AVX2/FMA; the prebuilt ptts runtime has the
@@ -170,7 +179,7 @@ jobs:
   # ── Desktop app — signed bundles and updater artifacts ────────────────────
   build-desktop:
     name: Desktop · ${{ matrix.target }}
-    needs: [prepare-release]
+    needs: [qa, prepare-release]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -272,7 +281,7 @@ jobs:
   # ── Publish and updater feeds ─────────────────────────────────────────────
   release:
     name: GitHub Release
-    needs: [prepare-release, build-cli-macos, build-cli-linux, build-desktop]
+    needs: [qa, prepare-release, build-cli-macos, build-cli-linux, build-desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

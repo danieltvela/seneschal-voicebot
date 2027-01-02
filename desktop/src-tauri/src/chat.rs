@@ -69,7 +69,9 @@ pub struct ChatSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
-    Snapshot { snapshot: ChatSnapshot },
+    Snapshot {
+        snapshot: ChatSnapshot,
+    },
     Upsert {
         revision: u64,
         #[serde(rename = "entry")]
@@ -150,17 +152,15 @@ impl ChatHub {
             let excess = entries.len() - UI_HISTORY_HARD_CAP;
             entries.drain(..excess);
         }
-        *self.streaming.lock().expect("chat streaming mutex poisoned") = None;
+        *self
+            .streaming
+            .lock()
+            .expect("chat streaming mutex poisoned") = None;
         *self.entries.lock().expect("chat entries mutex poisoned") = entries;
         self.publish_snapshot();
     }
 
-    pub fn apply_transcript(
-        &self,
-        utterance_id: u64,
-        text: String,
-        source: Option<&str>,
-    ) {
+    pub fn apply_transcript(&self, utterance_id: u64, text: String, source: Option<&str>) {
         self.finalize_streaming(Some(utterance_id));
         let entry = ChatEntry {
             id: format!("user-{utterance_id}"),
@@ -179,17 +179,10 @@ impl ChatHub {
         }
 
         let capped = {
-            let mut entries = self
-                .entries
-                .lock()
-                .expect("chat entries mutex poisoned");
-            if let Some(existing) = entries
-                .iter_mut()
-                .rev()
-                .find(|entry| {
-                    entry.role == ChatRole::Assistant && entry.utterance_id == Some(utterance_id)
-                })
-            {
+            let mut entries = self.entries.lock().expect("chat entries mutex poisoned");
+            if let Some(existing) = entries.iter_mut().rev().find(|entry| {
+                entry.role == ChatRole::Assistant && entry.utterance_id == Some(utterance_id)
+            }) {
                 existing.text.push_str(&token);
                 existing.streaming = true;
                 false
@@ -238,10 +231,7 @@ impl ChatHub {
         // pre-tool narration was already streamed into the same assistant row,
         // so preserve that accumulated text when it ends with the final segment.
         let final_text = {
-            let entries = self
-                .entries
-                .lock()
-                .expect("chat entries mutex poisoned");
+            let entries = self.entries.lock().expect("chat entries mutex poisoned");
             entries
                 .iter()
                 .rev()
@@ -287,15 +277,10 @@ impl ChatHub {
         }
 
         let entry = {
-            let mut entries = self
-                .entries
-                .lock()
-                .expect("chat entries mutex poisoned");
-            let Some(entry) = entries
-                .iter_mut()
-                .rev()
-                .find(|entry| entry.role == ChatRole::Assistant && entry.utterance_id == Some(streaming_id))
-            else {
+            let mut entries = self.entries.lock().expect("chat entries mutex poisoned");
+            let Some(entry) = entries.iter_mut().rev().find(|entry| {
+                entry.role == ChatRole::Assistant && entry.utterance_id == Some(streaming_id)
+            }) else {
                 return;
             };
             entry.streaming = false;
@@ -348,10 +333,7 @@ impl ChatHub {
 
     fn upsert_entry(&self, entry: ChatEntry) {
         let capped = {
-            let mut entries = self
-                .entries
-                .lock()
-                .expect("chat entries mutex poisoned");
+            let mut entries = self.entries.lock().expect("chat entries mutex poisoned");
             if let Some(existing) = entries
                 .iter_mut()
                 .rev()
@@ -386,10 +368,7 @@ impl ChatHub {
     fn remove_assistant(&self, utterance_id: u64) {
         let id = format!("assistant-{utterance_id}");
         let removed = {
-            let mut entries = self
-                .entries
-                .lock()
-                .expect("chat entries mutex poisoned");
+            let mut entries = self.entries.lock().expect("chat entries mutex poisoned");
             let old_len = entries.len();
             entries.retain(|entry| entry.id != id);
             old_len != entries.len()
@@ -400,7 +379,10 @@ impl ChatHub {
                 .lock()
                 .expect("chat streaming mutex poisoned") = None;
             let revision = self.next_revision();
-            let _ = self.tx.send(ChatEvent::Remove { revision, entry_id: id });
+            let _ = self.tx.send(ChatEvent::Remove {
+                revision,
+                entry_id: id,
+            });
         }
     }
 }
@@ -533,7 +515,10 @@ pub async fn send_text_input(base_url: &str, text: &str) -> anyhow::Result<()> {
     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         anyhow::bail!("input_unavailable: the pipeline input channel is closed (HTTP 503)");
     }
-    anyhow::bail!("input_failed: could not submit text input (HTTP {})", status.as_u16());
+    anyhow::bail!(
+        "input_failed: could not submit text input (HTTP {})",
+        status.as_u16()
+    );
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -682,10 +667,7 @@ mod tests {
         hub.apply_tool_call("read_file".into(), long);
         let entry = &hub.snapshot().entries[0];
         assert_eq!(entry.role, ChatRole::Tool);
-        let expected = "read_file".chars().count()
-            + 4
-            + TOOL_RESULT_PREVIEW_CHARS
-            + 1;
+        let expected = "read_file".chars().count() + 4 + TOOL_RESULT_PREVIEW_CHARS + 1;
         assert_eq!(entry.text.chars().count(), expected);
         assert!(entry.text.ends_with('…'));
     }

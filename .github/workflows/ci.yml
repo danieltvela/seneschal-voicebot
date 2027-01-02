@@ -5,69 +5,79 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# Cancel superseded pull-request runs; never cancel a push/main or release run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-#  # ── Format & Lint ──────────────────────────────────────────────────────────
-#  check:
-#    name: Format + Clippy
-#    runs-on: ubuntu-latest
-#    steps:
-#      - uses: actions/checkout@v4
-#
-#      - name: Install Rust stable
-#        uses: dtolnay/rust-toolchain@stable
-#        with:
-#          components: rustfmt, clippy
-#
-#      - name: Cache cargo
-#        uses: Swatinem/rust-cache@v2
-#
-#      - name: Install Linux build deps
-#        run: |
-#          sudo apt-get update -qq
-#          sudo apt-get install -y --no-install-recommends \
-#            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
-#
-#      - name: Check formatting
-#        run: cargo fmt --check
-#
-#      - name: Clippy
-#        run: cargo clippy --all-targets --no-deps -- -D warnings
+  # ── Format & Lint ──────────────────────────────────────────────────────────
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
 
-#  # ── Tests ──────────────────────────────────────────────────────────────────
-#  test:
-#    name: Tests
-#    runs-on: ubuntu-latest
-#    env:
-#      RUSTFLAGS: "-C link-arg=-lgomp"
-#    steps:
-#      - uses: actions/checkout@v4
-#
-#      - name: Install Rust stable
-#        uses: dtolnay/rust-toolchain@stable
-#
-#      - name: Cache cargo
-#        uses: Swatinem/rust-cache@v2
-#
-#      - name: Install Linux build deps
-#        run: |
-#          sudo apt-get update -qq
-#          sudo apt-get install -y --no-install-recommends \
-#            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
-#
-#      - name: Run tests
-#        run: cargo test --features "tui,remote,control"
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
-  # ── Build macOS ────────────────────────────────────────────────────────────
-  build-macos:
-    name: Build · macOS
-    runs-on: macos-latest
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-lgomp"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+
+  # ── Tests ──────────────────────────────────────────────────────────────────
+  test:
+    name: Tests · workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-lgomp"
     steps:
       - uses: actions/checkout@v4
 
@@ -76,21 +86,97 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: test
 
-      - name: Build (avspeech)
-        run: cargo build --release --bin seneschal --features avspeech
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Run workspace tests (default features)
+        run: cargo test --workspace --locked
+
+  test-features:
+    name: Tests · feature-gated
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-lgomp"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-features
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Run feature-gated workspace tests
+        run: cargo test --workspace --features full --locked
+
+  test-e2e:
+    name: Tests · E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-lgomp"
+      QA_NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-e2e
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Run wiremock E2E tests
+        run: bash scripts/qa.sh test-e2e
+
+  # ── QA harness self-checks ────────────────────────────────────────────────
+  qa-harness:
+    name: QA harness self-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run qa.sh self-checks
+        run: bash scripts/test-qa.sh
 
   # ── Desktop checks and unsigned bundle smoke ───────────────────────────────
   desktop-check:
     name: Desktop · Check + Bundle
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install Linux build deps
         run: |
@@ -112,6 +198,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> target
+          key: desktop-check
 
       - name: Install frontend dependencies
         run: npm ci
@@ -124,6 +211,10 @@ jobs:
           npm run build
         working-directory: desktop
 
+      - name: Desktop Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+        working-directory: desktop
+
       # Tauri's build script validates the Linux resource list, so stage the
       # sidecar/espeak data before cargo test or clippy on a clean checkout.
       - name: Build sidecar
@@ -132,10 +223,10 @@ jobs:
         run: npm run sidecar:build
         working-directory: desktop
 
-      - name: Rust checks
+      - name: Desktop Rust tests and clippy
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml
-          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --no-deps -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --no-deps -- -D warnings
         working-directory: desktop
 
       - name: Build unsigned bundles
@@ -146,39 +237,115 @@ jobs:
         run: bash scripts/verify-bundle.sh
         working-directory: desktop
 
-#  # ── Build Linux ────────────────────────────────────────────────────────────
-#  build-linux:
-#    name: Build · Linux
-#    runs-on: ubuntu-latest
-#    env:
-#      RUSTFLAGS: "-C link-arg=-lgomp"
-#    steps:
-#      - uses: actions/checkout@v4
-#
-#      - name: Install Rust stable
-#        uses: dtolnay/rust-toolchain@stable
-#
-#      - name: Cache cargo
-#        uses: Swatinem/rust-cache@v2
-#
-#      - name: Install Linux build deps
-#        run: |
-#          sudo apt-get update -qq
-#          sudo apt-get install -y --no-install-recommends \
-#            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
-#
-#      - name: Build (kokoro)
-#        run: cargo build --release --bin seneschal --features kokoro
+  # ── Release-shaped builds ─────────────────────────────────────────────────
+  # Feature sets mirror .github/workflows/release.yml and
+  # desktop/scripts/build-sidecar.sh exactly so release-only breakage is caught
+  # on PRs.
+  build-cli-macos:
+    name: Release build · CLI macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
 
-#  # ── Installer Smoke Test ───────────────────────────────────────────────────
-#  installer-smoke:
-#    name: Installer Smoke Test
-#    runs-on: ubuntu-latest
-#    steps:
-#      - uses: actions/checkout@v4
-#
-#      - name: Install test deps
-#        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends espeak-ng
-#
-#      - name: Run installer smoke test
-#        run: bash scripts/test-installers.sh
+      - name: Install Rust + target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-macos-aarch64
+
+      - name: Build CLI (release-shaped)
+        run: cargo build --release --locked --bin seneschal --target aarch64-apple-darwin --features speech,avspeech,tui,parakeet,eot-smart-turn
+
+  build-cli-linux:
+    name: Release build · CLI Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C link-arg=-lgomp -C target-cpu=x86-64-v3"
+      CARGO_TARGET_DIR: /tmp/seneschal-target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-linux
+
+      - name: Build CLI (release-shaped)
+        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,eot-smart-turn
+
+  build-sidecar-macos:
+    name: Release build · Sidecar macOS (${{ matrix.target }})
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            features: control,avspeech,speech,openai-tts,eot-smart-turn
+          - target: x86_64-apple-darwin
+            features: control,avspeech,speech,openai-tts
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sidecar-macos-${{ matrix.target }}
+
+      - name: Build sidecar (release-shaped)
+        env:
+          SENESCHAL_SIDECAR_TARGET: ${{ matrix.target }}
+          SENESCHAL_SIDECAR_FEATURES: ${{ matrix.features }}
+        run: bash desktop/scripts/build-sidecar.sh "${{ matrix.target }}"
+
+  build-sidecar-linux:
+    name: Release build · Sidecar Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: /tmp/seneschal-target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake \
+            libssl-dev libclang-dev libgomp1
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sidecar-linux
+
+      - name: Build sidecar (release-shaped)
+        env:
+          SENESCHAL_SIDECAR_TARGET: x86_64-unknown-linux-gnu
+          SENESCHAL_SIDECAR_FEATURES: control,kokoro,phonon,openai-tts,eot-smart-turn
+        run: bash desktop/scripts/build-sidecar.sh x86_64-unknown-linux-gnu

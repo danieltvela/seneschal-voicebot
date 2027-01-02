@@ -26,8 +26,9 @@ cargo test e2e::basic_conversation_mocked_transcript -- --ignored --nocapture
 
 # Run only the contractual barge-in regressions (fast feedback)
 make test-barge-in
-# equivalent:
-cargo test --features full --quiet e2e_barge_in_ -- --ignored
+# equivalent: runs the three strict-harness tests individually with the
+# barge-in discovery guard enforced
+bash scripts/qa.sh test-barge-in
 
 # Run only real-STT tests (require Whisper model + WAV fixtures)
 cargo test e2e::stt_ -- --ignored --nocapture

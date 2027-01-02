@@ -14,6 +14,11 @@
 #   QA_KEEP_GOING=1   continue after a stage failure (default: abort)
 #   CARGO=cargo       override the cargo binary
 #
+# Required tools: cargo and rustc must be available before any stage runs.
+# Optional tools (curl for live-service stages, cargo-audit, cargo-llvm-cov)
+# are checked by the stage that needs them; a missing tool is a stage failure,
+# not a silent skip.
+#
 # Exit codes:
 #   0   every requested stage ran to completion (or was explicitly skipped)
 #   1   at least one stage failed
@@ -45,6 +50,14 @@ skip=0
 declare -a STAGE_NAMES
 declare -a STAGE_RESULTS
 
+# Contractual strict-harness barge-in E2E tests. They must never silently drop
+# out of QA because of a rename, a broken path or a filter that misses one.
+REQUIRED_BARGE_IN_TESTS=(
+    e2e_tests::e2e_barge_in_before_first_byte_cancels_llm
+    e2e_tests::e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean
+    e2e_tests::e2e_agent_owned_barge_in_interrupts_stream_and_tts
+)
+
 banner() {
     printf '\n%s%s=== %s ===%s\n' "$C_BOLD" "$C_BLUE" "$1" "$C_RESET"
 }
@@ -74,9 +87,18 @@ should_skip() {
     [[ -n "${QA_SKIP:-}" && ",${QA_SKIP}," == *",${1},"* ]]
 }
 
+require_tool() {
+    local tool="$1"
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf '%s[FAIL]%s required tool not found: %s\n' "$C_RED" "$C_RESET" "$tool" >&2
+        return 1
+    fi
+    return 0
+}
+
 stage_fmt() {
-    banner "Stage: fmt  (cargo fmt --check)"
-    if (cd "$PROJECT_ROOT" && $CARGO fmt --check --all); then
+    banner "Stage: fmt  (cargo fmt --all -- --check)"
+    if (cd "$PROJECT_ROOT" && $CARGO fmt --all -- --check); then
         stage_ok "fmt"
     else
         stage_fail "fmt" "formatting issues — run 'cargo fmt' to fix"
@@ -85,8 +107,8 @@ stage_fmt() {
 }
 
 stage_lint() {
-    banner "Stage: lint  (cargo clippy --all-targets -- -D warnings)"
-    if (cd "$PROJECT_ROOT" && $CARGO clippy --all-targets --no-deps -- -D warnings 2>&1 \
+    banner "Stage: lint  (cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings)"
+    if (cd "$PROJECT_ROOT" && $CARGO clippy --workspace --all-targets --locked --no-deps -- -D warnings 2>&1 \
             | tail -n 80); then
         stage_ok "lint"
     else
@@ -96,8 +118,8 @@ stage_lint() {
 }
 
 stage_test() {
-    banner "Stage: test  (cargo test --workspace, default features)"
-    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --quiet 2>&1 | tail -n 50); then
+    banner "Stage: test  (cargo test --workspace --locked, default features)"
+    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --locked --quiet 2>&1 | tail -n 50); then
         stage_ok "test"
     else
         stage_fail "test" "unit tests failed"
@@ -106,8 +128,8 @@ stage_test() {
 }
 
 stage_test_ci() {
-    banner "Stage: test-ci  (cargo test --features full)"
-    if (cd "$PROJECT_ROOT" && $CARGO test --features "full" --quiet 2>&1 \
+    banner "Stage: test-ci  (cargo test --workspace --features full --locked)"
+    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --features "full" --locked --quiet 2>&1 \
             | tail -n 50); then
         stage_ok "test-ci"
     else
@@ -116,40 +138,44 @@ stage_test_ci() {
     fi
 }
 
-stage_test_e2e() {
-    _e2e_features="full"
-    if [ "$(uname -s)" = "Darwin" ]; then
-        _e2e_features="$_e2e_features,avspeech"
-    fi
-    banner "Stage: test-e2e  (cargo test e2e --features $_e2e_features -- --ignored, wiremock-based)"
-
-    # Discovery guard: cargo exits 0 when a filter matches zero tests. The two
-    # contractual barge-in tests must never silently drop out of QA because of
-    # a rename or a broken test path.
+verify_barge_in_discovery() {
+    local stage="$1"
+    local features="$2"
     local list
-    if ! list="$(cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e_barge_in_ -- --ignored --list 2>&1)"; then
+    if ! list="$(cd "$PROJECT_ROOT" && $CARGO test --workspace --features "$features" --locked --quiet barge_in_ -- --ignored --list 2>&1)"; then
         printf '%s\n' "$list" | tail -n 40
-        stage_fail "test-e2e" "test discovery for e2e_barge_in_ failed"
+        stage_fail "$stage" "test discovery for barge-in tests failed"
         return 1
     fi
     local -a missing=()
     local required
-    for required in \
-        e2e_tests::e2e_barge_in_before_first_byte_cancels_llm \
-        e2e_tests::e2e_barge_in_interrupts_stream_and_tts_and_next_turn_is_clean; do
-        if ! grep -q "${required}: test" <<<"$list"; then
+    for required in "${REQUIRED_BARGE_IN_TESTS[@]}"; do
+        if ! grep -qF "${required}: test" <<<"$list"; then
             missing+=("$required")
         fi
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
         printf '%s\n' "$list" | tail -n 40
-        stage_fail "test-e2e" "required barge-in tests not discovered: ${missing[*]}"
+        stage_fail "$stage" "required barge-in tests not discovered: ${missing[*]}"
         return 1
     fi
+    return 0
+}
+
+stage_test_e2e() {
+    _e2e_features="full"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        _e2e_features="$_e2e_features,avspeech"
+    fi
+    banner "Stage: test-e2e  (cargo test --workspace e2e --features $_e2e_features --locked -- --ignored, wiremock-based)"
+
+    # Discovery guard: cargo exits 0 when a filter matches zero tests. All
+    # three contractual barge-in tests must never silently drop out of QA.
+    verify_barge_in_discovery "test-e2e" "$_e2e_features" || return 1
 
     local log cargo_ok=0 matched=0
     log="$(mktemp "${TMPDIR:-/tmp}/seneschal-test-e2e.XXXXXX")"
-    if (cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e -- --ignored) >"$log" 2>&1; then
+    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --features "$_e2e_features" --locked --quiet e2e -- --ignored) >"$log" 2>&1; then
         cargo_ok=1
         matched=$(grep -cE 'test result: ok\. [1-9][0-9]* passed' "$log")
     fi
@@ -171,13 +197,27 @@ stage_test_barge_in() {
     if [ "$(uname -s)" = "Darwin" ]; then
         _e2e_features="$_e2e_features,avspeech"
     fi
-    banner "Stage: test-barge-in  (cargo test e2e_barge_in_ --features $_e2e_features -- --ignored)"
-    if (cd "$PROJECT_ROOT" && $CARGO test --features "$_e2e_features" --quiet e2e_barge_in_ -- --ignored 2>&1 | tail -n 40); then
-        stage_ok "test-barge-in"
-    else
-        stage_fail "test-barge-in" "barge-in regression tests failed"
-        return 1
-    fi
+    banner "Stage: test-barge-in  (three contractual barge-in tests, features $_e2e_features)"
+    verify_barge_in_discovery "test-barge-in" "$_e2e_features" || return 1
+
+    local required log
+    for required in "${REQUIRED_BARGE_IN_TESTS[@]}"; do
+        log="$(mktemp "${TMPDIR:-/tmp}/seneschal-test-barge-in.XXXXXX")"
+        if ! (cd "$PROJECT_ROOT" && $CARGO test --workspace --features "$_e2e_features" --locked --quiet "$required" -- --ignored) >"$log" 2>&1; then
+            tail -n 40 "$log"
+            rm -f "$log"
+            stage_fail "test-barge-in" "barge-in regression test failed: $required"
+            return 1
+        fi
+        if ! grep -qE 'test result: ok\. [1-9][0-9]* passed' "$log"; then
+            tail -n 40 "$log"
+            rm -f "$log"
+            stage_fail "test-barge-in" "required barge-in test did not run: $required"
+            return 1
+        fi
+        rm -f "$log"
+    done
+    stage_ok "test-barge-in"
 }
 
 stage_test_stt() {
@@ -194,7 +234,7 @@ stage_test_stt() {
     # CPU-only hosts and trip those budgets (stt_audit_latency_baseline).
     local log cargo_ok=0 matched=0
     log="$(mktemp "${TMPDIR:-/tmp}/seneschal-test-stt.XXXXXX")"
-    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --quiet -- --ignored stt --test-threads=1) >"$log" 2>&1; then
+    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --locked --quiet -- --ignored stt --test-threads=1) >"$log" 2>&1; then
         cargo_ok=1
         matched=$(grep -cE 'test result: ok\. [1-9][0-9]* passed' "$log")
     fi
@@ -213,11 +253,17 @@ stage_test_stt() {
 
 stage_test_llm() {
     banner "Stage: test-llm  (real LLM server, e.g. mlx-lm)"
-    if [[ -z "${LLM_URL:-}" ]] && ! curl -fs --max-time 1 "${LLM_URL:-http://127.0.0.1:8000}/v1/models" >/dev/null 2>&1; then
-        stage_skip "test-llm" "no LLM server reachable on http://127.0.0.1:8000"
+    local url="${LLM_URL:-http://127.0.0.1:8000}"
+    url="${url%/}"
+    if ! require_tool curl; then
+        stage_fail "test-llm" "required tool 'curl' not found"
+        return 1
+    fi
+    if ! curl -fs --max-time 2 "${url}/v1/models" >/dev/null 2>&1; then
+        stage_skip "test-llm" "no LLM server reachable on $url"
         return 0
     fi
-    if (cd "$PROJECT_ROOT" && $CARGO test --quiet -- --ignored llm 2>&1 | tail -n 50); then
+    if (cd "$PROJECT_ROOT" && $CARGO test --workspace --locked --quiet -- --ignored llm 2>&1 | tail -n 50); then
         stage_ok "test-llm"
     else
         stage_fail "test-llm" "real-LLM tests failed"
@@ -228,13 +274,17 @@ stage_test_llm() {
 stage_test_openai() {
     banner "Stage: test-openai  (real OpenAI-compatible TTS service, issue #16)"
     local url="${OPENAI_TTS_TEST_URL:-http://localhost:8025}"
+    if ! require_tool curl; then
+        stage_fail "test-openai" "required tool 'curl' not found"
+        return 1
+    fi
     if ! curl -fs --max-time 2 "$url/v1/audio/voices" >/dev/null 2>&1; then
         stage_skip "test-openai" "no OpenAI-compatible TTS service reachable on $url"
         return 0
     fi
     if (cd "$PROJECT_ROOT" && OPENAI_TTS_TEST_URL="$url" \
         OPENAI_TTS_TEST_VOICE="${OPENAI_TTS_TEST_VOICE:-jorge}" \
-        $CARGO test -p seneschal-core --features openai-tts --quiet -- --ignored openai_live 2>&1 | tail -n 50); then
+        $CARGO test -p seneschal-core --features openai-tts --locked --quiet -- --ignored openai_live 2>&1 | tail -n 50); then
         stage_ok "test-openai"
     else
         stage_fail "test-openai" "real OpenAI-compatible TTS tests failed"
@@ -245,6 +295,10 @@ stage_test_openai() {
 stage_test_stt_openai() {
     banner "Stage: test-stt-openai  (real OpenAI-compatible STT service, issue #17)"
     local url="${STT_TEST_URL:-http://localhost:8024}"
+    if ! require_tool curl; then
+        stage_fail "test-stt-openai" "required tool 'curl' not found"
+        return 1
+    fi
     if ! curl -fs --max-time 2 "$url/v1/models" >/dev/null 2>&1; then
         stage_skip "test-stt-openai" "no OpenAI-compatible STT service reachable on $url"
         return 0
@@ -253,9 +307,9 @@ stage_test_stt_openai() {
     # the remote provider. Other audits assert Whisper-specific accuracy/timing.
     if (cd "$PROJECT_ROOT" && \
         STT_TEST_URL="$url" \
-        $CARGO test -p seneschal-core --features openai-stt --quiet --test openai_stt -- --ignored stt_openai_live 2>&1 | tail -n 30 && \
+        $CARGO test -p seneschal-core --features openai-stt --locked --quiet --test openai_stt -- --ignored stt_openai_live 2>&1 | tail -n 30 && \
         STT_AUDIT_PROVIDER=openai STT_URL="$url" \
-        $CARGO test -p seneschal-core --features openai-stt --quiet --test stt_audit_codeswitching -- --ignored 2>&1 | tail -n 30); then
+        $CARGO test -p seneschal-core --features openai-stt --locked --quiet --test stt_audit_codeswitching -- --ignored 2>&1 | tail -n 30); then
         stage_ok "test-stt-openai"
     else
         stage_fail "test-stt-openai" "remote OpenAI-compatible STT tests failed"
@@ -268,8 +322,8 @@ stage_build() {
     if [ "$(uname -s)" = "Darwin" ]; then
         _build_features="$_build_features,speech,avspeech"
     fi
-    banner "Stage: build  (cargo build --features $_build_features)"
-    if (cd "$PROJECT_ROOT" && $CARGO build --features "$_build_features" --quiet 2>&1 \
+    banner "Stage: build  (cargo build --features $_build_features --locked)"
+    if (cd "$PROJECT_ROOT" && $CARGO build --features "$_build_features" --locked --quiet 2>&1 \
             | tail -n 20); then
         stage_ok "build"
     else
@@ -307,33 +361,45 @@ stage_coverage() {
     fi
 }
 
-run_stage() {
-    if should_skip "$1"; then
-        stage_skip "$1" "skipped via QA_SKIP"
+# Run one stage, honoring QA_SKIP and QA_KEEP_GOING. Returns nonzero on failure
+# unless QA_KEEP_GOING=1, in which case the failure is recorded and the caller
+# keeps going to the next stage.
+run_one() {
+    local name="$1"
+    if should_skip "$name"; then
+        stage_skip "$name" "skipped via QA_SKIP"
         return 0
     fi
     # MODE names use hyphens (test-stt); stage functions use underscores.
-    local fn="stage_$(printf '%s' "$1" | tr '-' '_')"
-    "$fn" || true
+    local fn="stage_$(printf '%s' "$name" | tr '-' '_')"
+    if "$fn"; then
+        return 0
+    fi
+    if [[ "${QA_KEEP_GOING:-}" == "1" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+run_stage() {
+    run_one "$1" || true
 }
 
 run_fast() {
-    stage_fmt      || return 1
-    stage_lint     || return 1
-    stage_test     || return 1
-    stage_test_ci  || return 1
-    stage_test_e2e || return 1
-    stage_build    || return 1
+    run_one fmt      || return 1
+    run_one lint     || return 1
+    run_one test     || return 1
+    run_one test-ci  || return 1
+    run_one test-e2e || return 1
+    run_one build    || return 1
 }
 
 run_full() {
     run_fast || return 1
-    stage_test_stt  || true
-    stage_test_llm  || true
-    stage_test_openai || true
-    stage_test_stt_openai || true
-    stage_audit     || true
-    stage_coverage  || true
+    local optional
+    for optional in test-stt test-llm test-openai test-stt-openai audit coverage; do
+        run_one "$optional" || true
+    done
 }
 
 print_summary() {
@@ -355,6 +421,15 @@ print_summary() {
 }
 
 main() {
+    if ! require_tool "$CARGO"; then
+        printf 'Install Rust (https://rustup.rs) or set CARGO to the cargo binary.\n' >&2
+        exit 1
+    fi
+    if ! require_tool rustc; then
+        printf 'Install the Rust toolchain (https://rustup.rs) before running QA.\n' >&2
+        exit 1
+    fi
+
     banner "Seneschal QA harness — mode: $MODE"
     printf '  project : %s\n' "$PROJECT_ROOT"
     printf '  cargo   : %s (%s)\n' "$CARGO" "$($CARGO --version 2>/dev/null || echo 'not found')"

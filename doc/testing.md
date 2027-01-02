@@ -85,10 +85,41 @@ Barge-in is guarded at four complementary levels:
    carve-out (a dispatched background task is never cancelled).
 
 `make qa` runs (3) automatically. The `test-e2e` stage fails when its filter
-matches zero tests, and it verifies by `--list` discovery that both contractual
-barge-in tests still exist. `make test-barge-in` is the fast feedback target.
+matches zero tests, and it verifies by `--list` discovery that all three
+contractual barge-in tests (including the agent-owned scenario) still exist.
+`make test-barge-in` is the fast feedback target and runs those three tests
+individually, failing if any is missing or executes zero tests.
 Legacy `barge_in_*` e2e scenarios inject the broadcast directly and are not a
 contract proof (see `doc/e2e.md`).
+
+## CI gate and branch protection
+
+`.github/workflows/ci.yml` is the blocking QA gate for pull requests and pushes
+to `main`. It is also exposed through `workflow_call`, and
+`.github/workflows/release.yml` invokes it as the `qa` job before preparing or
+packaging any release artifact. Every Cargo invocation is `--locked`, jobs have
+explicit timeouts, and superseded pull-request runs are cancelled by
+concurrency while `main` pushes and releases are never cancelled.
+
+| Job | Command / scope |
+|-----|-----------------|
+| Format | `cargo fmt --all -- --check` |
+| Clippy | `cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings` |
+| Tests · workspace | `cargo test --workspace --locked` |
+| Tests · feature-gated | `cargo test --workspace --features full --locked` |
+| Tests · E2E | `bash scripts/qa.sh test-e2e` (wiremock + three barge-in discovery guards) |
+| QA harness self-checks | `bash scripts/test-qa.sh` (fake cargo/curl tests for `scripts/qa.sh`) |
+| Desktop · Check + Bundle | desktop frontend checks, Rust formatting/tests/clippy (`--locked`), sidecar and unsigned bundle verification |
+| Release build · CLI macOS | `speech,avspeech,tui,parakeet,eot-smart-turn` on `aarch64-apple-darwin` |
+| Release build · CLI Linux | `kokoro,phonon,eot-smart-turn` |
+| Release build · Sidecar macOS | `control,avspeech,speech,openai-tts,eot-smart-turn` (arm64); `control,avspeech,speech,openai-tts` (x86_64) |
+| Release build · Sidecar Linux | `control,kokoro,phonon,openai-tts,eot-smart-turn` |
+
+Branch protection for `main` is stored in GitHub settings, not repository
+files. `scripts/protect-main.sh` is the checked-in source of truth: it applies
+the required check list with `gh api` and `--check` verifies the live setting
+against the job names above. Run it after authenticated `gh` setup with admin
+rights on the repository.
 
 1. **L1 — deterministic unit tests** (no models, run in `make qa`): state
    machine + streaming orchestrator behavior in
