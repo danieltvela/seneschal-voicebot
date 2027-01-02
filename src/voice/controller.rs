@@ -373,7 +373,13 @@ impl VoiceController {
                     return;
                 }
                 self.active_segment_seq = segment_seq;
-                self.t_speech_start = Some(Instant::now());
+                let onset = Instant::now();
+                self.t_speech_start = Some(onset);
+                self.events.emit_latency_at(
+                    segment_seq,
+                    seneschal_core::pipeline::LatencyStage::VadOnset,
+                    onset,
+                );
                 *self.last_speech_at.lock().unwrap() = Instant::now();
                 self.partial_tracker = Some(StablePrefixTracker::new(segment_seq));
                 self.speculation_deadline = None;
@@ -381,7 +387,6 @@ impl VoiceController {
                 self.speech_open = true;
                 // A renewed onset continues the held logical turn and cancels
                 // any pending commit deadline: the user is speaking again.
-                let onset = Instant::now();
                 self.turn_deadline = None;
                 self.turn_policy.on_start(segment_seq, onset);
                 // Seed the dedicated legacy segment with real audio pre-roll.

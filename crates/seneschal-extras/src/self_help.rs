@@ -70,8 +70,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     topic!(
         "voice-and-audio",
         "Voz y audio",
-        "Micrófono, VAD, transcripción, proveedores TTS, volumen, botones del dispositivo de audio, captura local y diagnóstico de audio.",
-        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth botones boton control mute play pause next previous nextsong device_controls evdev udev avrcp hid latencia ganancia normalizacion pico ruido captura wav diagnostico",
+        "Micrófono, VAD, transcripción, proveedores TTS, volumen, botones del dispositivo de audio, captura local, evaluación de calidad EOT y diagnóstico de audio.",
+        "microfono altavoz audio vad stt tts voz volumen dispositivo bluetooth botones boton control mute play pause next previous nextsong device_controls evdev udev avrcp hid latencia ganancia normalizacion pico ruido captura wav diagnostico eot evaluacion corpus wer cer calidad smart turn barge-in eco aec",
         "voice-and-audio.md"
     ),
     topic!(
@@ -212,6 +212,11 @@ pub struct RuntimeCapabilities {
     pub turn_commit_grace_ms: u64,
     /// Maximum hold before committing a low-confidence final.
     pub turn_max_hold_ms: u64,
+    /// Explicit activation gate for probability-driven audio EOT scoring.
+    /// Without corpus evidence this stays false even if a model is configured.
+    pub eot_activation_enabled: bool,
+    /// True when a pinned EOT model path and SHA-256 are configured.
+    pub eot_model_configured: bool,
     /// True when the active STT path emits live partials usable to classify
     /// interruption before the final (e.g. Parakeet with live enabled).
     pub partial_interruption: bool,
@@ -529,6 +534,11 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         capabilities.turn_max_hold_ms,
     ));
     output.push_str(&format!(
+        "EOT de audio (Smart Turn): activación={}; modelo_configurado={}; requiere evidencia de corpus (doc/voice-quality-evaluation.md) y EOT_ACTIVATION_ENABLED=1\n",
+        enabled_label(capabilities.eot_activation_enabled),
+        enabled_label(capabilities.eot_model_configured),
+    ));
+    output.push_str(&format!(
         "Captura local de diagnóstico: {} (mic.wav + agent.wav + events.jsonl; solo local)\n",
         enabled_label(capabilities.voice_capture_enabled),
     ));
@@ -841,6 +851,8 @@ mod tests {
             interruption_mode: "adaptive".into(),
             turn_commit_grace_ms: 2_000,
             turn_max_hold_ms: 3_500,
+            eot_activation_enabled: false,
+            eot_model_configured: false,
             partial_interruption: true,
             speculation_enabled: true,
             clause_streaming_tts: true,
@@ -959,6 +971,19 @@ mod tests {
         let rendered = format_capabilities(&capabilities);
         assert!(rendered.contains("monitor=desactivada"));
         assert!(rendered.contains("Aviso controles de dispositivo: Sin permiso"));
+    }
+
+    #[test]
+    fn capabilities_render_eot_activation_and_model_status() {
+        let mut capabilities = sample_capabilities();
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains(
+            "EOT de audio (Smart Turn): activación=desactivada; modelo_configurado=desactivada"
+        ));
+        capabilities.eot_activation_enabled = true;
+        capabilities.eot_model_configured = true;
+        let rendered = format_capabilities(&capabilities);
+        assert!(rendered.contains("activación=activada; modelo_configurado=activada"));
     }
 
     #[test]

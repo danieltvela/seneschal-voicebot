@@ -210,6 +210,7 @@ pub async fn tts_task(
                         cancel: &play_cancel,
                         has_audio_device,
                         utterance_id,
+                        first_sentence,
                     },
                     pre_synth,
                 )
@@ -376,6 +377,18 @@ async fn exec_sentence(
         return SentenceOutcome::Cancelled(cancel_id);
     }
 
+    let mut first_chunk_emitted = false;
+    let emit_first_chunk = |first_chunk_emitted: &mut bool| {
+        if args.first_sentence && !*first_chunk_emitted {
+            *first_chunk_emitted = true;
+            events.emit_latency_at(
+                args.utterance_id,
+                super::LatencyStage::FirstSynthesisChunk,
+                Instant::now(),
+            );
+        }
+    };
+
     // Remote sink owns playback: accumulate chunks and send one packet.
     let remote_active = remote_tts_tx.lock().await.clone();
     if let Some(tx) = remote_active {
@@ -390,7 +403,10 @@ async fn exec_sentence(
                     return SentenceOutcome::Cancelled(cancel_id);
                 }
                 chunk = stream.rx.recv() => match chunk {
-                    Some(chunk) => all.extend_from_slice(&chunk),
+                    Some(chunk) => {
+                        emit_first_chunk(&mut first_chunk_emitted);
+                        all.extend_from_slice(&chunk);
+                    }
                     None => break,
                 },
             }
@@ -425,8 +441,9 @@ async fn exec_sentence(
                     return SentenceOutcome::Cancelled(cancel_id);
                 }
                 chunk = stream.rx.recv() => {
-                    if chunk.is_none() {
-                        break;
+                    match chunk {
+                        Some(_) => emit_first_chunk(&mut first_chunk_emitted),
+                        None => break,
                     }
                 }
             }
@@ -441,6 +458,18 @@ async fn exec_sentence(
     }) {
         Ok(s) => s,
         Err(e) => return SentenceOutcome::Error(e),
+    };
+
+    let mut first_audio_emitted = false;
+    let mut emit_first_audio = |at: Instant| {
+        if args.first_sentence && !first_audio_emitted {
+            first_audio_emitted = true;
+            events.emit_latency_at(
+                args.utterance_id,
+                super::LatencyStage::FirstAudioCallback,
+                at,
+            );
+        }
     };
 
     loop {
@@ -464,10 +493,18 @@ async fn exec_sentence(
                             // sentence's own turn and preserve newer ones.
                             return SentenceOutcome::Cancelled(args.utterance_id);
                         }
+                        emit_first_chunk(&mut first_chunk_emitted);
                         // The ring can be full while the device drains: this
                         // must not park a runtime worker (same reason as the
                         // synthesis above).
                         crate::tts::blocking(|| session.push(&samples));
+                        if let Some(at) = session.first_sample_at() {
+                            emit_first_audio(at);
+                        } else if !session.has_device() {
+                            // The null/headless sink consumes the chunk
+                            // synchronously; treat that as its callback marker.
+                            emit_first_audio(Instant::now());
+                        }
                     }
                     None => break,
                 }
@@ -475,6 +512,9 @@ async fn exec_sentence(
         }
     }
 
+    if let Some(at) = session.first_sample_at() {
+        emit_first_audio(at);
+    }
     let first_sample_at = session.first_sample_at();
     session.finish();
     let drained = crate::tts::blocking(|| session.wait_outcome());
@@ -497,6 +537,7 @@ struct TtsEngineStreamArgs<'a> {
     cancel: &'a Arc<AtomicBool>,
     has_audio_device: bool,
     utterance_id: u64,
+    first_sentence: bool,
 }
 
 /// Whether a barge-in belongs to the sentence currently being synthesized.

@@ -41,15 +41,18 @@ se añade una segunda espera fija después del resultado del ASR.
 
 | Perfil | Uso |
 |---|---|
-| `legacy` | Un segmento acústico equivale a un turno. |
+| `legacy` | Un segmento acústico equivale a un turno. Es el valor conservador por defecto. |
 | `command` | Órdenes cortas, con espera mínima. |
-| `conversation` | Conversación con pausas para pensar. Es el valor por defecto. |
+| `conversation` | Conversación con pausas para pensar (requiere evidencia de corpus para activarse; no es el valor por defecto). |
 | `dictation` | Monólogos y dictado, con espera larga. |
 
-Con Smart Turn, un final de alta confianza usa `TURN_COMMIT_GRACE_MS` (2000 ms
-por defecto), uno intermedio espera hasta el punto medio entre la gracia y
-`TURN_MAX_HOLD_MS`, y uno de baja confianza agota `TURN_MAX_HOLD_MS` (3500 ms
-por defecto). Un score alto **no** provoca una respuesta instantánea: el
+La instalación por defecto usa `legacy` y `INTERRUPTION_MODE=vad`, y no activa
+Smart Turn, hasta que un informe de corpus real (ES/EN) apruebe los cambios.
+Si se activa `conversation` con Smart Turn (`EOT_ACTIVATION_ENABLED=1` tras
+aprobar la evidencia), un final de alta confianza usa `TURN_COMMIT_GRACE_MS`
+(2000 ms por defecto), uno intermedio espera hasta el punto medio entre la
+gracia y `TURN_MAX_HOLD_MS`, y uno de baja confianza agota
+`TURN_MAX_HOLD_MS` (3500 ms por defecto). Un score alto **no** provoca una respuesta instantánea: el
 presupuesto se mide desde el final real del habla y el cierre del VAD y el ASR
 ya lo consumen (~0,9 s), así que con 2000 ms queda cerca de un segundo real de
 pausa. Un parcial que coincide con el final autoritativo no acorta el turno:
@@ -64,9 +67,11 @@ completo cuando esté listo.
 
 ## Barge-in
 
-Puedes interrumpir a Seneschal mientras habla. En el modo `adaptive`, al
-detectarse voz el asistente baja el volumen inmediatamente (*ducking*) y espera
-a los parciales en vivo (Parakeet o Nemotron con streaming) para decidir:
+Puedes interrumpir a Seneschal mientras habla. La instalación conservadora usa
+`INTERRUPTION_MODE=vad`: cualquier inicio de voz cancela. Si se activa
+`adaptive`, al detectarse voz el asistente baja el volumen inmediatamente
+(*ducking*) y espera a los parciales en vivo (Parakeet o Nemotron con
+streaming) para decidir:
 
 - un relleno neutro («mmm», «mhm», «ajá») mantiene al asistente hablando y, al
   terminar, se descarta sin crear turno;
@@ -96,4 +101,7 @@ podía captarlos como eco. Las variables `BACKCHANNEL_*` y `TURN_REENGAGE_*` se
 conservan solo por compatibilidad de configuración.
 
 El uso con altavoz abierto puede requerir auriculares o cancelación de eco
-física: el pipeline no incorpora todavía un cancelador de eco acústico.
+física: el pipeline no incorpora todavía un cancelador de eco acústico. Las
+pruebas automáticas cubren la cancelación lógica y la salida sin dispositivo,
+pero no el eco acústico real; esa verificación sigue pendiente de hardware o
+loopback controlado (ver `voice-and-audio.md`).

@@ -41,6 +41,13 @@ pub fn from_config(config: &Config) -> Option<Arc<dyn TurnEotScorer>> {
         );
         return None;
     }
+    if !config.eot_activation_enabled {
+        warn!(
+            target: "voice",
+            "audio EOT scorer disabled: corpus evidence has not approved activation              (set EOT_ACTIVATION_ENABLED=1 only with a supported evaluation report)"
+        );
+        return None;
+    }
 
     #[cfg(feature = "eot-smart-turn")]
     {
@@ -117,6 +124,16 @@ mod tests {
     fn missing_model_path_disables_the_scorer() {
         let config = Config::embedded_defaults();
         assert!(config.eot_model_path.is_none());
+        assert!(!config.eot_activation_enabled);
+        assert!(from_config(&config).is_none());
+    }
+
+    #[test]
+    fn model_without_explicit_activation_is_disabled() {
+        let mut config = Config::embedded_defaults();
+        config.eot_model_path = Some("models/smart-turn-v3.2-cpu.onnx".to_string());
+        config.eot_model_sha256 = Some("a".repeat(64));
+        config.eot_activation_enabled = false;
         assert!(from_config(&config).is_none());
     }
 
@@ -128,6 +145,7 @@ mod tests {
         let mut config = Config::embedded_defaults();
         config.eot_model_path = Some(path);
         config.eot_model_sha256 = Some(sha);
+        config.eot_activation_enabled = true;
         let scorer = from_config(&config).expect("pinned Smart Turn model loads");
         let probability = scorer
             .score(&vec![0.0_f32; 16_000])

@@ -6,7 +6,10 @@ labels exist. See [`tasks/eot-42-smart-turn-result.md`](../tasks/eot-42-smart-tu
 
 This document defines the contract implemented by `crates/seneschal-eot`. It is
 diagnostics/evidence only: it does not change LLM dispatch, barge-in, TTS,
-history, Active/Ambient behavior or turn policy.
+history, Active/Ambient behavior or turn policy. See
+[`voice-quality-evaluation.md`](voice-quality-evaluation.md) for the golden
+WER/CER/barge-in corpus, regression budgets, latency barriers and the explicit
+activation gate (`EOT_ACTIVATION_ENABLED`, default false) added by issue #59.
 
 ## Consent and storage
 
@@ -141,6 +144,9 @@ make qa
 cargo run -p seneschal-eot --bin eot -- validate-corpus --corpus "$EOT_CORPUS_DIR"
 cargo run -p seneschal-eot --bin eot -- validate-corpus --corpus "$EOT_CORPUS_DIR" --require-complete
 cargo run -p seneschal-eot --bin eot -- report --corpus "$EOT_CORPUS_DIR" --out tasks/eot-42-smart-turn-result.md
+cargo run -p seneschal-eot --bin eot -- validate-golden --golden crates/seneschal-eot/fixtures/golden --require-complete
+cargo run -p seneschal-eot --bin eot -- golden-report --golden crates/seneschal-eot/fixtures/golden --budgets scripts/voice-quality-budgets.json
+make test-eval
 
 # Compile-only feature checks; no model or service is read.
 cargo check -p seneschal-eot --features smart-turn
@@ -159,7 +165,8 @@ microphones, Nemotron, Magpie or an LLM.
 ## Smart Turn v3 adapter
 
 The adapter is behind the opt-in `smart-turn` feature (never default/`full`).
-It verifies the pinned artifact SHA-256, keeps the last 8 s / left-pads silence,
+Loading also requires `EOT_ACTIVATION_ENABLED=1`; the model path/SHA alone is
+not enough. It verifies the pinned artifact SHA-256, keeps the last 8 s / left-pads silence,
 uses 16 kHz mono f32, Whisper-compatible log-mel preprocessing (`[1, 80, 800]`),
 CPU execution with one inter-op/intra-op thread, and returns the model's
 sigmoid probability without a second sigmoid. Model downloads never happen in

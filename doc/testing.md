@@ -150,6 +150,23 @@ rights on the repository.
 When a budget trips in L3, run the `vad_probe_calibration` audit first —
 Silero's probability behavior on synthetic audio is the usual suspect.
 
+## Voice quality golden corpus and latency budgets (issue #59)
+
+`scripts/eval-voice-quality.sh` (`make test-eval`, run nightly and before
+release) validates the committed synthetic golden corpus, writes a
+`golden-report` with WER/CER, barge-in/backchannel and EOT metrics with Wilson
+intervals, and applies `scripts/voice-quality-budgets.json`. It never reads real
+audio unless `GOLDEN_CORPUS_DIR`/`EOT_CORPUS_DIR` is explicitly supplied; the
+real stage requires `--require-complete`, `--require-real` evidence and the
+pinned Smart Turn test when `EOT_MODEL_PATH`/`EOT_MODEL_SHA256` are set. See
+[`voice-quality-evaluation.md`](voice-quality-evaluation.md).
+
+`latency_voice_turn_p50_p95_budgets` (`src/e2e_tests.rs`, `#[ignore]`, fast
+mock pipeline) waits on real `PipelineEvents::latency_tx` markers for VAD
+onset, commit, first LLM token, first sentence, first synthesized chunk and
+first audio callback, then asserts nearest-rank p50/p95 budgets. It uses no
+fixed sleeps and needs no model, service or audio device.
+
 ## EOT evidence tests (issue #42)
 
 `cargo test -p seneschal-eot` is entirely deterministic: synthetic PCM16 bundles
@@ -159,7 +176,9 @@ hand-computed false-cut/latency/stratification denominators, shadow queue
 overflow/errors/panics, idle-silence gating, turn-start PCM parity between shadow
 and replay, live stale/superseded dispositions, capture-writer backpressure and
 Smart Turn log-mel shape/silence behavior. A capture→trace→replay test proves
-non-empty provider traces produce the recorded ASR-final latency. No model,
+non-empty provider traces produce the recorded ASR-final latency. Golden
+manifest validation, hash mismatch rejection, WER/CER, Wilson intervals,
+barge-in metrics and budget-gate tests are in `tests/golden.rs`. No model,
 service, audio device or credential is read.
 
 `cargo test -p asr` adds the gate/provider layers: read-only probe observations

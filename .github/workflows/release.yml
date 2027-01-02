@@ -41,6 +41,41 @@ jobs:
       - name: Check manifest versions against tag
         run: node scripts/check-release-version.mjs "${{ github.ref_name }}"
 
+  # ── Voice quality regression budgets ──────────────────────────────────────
+  voice-quality:
+    name: Voice quality budgets
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
+
+      - name: Run deterministic voice quality + barrier latency budgets
+        env:
+          GOLDEN_CORPUS_DIR: ${{ vars.GOLDEN_CORPUS_DIR }}
+          EOT_CORPUS_DIR: ${{ vars.EOT_CORPUS_DIR }}
+          EOT_MODEL_PATH: ${{ vars.EOT_MODEL_PATH }}
+          EOT_MODEL_SHA256: ${{ vars.EOT_MODEL_SHA256 }}
+          REQUIRE_REAL_EVAL: ${{ vars.REQUIRE_REAL_EVAL || '0' }}
+        run: bash scripts/eval-voice-quality.sh
+
+      - name: Upload voice quality reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-quality-release
+          path: target/voice-quality/
+          if-no-files-found: error
+
   # ── Draft release ─────────────────────────────────────────────────────────
   prepare-release:
     name: Prepare release
@@ -281,7 +316,7 @@ jobs:
   # ── Publish and updater feeds ─────────────────────────────────────────────
   release:
     name: GitHub Release
-    needs: [qa, prepare-release, build-cli-macos, build-cli-linux, build-desktop]
+    needs: [qa, prepare-release, build-cli-macos, build-cli-linux, build-desktop, voice-quality]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

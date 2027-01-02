@@ -23,7 +23,7 @@ pub use speculation::{
     CachedAudio, PreSynthCache, SpeculationCue, SpeculationStore, StablePrefix,
     StablePrefixTracker, lexical_key, lexical_tokens,
 };
-pub use state::PipelineEvents;
+pub use state::{LatencyEvent, LatencyStage, PipelineEvents};
 pub use tts_task::{RemoteTtsTx, tts_task};
 pub use turn_assembler::{
     AssembledTurn, LogicalTurnId, SegmentSpeech, SpeechAbortReason, TurnAssembler,

@@ -101,6 +101,7 @@ pub async fn sen_task(
                 for sentence in splitter.push_all(&token) {
                     if !first_sentence_logged {
                         first_sentence_logged = true;
+                        events.emit_latency(utterance_id, super::LatencyStage::FirstSentence);
                         if let Some(t0) = t_vad_end.lock().unwrap().as_ref() {
                             let tts_queue_ms = t0.elapsed().as_millis();
                             info!(target: "performance", "[+{}ms] first sentence → TTS queue", tts_queue_ms);
@@ -127,6 +128,9 @@ pub async fn sen_task(
                     current_utterance = Some(utterance_id);
                 }
                 if let Some(sentence) = splitter.flush() {
+                    if !first_sentence_logged {
+                        events.emit_latency(utterance_id, super::LatencyStage::FirstSentence);
+                    }
                     let _ = sentences_tx
                         .send(PipelineFrame::SentenceReady {
                             utterance_id,

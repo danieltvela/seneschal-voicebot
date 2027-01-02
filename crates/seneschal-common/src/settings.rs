@@ -311,6 +311,13 @@ pub const SETTING_SPECS: &[SettingSpec] = &[
         tier: SettingTier::Restart,
     },
     SettingSpec {
+        key: "eot_activation_enabled",
+        label: "Activar EOT de audio (requiere evidencia de corpus)",
+        category: "stt",
+        env_var: "EOT_ACTIVATION_ENABLED",
+        tier: SettingTier::Restart,
+    },
+    SettingSpec {
         key: "tts_provider",
         label: "TTS backend",
         category: "tts",
@@ -547,6 +554,7 @@ pub fn config_value(config: &Config, key: &str) -> serde_json::Value {
         "vad_model" => serde_json::json!(config.vad_model),
         "eot_model_path" => serde_json::json!(config.eot_model_path),
         "eot_model_sha256" => serde_json::json!(config.eot_model_sha256),
+        "eot_activation_enabled" => serde_json::json!(config.eot_activation_enabled),
         "parakeet_model_dir" => serde_json::json!(config.parakeet_model_dir),
         "tts_provider" => serde_json::json!(config.tts_provider),
         "avspeech_voice" => serde_json::json!(config.avspeech_voice),

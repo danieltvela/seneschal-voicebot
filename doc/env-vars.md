@@ -35,7 +35,7 @@ Read from `.env` (dotenvy loads automatically):
 | `STT_LIVE_WINDOW_MS` | `15000` | Cap on the audio length per legacy partial decode. |
 | `STT_REALTIME_PARTIALS` | `true` | Best-effort realtime WebSocket partials from `nemotron-asr` (`{STT_URL}/v1/audio/transcriptions/realtime`). The one-shot REST final remains authoritative. A server that answers `streaming_unsupported` (e.g. SALM) disables the side channel and continues with finals only; connection failure is retried every 500 ms. Restart-tier, non-secret. |
 | `STT_UPLOAD_MAX_TAIL_MS` | _(full)_ | Optional cap on trailing silence kept in a Nemotron REST upload. `full`/unset sends the complete segment; an integer caps only the uploaded tail. `UtteranceReady`, EOT and speaker verification keep the original PCM. Restart-tier, non-secret. |
-| `TURN_POLICY` | `conversation` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short manual profile), `conversation` (thinking pauses), `dictation` (long monologue pauses). No automatic command classification by keywords. |
+| `TURN_POLICY` | `legacy` | Logical turn policy: `legacy` (one acoustic segment = one turn), `command` (short manual profile), `conversation` (thinking pauses), `dictation` (long monologue pauses). No automatic command classification by keywords. |
 | `TURN_COMMIT_GRACE_MS` | `2000` | Total commit budget anchored at the estimated real speech end (so VAD close, post-roll and ASR latency already consume ~0.9 s). Used for high/no-EOT finals at or above `TURN_EOT_P_HIGH`. A lexically matching live partial never shortens it. Intermediate EOT withholds until halfway to max hold. `command` clamps this to 300 ms. |
 | `TURN_MAX_HOLD_MS` | `3500` | Maximum wait (from speech end) for low-EOT finals before commit. `command` clamps this to 1500 ms; `dictation` raises it to at least 4000 ms. |
 | `TURN_EXPLICIT_WAIT_MS` | `12000` | Deprecated/compatibility only. Explicit requests (`déjame pensar`, `espera un momento`) now hold silently with no timer and no provisional answer. |
@@ -46,15 +46,16 @@ Read from `.env` (dotenvy loads automatically):
 | `SPECULATION_STALL_MS` | `450` | Partial-stability pause before speculation starts on a live partial (inside the published 200–500 ms endpointing budget). At acoustic close, speculation starts immediately when a stable prefix exists. |
 | `SPECULATION_TIMEOUT_MS` | `3000` | Wall-clock budget for one private speculative LLM request; unfinished work is discarded. |
 | `SPECULATION_PRE_SYNTH` | `true` | Pre-synthesize the first TTS clause of a candidate speculative answer into a bounded private PCM cache; `tts_task` consumes it only for the exact matching clause. |
-| `EOT_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` in installer/desktop | Pinned Smart Turn v3.2 ONNX artifact. Required by the installer and desktop model manager; source builds without it fall back to timing-only policy (host-choice grace). Requires the `eot-smart-turn` build feature. |
-| `EOT_MODEL_SHA256` | installer/desktop pinned SHA | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. The installer and model manager supply it automatically. |
+| `EOT_MODEL_PATH` | _(unset)_ | Optional pinned Smart Turn v3.2 ONNX artifact. The installer leaves it uncommented/disabled unless `SENESCHAL_ENABLE_EOT=1`; source builds without it stay on the timing-only/legacy path. Requires the `eot-smart-turn` build feature plus `EOT_ACTIVATION_ENABLED=1`. Restart-tier, non-secret. |
+| `EOT_MODEL_SHA256` | _(unset)_ | Lower-case hex SHA-256 of the pinned artifact. Verified at startup; a mismatch disables the scorer and logs a warning. Required together with `EOT_MODEL_PATH`. Restart-tier, non-secret. |
+| `EOT_ACTIVATION_ENABLED` | `false` | Explicit activation gate for probability-driven audio EOT scoring. Even with model path/SHA configured, the scorer is not loaded unless this is true; activation requires a published real-corpus golden report passing the agreed budgets. Enable only after human approval; disabling restores timing-only/legacy behavior. Restart-tier, non-secret, schema boolean. |
 | `TURN_BACKCHANNEL_MS` | `0` | Deprecated: listener signals are disabled and ignored by the controller. |
 | `BACKCHANNEL_ENABLED` | `false` | Deprecated: `Mmm.` and re-engage prompts are not played. |
 | `BACKCHANNEL_PHRASE` | `Mmm.` | Legacy compatibility value; unused by the controller. |
 | `TURN_REENGAGE_ENABLED` | `false` | Deprecated: no `¿Quieres continuar?` prompt or extra hold. |
 | `TURN_REENGAGE_HOLD_MS` | `5000` | Legacy compatibility value; unused by the controller. |
 | `REENGAGE_PHRASE` | `¿Quieres continuar?` | Legacy compatibility value; unused by the controller. |
-| `INTERRUPTION_MODE` | `adaptive` | `vad` cancels on every acoustic onset; `adaptive` ducks playback immediately and uses live partials (Parakeet, or Nemotron realtime partials when enabled) to cancel on real content. Neutral fillers (`mmm`, `mhm`, `ajá`) keep the assistant ducked; explicit stop words or three or more words cancel on a partial, while one- or two-word fragments wait for the final confirmation. An empty/noise final restores playback. Without any partials, the decision happens at the final. |
+| `INTERRUPTION_MODE` | `vad` | `vad` cancels on every acoustic onset; `adaptive` ducks playback immediately and uses live partials (Parakeet, or Nemotron realtime partials when enabled) to cancel on real content. Neutral fillers (`mmm`, `mhm`, `ajá`) keep the assistant ducked; explicit stop words or three or more words cancel on a partial, while one- or two-word fragments wait for the final confirmation. An empty/noise final restores playback. Without any partials, the decision happens at the final. |
 | `INTERRUPTION_MIN_MS` | `600` | Deprecated: no timeout-based cancellation. |
 | `TURN_ADAPTIVE_ENABLED` | `false` | Deprecated: in-session pause EMA is disabled. |
 | `TURN_ADAPTIVE_ALPHA` | `0.3` | Legacy compatibility value; unused. |
@@ -105,7 +106,10 @@ and offline evaluation harness.
 | `EOT_MIC_CONDITION` | — | Microphone/noise condition label. |
 | `EOT_RECORDING_MAX_MINUTES` | `10` | Bounded capture length; overflow invalidates the session. |
 
-See [eot-evaluation.md](eot-evaluation.md).
+See [eot-evaluation.md](eot-evaluation.md) and
+[voice-quality-evaluation.md](voice-quality-evaluation.md). CI evaluation uses
+`GOLDEN_CORPUS_DIR`, `EOT_CORPUS_DIR`, `EOT_MODEL_PATH`, `EOT_MODEL_SHA256` and
+`REQUIRE_REAL_EVAL=1` only in nightly/release jobs; never commit real audio.
 
 ### Voice session capture (local diagnostics)
 

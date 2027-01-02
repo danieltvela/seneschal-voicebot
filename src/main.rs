@@ -4724,6 +4724,15 @@ fn build_runtime_capabilities(
         interruption_mode: config.interruption_mode.clone(),
         turn_commit_grace_ms: config.turn_commit_grace_ms,
         turn_max_hold_ms: config.turn_max_hold_ms,
+        eot_activation_enabled: config.eot_activation_enabled,
+        eot_model_configured: config
+            .eot_model_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+            && config
+                .eot_model_sha256
+                .as_deref()
+                .is_some_and(|sha| !sha.trim().is_empty()),
         partial_interruption: if config.stt_provider == "nemotron" {
             config.stt_realtime_partials
         } else {

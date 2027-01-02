@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "corpus_version": "synthetic-golden-v1",
+  "created_revision": "issue-59",
+  "split_policy": "synthetic fixture cells; format only",
+  "sessions": [
+    "es-command",
+    "es-conversation",
+    "en-command",
+    "en-conversation"
+  ]
+}

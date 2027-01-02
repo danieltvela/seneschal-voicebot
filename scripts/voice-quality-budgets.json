@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "comment": "Deterministic regression gates for nightly/release. Real-corpus thresholds require human approval after corpus evidence; these values gate synthetic plumbing and the mock pipeline, not production quality claims.",
+  "default": {
+    "max_wer": 0.25,
+    "max_cer": 0.10,
+    "min_exact_match_rate": 0.50,
+    "min_genuine_interruption_cancel_rate": 0.95,
+    "max_genuine_suppressed_or_delayed_rate": 0.05,
+    "max_backchannel_false_cancel_rate": 0.10,
+    "max_eot_false_cut_rate": 0.10,
+    "max_potential_false_respond_rate": 0.10,
+    "max_onset_to_stop_p50_ms": 300,
+    "max_onset_to_stop_p95_ms": 600
+  },
+  "models": {
+    "synthetic-asr-perfect": {
+      "max_wer": 0.0,
+      "max_cer": 0.0,
+      "min_exact_match_rate": 1.0
+    },
+    "synthetic-asr-noisy": {
+      "max_wer": 0.10,
+      "max_cer": 0.05,
+      "min_exact_match_rate": 0.50
+    }
+  },
+  "voice_latency": {
+    "p50_budget_ms": 750,
+    "p95_budget_ms": 1500,
+    "stage_p95_budget_ms": 1000,
+    "note": "Matches constants in src/e2e_tests.rs::latency_voice_turn_p50_p95_budgets"
+  }
+}

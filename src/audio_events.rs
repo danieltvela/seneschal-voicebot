@@ -283,6 +283,11 @@ impl<'a> AudioEvents<'a> {
                 self.partial_gate.on_start(segment_seq);
                 let onset = Instant::now();
                 *self.t_speech_start = Some(onset);
+                self.events.emit_latency_at(
+                    segment_seq,
+                    seneschal_core::pipeline::LatencyStage::VadOnset,
+                    onset,
+                );
                 // Queue-backed providers own their per-utterance audio and do
                 // not participate in the legacy logical-turn assembler.
                 if !self.async_stt {

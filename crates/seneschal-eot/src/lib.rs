@@ -12,6 +12,7 @@
 
 pub mod baseline;
 pub mod corpus;
+pub mod golden;
 pub mod metrics;
 pub mod recorder;
 pub mod replay;
@@ -23,6 +24,12 @@ pub mod types;
 pub use corpus::{
     AudioBundle, CorpusError, LoadedCorpus, load_bundle, load_corpus, validate_corpus,
     write_synthetic_bundle,
+};
+pub use golden::{
+    BARGE_IN_STOP_BUDGET_MS, BargeInCase, BargeInKind, BargeInSummary, ErrorRate, EvidenceStatus,
+    GOLDEN_SCHEMA_VERSION, GoldenError, GoldenManifest, GoldenRecording, GoldenReport, Hypothesis,
+    ModelBudget, QualityBudgets, TranscriptScore, build_golden_report, check_quality_budgets,
+    load_optional_eot_corpus, normalize_transcript, render_golden_report, validate_golden,
 };
 pub use metrics::{
     BudgetMetrics, Evaluation, LatencyStats, RecordedProductionSummary, StratumMetrics,

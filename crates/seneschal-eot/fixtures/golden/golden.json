@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "corpus_version": "synthetic-golden-v1",
+  "created_revision": "issue-59",
+  "split_policy": "synthetic fixture cells; real corpus splits are frozen by session/speaker group",
+  "storage_policy": "committed files are synthetic tones only; consented ES/EN recordings live in a human-approved private immutable store outside git (GOLDEN_CORPUS_DIR)",
+  "synthetic": true,
+  "recordings": [
+    {
+      "recording_id": "es-command",
+      "split": "calibration",
+      "language": "es",
+      "profile": "command",
+      "microphone_condition": "headset",
+      "audio_path": "sessions/es-command.wav",
+      "audio_sha256": "6179354fa74309979a69d947e5f3036bff0855949c6c7382df0e29dbfcb786b5",
+      "duration_ms": 2000,
+      "consent": {
+        "granted": true,
+        "participant_id": "synthetic-es-command",
+        "basis": "synthetic fixture, no human audio"
+      },
+      "transcript": "Hola, qu\u00e9 hora es",
+      "hypotheses": [
+        {
+          "model_id": "synthetic-asr-perfect",
+          "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "transcript": "Hola, qu\u00e9 hora es"
+        },
+        {
+          "model_id": "synthetic-asr-noisy",
+          "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "transcript": "Hola, que hora es"
+        }
+      ],
+      "barge_in": [
+        {
+          "case_id": "bi-es-genuine-1",
+          "kind": "genuine_interruption",
+          "expected_cancel": true,
+          "observed_cancel": true,
+          "onset_to_stop_ms": 140,
+          "model_id": "synthetic-vad"
+        }
+      ],
+      "eot_session_id": "es-command"
+    },
+    {
+      "recording_id": "es-conversation",
+      "split": "validation",
+      "language": "es",
+      "profile": "conversation",
+      "microphone_condition": "laptop",
+      "audio_path": "sessions/es-conversation.wav",
+      "audio_sha256": "533c63d5eec39305450ac40be5863b67a52fe7e13d423ca9093883f6817045cc",
+      "duration_ms": 2000,
+      "consent": {
+        "granted": true,
+        "participant_id": "synthetic-es-conversation",
+        "basis": "synthetic fixture, no human audio"
+      },
+      "transcript": "D\u00e9jame pensar un momento, ya casi termino",
+      "hypotheses": [
+        {
+          "model_id": "synthetic-asr-perfect",
+          "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "transcript": "D\u00e9jame pensar un momento, ya casi termino"
+        },
+        {
+          "model_id": "synthetic-asr-noisy",
+          "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "transcript": "D\u00e9jame pensar un momento ya casi termino"
+        }
+      ],
+      "barge_in": [
+        {
+          "case_id": "bi-es-backchannel-1",
+          "kind": "backchannel",
+          "expected_cancel": false,
+          "observed_cancel": false,
+          "model_id": "synthetic-vad"
+        }
+      ],
+      "eot_session_id": "es-conversation"
+    },
+    {
+      "recording_id": "en-command",
+      "split": "validation",
+      "language": "en",
+      "profile": "command",
+      "microphone_condition": "headset",
+      "audio_path": "sessions/en-command.wav",
+      "audio_sha256": "5616007eaecdbb29f4d6821c169e72c73abea9f97e344058a925c87bc4b468d2",
+      "duration_ms": 2000,
+      "consent": {
+        "granted": true,
+        "participant_id": "synthetic-en-command",
+        "basis": "synthetic fixture, no human audio"
+      },
+      "transcript": "What time is it",
+      "hypotheses": [
+        {
+          "model_id": "synthetic-asr-perfect",
+          "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "transcript": "What time is it"
+        },
+        {
+          "model_id": "synthetic-asr-noisy",
+          "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "transcript": "What time is ti"
+        }
+      ],
+      "barge_in": [
+        {
+          "case_id": "bi-en-filler-1",
+          "kind": "filler",
+          "expected_cancel": false,
+          "observed_cancel": false,
+          "model_id": "synthetic-vad"
+        },
+        {
+          "case_id": "bi-en-genuine-1",
+          "kind": "genuine_interruption",
+          "expected_cancel": true,
+          "observed_cancel": true,
+          "onset_to_stop_ms": 190,
+          "model_id": "synthetic-vad"
+        }
+      ],
+      "eot_session_id": "en-command"
+    },
+    {
+      "recording_id": "en-conversation",
+      "split": "test",
+      "language": "en",
+      "profile": "conversation",
+      "microphone_condition": "laptop",
+      "audio_path": "sessions/en-conversation.wav",
+      "audio_sha256": "ca2648e5bf4405f82ea2c0c62dcecaf855c81a0a50a9e52c50ed56a556af339e",
+      "duration_ms": 2000,
+      "consent": {
+        "granted": true,
+        "participant_id": "synthetic-en-conversation",
+        "basis": "synthetic fixture, no human audio"
+      },
+      "transcript": "Let me think for a moment, I am almost done",
+      "hypotheses": [
+        {
+          "model_id": "synthetic-asr-perfect",
+          "model_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "transcript": "Let me think for a moment, I am almost done"
+        },
+        {
+          "model_id": "synthetic-asr-noisy",
+          "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "transcript": "Let me think for a moment I am almost done"
+        }
+      ],
+      "barge_in": [
+        {
+          "case_id": "bi-en-noise-1",
+          "kind": "noise",
+          "expected_cancel": false,
+          "observed_cancel": false,
+          "model_id": "synthetic-vad"
+        }
+      ],
+      "eot_session_id": "en-conversation"
+    }
+  ]
+}

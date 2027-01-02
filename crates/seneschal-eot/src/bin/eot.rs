@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use seneschal_eot::corpus::{CoverageMatrix, load_corpus, validate_corpus};
+use seneschal_eot::golden::{
+    EvidenceStatus, GoldenManifest, QualityBudgets, build_golden_report, check_quality_budgets,
+    load_optional_eot_corpus, render_golden_report, validate_golden,
+};
 use seneschal_eot::metrics::recorded_production_summary;
 use seneschal_eot::replay::{
     DetectorDescriptor, ReplayConfig, ScriptStep, ScriptedDetector, replay,
@@ -33,6 +37,8 @@ fn run() -> Result<(), String> {
         "validate-corpus" => validate(&rest),
         "replay" => run_replay(&rest),
         "report" => report(&rest),
+        "validate-golden" => validate_golden_cmd(&rest),
+        "golden-report" => golden_report(&rest),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(())
@@ -42,7 +48,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage:\n  eot validate-corpus --corpus DIR [--require-complete]\n  eot replay --corpus DIR [--out FILE] [--probability P] [--inference-ms MS]\n  eot report --corpus DIR [--out FILE]".to_string()
+    "usage:\n  eot validate-corpus --corpus DIR [--require-complete]\n  eot replay --corpus DIR [--out FILE] [--probability P] [--inference-ms MS]\n  eot report --corpus DIR [--out FILE]\n  eot validate-golden --golden DIR [--require-complete]\n  eot golden-report --golden DIR [--budgets FILE] [--require-real] [--out FILE] [--json-out FILE]".to_string()
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -112,6 +118,66 @@ fn run_replay(args: &[String]) -> Result<(), String> {
         Some(path) => std::fs::write(&path, text)
             .map_err(|error| format!("could not write {path}: {error}"))?,
         None => println!("{text}"),
+    }
+    Ok(())
+}
+
+fn golden_arg(args: &[String]) -> Result<PathBuf, String> {
+    flag(args, "--golden")
+        .or_else(|| flag(args, "--corpus"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "--golden DIR is required".to_string())
+}
+
+fn validate_golden_cmd(args: &[String]) -> Result<(), String> {
+    let dir = golden_arg(args)?;
+    let manifest = GoldenManifest::from_path(&dir).map_err(|error| error.to_string())?;
+    validate_golden(&manifest, Some(&dir), has_flag(args, "--require-complete"))
+        .map_err(|error| error.to_string())?;
+    println!(
+        "OK: {} recording(s), golden corpus version {}, synthetic={}",
+        manifest.recordings.len(),
+        manifest.corpus_version,
+        manifest.synthetic
+    );
+    Ok(())
+}
+
+fn golden_report(args: &[String]) -> Result<(), String> {
+    let dir = golden_arg(args)?;
+    let manifest = GoldenManifest::from_path(&dir).map_err(|error| error.to_string())?;
+    validate_golden(&manifest, Some(&dir), false).map_err(|error| error.to_string())?;
+    let eot_corpus = load_optional_eot_corpus(&dir).map_err(|error| error.to_string())?;
+    let report = build_golden_report(&manifest, eot_corpus.as_deref());
+    if has_flag(args, "--require-real") && report.evidence != EvidenceStatus::Evaluated {
+        return Err(format!(
+            "golden report evidence is {:?}; real consented corpus and complete coverage are required",
+            report.evidence
+        ));
+    }
+    if let Some(path) = flag(args, "--budgets") {
+        let budgets =
+            QualityBudgets::from_path(&PathBuf::from(&path)).map_err(|error| error.to_string())?;
+        let failures = check_quality_budgets(&report, &budgets);
+        if !failures.is_empty() {
+            for failure in &failures {
+                eprintln!("BUDGET FAILURE: {failure}");
+            }
+            return Err(format!(
+                "{} regression budget failure(s) against {path}",
+                failures.len()
+            ));
+        }
+    }
+    if let Some(path) = flag(args, "--json-out") {
+        let json = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        std::fs::write(&path, json).map_err(|error| format!("could not write {path}: {error}"))?;
+    }
+    let text = render_golden_report(&report);
+    match flag(args, "--out") {
+        Some(path) => std::fs::write(&path, text)
+            .map_err(|error| format!("could not write {path}: {error}"))?,
+        None => print!("{text}"),
     }
     Ok(())
 }

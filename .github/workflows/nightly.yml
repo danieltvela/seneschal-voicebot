@@ -1,0 +1,79 @@
+name: Nightly voice quality
+
+on:
+  schedule:
+    # Nightly pre-release regression gate: deterministic budgets always run;
+    # pinned-model/real-corpus jobs run when repository variables point at a
+    # consented private immutable corpus/store.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  synthetic-voice-quality:
+    name: Voice quality · synthetic budgets
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
+
+      - name: Run voice quality and barrier latency budgets
+        run: bash scripts/eval-voice-quality.sh
+
+      - name: Upload voice quality report
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-quality-synthetic
+          path: target/voice-quality/
+          if-no-files-found: error
+
+  pinned-model-voice-quality:
+    name: Voice quality · pinned model/corpus
+    runs-on: ubuntu-24.04
+    if: ${{ vars.GOLDEN_CORPUS_DIR != '' || vars.EOT_CORPUS_DIR != '' || vars.EOT_MODEL_PATH != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev espeak-ng pkg-config build-essential cmake libgomp1
+
+      - name: Run pinned-model / real-corpus budget gate
+        env:
+          GOLDEN_CORPUS_DIR: ${{ vars.GOLDEN_CORPUS_DIR }}
+          EOT_CORPUS_DIR: ${{ vars.EOT_CORPUS_DIR }}
+          EOT_MODEL_PATH: ${{ vars.EOT_MODEL_PATH }}
+          EOT_MODEL_SHA256: ${{ vars.EOT_MODEL_SHA256 }}
+          REQUIRE_REAL_EVAL: '1'
+        run: bash scripts/eval-voice-quality.sh
+
+      - name: Upload pinned-model voice quality report
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-quality-pinned-model
+          path: target/voice-quality/
+          if-no-files-found: error

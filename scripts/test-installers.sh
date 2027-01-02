@@ -234,6 +234,17 @@ check_grep() {
     fi
 }
 
+check_not_grep() {
+    # $1=file, $2=pattern, $3=label
+    if grep -qE "$2" "$1" 2>/dev/null; then
+        echo "  [!!] $3 — unexpected pattern matched in $1"
+        return 1
+    else
+        echo "  [+] $3"
+        return 0
+    fi
+}
+
 # Run an installer in non-interactive mode (stdin from /dev/null). All prompts
 # must fall back to defaults without blocking. Args after the installer path
 # are forwarded as KEY=VAL env pairs to `env` (no eval, no quoting gotchas).
@@ -273,14 +284,22 @@ check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/encoder-model.onnx.dat
 check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/decoder_joint-model.onnx" "Parakeet decoder"   || ERR=1
 check_file "$INSTALL_DIR/models/parakeet-tdt-0.6b-v3-onnx/vocab.txt"              "Parakeet vocab"     || ERR=1
 check_file "$INSTALL_DIR/models/ggml-silero-vad.bin"            "VAD model"               || ERR=1
-check_file "$INSTALL_DIR/models/smart-turn-v3.2-cpu.onnx"       "Smart Turn EOT model"    || ERR=1
+if [ -f "$INSTALL_DIR/models/smart-turn-v3.2-cpu.onnx" ]; then
+    echo "  [!!] Smart Turn EOT model should be opt-in (SENESCHAL_ENABLE_EOT=1)"
+    ERR=1
+else
+    echo "  [+] Smart Turn EOT model not installed by default"
+fi
 check_file "$INSTALL_DIR/seneschal.pro.toml"                    "Default config (seneschal.pro.toml)" || ERR=1
 check_file "$INSTALL_DIR/launcher/seneschal"                   "Launcher script"         || ERR=1
 check_grep "$INSTALL_DIR/launcher/seneschal" "seneschal"        "Launcher references binary"            || ERR=1
 check_grep "$INSTALL_DIR/seneschal.pro.toml" '^stt_provider = "parakeet"'     "TOML has parakeet default" || ERR=1
 check_grep "$INSTALL_DIR/seneschal.pro.toml" '^parakeet_model_dir = ".*parakeet-tdt-0.6b-v3-onnx"' "TOML has parakeet_model_dir" || ERR=1
-check_grep "$INSTALL_DIR/seneschal.pro.toml" '^eot_model_path = ".*smart-turn-v3.2-cpu.onnx"' "TOML has eot_model_path" || ERR=1
-check_grep "$INSTALL_DIR/seneschal.pro.toml" "^eot_model_sha256 = \"$EOT_FIXTURE_SHA\"" "TOML has the EOT checksum" || ERR=1
+check_grep "$INSTALL_DIR/seneschal.pro.toml" '^eot_activation_enabled = false$' "TOML disables EOT activation by default" || ERR=1
+check_grep "$INSTALL_DIR/seneschal.pro.toml" '^turn_policy = "legacy"$' "TOML keeps conservative legacy turn policy" || ERR=1
+check_grep "$INSTALL_DIR/seneschal.pro.toml" '^interruption_mode = "vad"$' "TOML keeps conservative vad interruption" || ERR=1
+check_not_grep "$INSTALL_DIR/seneschal.pro.toml" '^eot_model_path = ' "TOML does not activate Smart Turn by default" || ERR=1
+check_not_grep "$INSTALL_DIR/seneschal.pro.toml" '^eot_model_sha256 = ' "TOML does not pin Smart Turn by default" || ERR=1
 
 if [ "$(uname -s)" = "Linux" ]; then
     check_file "$INSTALL_DIR/models/kokoro-v1.0.onnx" "Kokoro model (Linux)" || ERR=1

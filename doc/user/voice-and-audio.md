@@ -204,12 +204,14 @@ El pipeline combina streaming continuo con commit autoritativo del turno:
   autoritativa. Los proveedores locales legacy (Parakeet/Whisper) siguen
   usando sus decodificaciones parciales con `STT_LIVE_INTERVAL_MS=300`.
 - **Parciales y commit**: los parciales en vivo alimentan la especulación
-  privada y la clasificación de interrupciones, pero no acortan el turno. El
-  final autoritativo siempre respeta el presupuesto desde el fin real del
-  habla (`TURN_COMMIT_GRACE_MS=2000` por defecto, `TURN_MAX_HOLD_MS=3500`);
-  como el VAD y el ASR ya consumen ~0,9 s, quedan cerca de un segundo real de
-  pausa antes de responder. Un EOT de audio con confianza baja manda esperar
-  hasta el máximo.
+  privada y la clasificación de interrupciones, pero no acortan el turno. La
+  instalación usa por defecto el perfil conservador `TURN_POLICY=legacy` y
+  `INTERRUPTION_MODE=vad` hasta que exista evidencia de corpus que apruebe
+  cambios. Si se activan `conversation`/`command`, el presupuesto se mide
+  desde el fin real del habla (`TURN_COMMIT_GRACE_MS=2000`,
+  `TURN_MAX_HOLD_MS=3500`); como el VAD y el ASR ya consumen ~0,9 s, quedan
+  cerca de un segundo real de pausa antes de responder. Un EOT de audio con
+  confianza baja manda esperar hasta el máximo.
 - **Especulación privada**: con `SPECULATION_ENABLED=1`, al estabilizarse unos
   parciales (pausa de `SPECULATION_STALL_MS`) o en el cierre acústico, un
   worker privado puede preparar la respuesta del LLM y la primera cláusula
@@ -224,12 +226,44 @@ El pipeline combina streaming continuo con commit autoritativo del turno:
   sintetizarla.
 - **Sin AEC**: este modo está pensado para hardware con cancelación de eco o
   auriculares. El proyecto no implementa AEC por software; con altavoces
-  abiertos el eco puede entrar por el micrófono y confundir al VAD/STT.
+  abiertos el eco puede entrar por el micrófono y confundir al VAD/STT y
+  disparar barge-ins acústicos falsos. Las pruebas automáticas cubren la
+  cancelación lógica (VAD → barge-in → parar LLM/TTS) y la salida sin
+  dispositivo, pero no demuestran el comportamiento con altavoz y micrófono
+  reales; esa evidencia acústica sigue pendiente de una sesión humana de
+  loopback o hardware real.
 
 La instantánea de `seneschal_help` (`action=capabilities`) muestra si los
-parciales, la especulación y el TTS por cláusulas están activos. Los ajustes
-`SPECULATION_*` son de reinicio, no secretos y se pueden desactivar con
-`SPECULATION_ENABLED=0` para volver al comportamiento sin especulación.
+parciales, la especulación, el TTS por cláusulas y la activación del EOT de
+audio están activos. Los ajustes `SPECULATION_*` son de reinicio, no secretos
+y se pueden desactivar con `SPECULATION_ENABLED=0` para volver al
+comportamiento sin especulación.
+
+## Evaluación de calidad, EOT y barge-in acústico
+
+El modelo Smart Turn y el comportamiento conversacional/adaptativo **no se
+activan por defecto**: la evaluación de fin de turno sigue en estado «sin
+evidencia suficiente». El instalador deja `turn_policy = "legacy"`,
+`interruption_mode = "vad"` y `eot_activation_enabled = false`, y solo descarga
+el modelo Smart Turn si se pide explícitamente con `SENESCHAL_ENABLE_EOT=1`.
+Aunque exista un modelo configurado, el scorer de audio solo se carga con
+`EOT_ACTIVATION_ENABLED=1` y tras aprobar un informe de corpus real.
+
+El corpus dorado versionado (`golden.json`) contiene hashes, transcripciones de
+referencia e hipótesis por modelo/release, además de casos de barge-in y
+etiquetas EOT. Las grabaciones reales consentidas (ES/EN) **nunca se suben al
+repositorio**: viven en un almacén privado inmutable fuera de git
+(`GOLDEN_CORPUS_DIR` / `EOT_CORPUS_DIR`). Los ficheros incluidos en el repo son
+tonos sintéticos marcados como tales y solo validan el formato y las métricas.
+
+`make test-eval` (y los jobs nocturnos y de release) generan informes con
+WER/CER, falsos cortes, posibles falsas respuestas, barge-in/backchannel y
+latencia EOT con intervalos de Wilson, y aplican presupuestos de regresión
+(`scripts/voice-quality-budgets.json`). Los informes se guardan en
+`target/voice-quality/`. Para una sesión acústica manual con altavoz y
+micrófono pueden usarse las pruebas de altavoz/micrófono/loopback del
+escritorio y `VOICE_CAPTURE_DIR`; sus resultados deben revisarse a mano porque
+no son evidencia automatizada.
 
 ## Salida y TTS
 
@@ -323,11 +357,15 @@ Problemas típicos:
 - **No se oye nada**: comprueba `AUDIO_OUTPUT_VOLUME`, el mute y el backend TTS.
 - **Corta palabras**: aumenta `VAD_PREROLL_MS` y revisa `VAD_SILENCE_MS`.
 - **Latencia alta**: revisa el perfil de turno y la salud del LLM/STT.
-- **Responde en mitad de una pausa**: sube `TURN_COMMIT_GRACE_MS` (2000 ms
-  por defecto) y `TURN_MAX_HOLD_MS` (3500 ms); un EOT alto ya no salta la
-  gracia y un parcial que coincide con el final tampoco la acorta. Usa el
-  perfil `command` solo para órdenes cortas.
-- **Cancelaciones por ruido o «Yeah»**: mantén `INTERRUPTION_MODE=adaptive`;
+- **Responde en mitad de una pausa**: si usas un perfil conversacional, sube
+  `TURN_COMMIT_GRACE_MS` (2000 ms por defecto) y `TURN_MAX_HOLD_MS` (3500 ms);
+  un EOT alto ya no salta la gracia y un parcial que coincide con el final
+  tampoco la acorta. La instalación conservadora usa `legacy`; activa
+  `command` solo para órdenes cortas.
+- **Cancelaciones por ruido o «Yeah»**: si activas `INTERRUPTION_MODE=adaptive`,
   el ducking es inmediato y solo una orden explícita o tres o más palabras
-  cancelan antes del final. Revisa la prueba de micrófono del escritorio antes
-  de tocar la ganancia física.
+  cancelan antes del final. La instalación conservadora usa `vad`; revisa la
+  prueba de micrófono del escritorio antes de tocar la ganancia física.
+- **Eco del altavoz o falsos barge-ins**: no hay AEC por software; usa
+  auriculares o cancelación de eco física y consulta la sección de barge-in
+  acústico. La activación del EOT de audio requiere evidencia de corpus.

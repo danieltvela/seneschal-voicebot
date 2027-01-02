@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "session_id": "es-conversation",
+  "split": "validation",
+  "language": "es",
+  "profile": "conversation",
+  "microphone_condition": "laptop",
+  "consent": {
+    "granted": true,
+    "participant_id": "synthetic-es-conversation",
+    "basis": "synthetic fixture, no human audio"
+  },
+  "wav_sha256": "533c63d5eec39305450ac40be5863b67a52fe7e13d423ca9093883f6817045cc",
+  "sample_rate": 16000,
+  "channels": 1,
+  "duration_samples": 32000,
+  "finalized": true,
+  "dropped_samples": 0,
+  "config": {
+    "endpointing_ms": 300,
+    "hold_ms": 800,
+    "preroll_ms": 300,
+    "final_timeout_ms": 2500,
+    "vad_probe_ms": 200,
+    "vad_start_threshold": 0.65,
+    "vad_end_threshold": 0.45,
+    "stt_language": "auto",
+    "stt_model": "nemotron-3.5",
+    "stt_provider": "nemotron"
+  },
+  "app_revision": "issue-59-fixture",
+  "service_version": "none"
+}

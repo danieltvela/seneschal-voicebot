@@ -2064,43 +2064,221 @@ fn load_wav_as_f32(path: &str) -> anyhow::Result<Vec<f32>> {
 
 // ── Latency benchmark ─────────────────────────────────────────────────────────
 
-use std::time::Instant;
+/// Number of repeated turns used to estimate p50/p95.
+const LATENCY_SAMPLES: usize = 7;
+/// Regression budgets for the deterministic mock pipeline. The full chain is
+/// bounded by the historical 1500 ms ceiling; the stage budgets catch a
+/// regression in one hop before it accumulates.
+const LATENCY_P50_BUDGET_MS: u64 = 750;
+const LATENCY_P95_BUDGET_MS: u64 = 1500;
+const LATENCY_STAGE_P95_BUDGET_MS: u64 = 1000;
 
-/// Measures end-to-end latency: transcript injection → first TTS sentence.
-/// Uses the mock pipeline (no Whisper, no real LLM server) so the baseline
-/// reflects pure pipeline overhead.
+/// Read the shared regression budgets so nightly/release and the e2e test
+/// cannot drift. Falls back to the documented constants if the file is absent.
+fn latency_budgets_from_file() -> (u64, u64, u64) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("voice-quality-budgets.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (
+            LATENCY_P50_BUDGET_MS,
+            LATENCY_P95_BUDGET_MS,
+            LATENCY_STAGE_P95_BUDGET_MS,
+        );
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (
+            LATENCY_P50_BUDGET_MS,
+            LATENCY_P95_BUDGET_MS,
+            LATENCY_STAGE_P95_BUDGET_MS,
+        );
+    };
+    let latency = &value["voice_latency"];
+    let read = |key: &str, fallback: u64| {
+        latency
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(fallback)
+    };
+    (
+        read("p50_budget_ms", LATENCY_P50_BUDGET_MS),
+        read("p95_budget_ms", LATENCY_P95_BUDGET_MS),
+        read("stage_p95_budget_ms", LATENCY_STAGE_P95_BUDGET_MS),
+    )
+}
+
+fn nearest_rank_percentile(samples: &[u64], percentile: u64) -> u64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    assert!(!sorted.is_empty(), "percentile needs at least one sample");
+    let rank = ((percentile as f64 / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// Wait for one latency marker of `stage` on `rx`, ignoring other stages.
+async fn wait_for_latency_stage(
+    rx: &mut broadcast::Receiver<seneschal_core::pipeline::LatencyEvent>,
+    stage: seneschal_core::pipeline::LatencyStage,
+    deadline: tokio::time::Instant,
+) -> std::time::Instant {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for latency stage {stage:?}"
+        );
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(event)) if event.stage == stage => return event.at,
+            Ok(Ok(_)) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                panic!("latency bus lagged {n} events while waiting for {stage:?}")
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                panic!("latency bus closed while waiting for {stage:?}")
+            }
+            Err(_) => panic!("timed out waiting for latency stage {stage:?}"),
+        }
+    }
+}
+
+/// Measures the voice-turn latency chain using real pipeline barriers only:
+/// VAD onset, turn commit, first LLM token, first sentence, first synthesized
+/// TTS chunk and first audio callback. No fixed sleeps estimate any stage.
+///
+/// The mock pipeline (no Whisper, no real LLM server, null audio sink) makes
+/// the measurement deterministic; the p50/p95 budgets are regression bounds,
+/// not production latency claims.
 #[tokio::test]
 #[ignore]
-async fn latency_transcript_to_tts_under_1500ms() {
+async fn latency_voice_turn_p50_p95_budgets() {
     let h = E2eHarness::new().await;
     h.mock_llm_response("Son las diez y media.").await;
+    let mut pipe = RunningPipeline::start(&h).await.expect("pipeline start");
 
-    let t0 = Instant::now();
-    let (h_llm, h_sen, h_tts) = h.spawn_pipeline("Hola, qué hora es").await;
+    let mut onset_to_audio = Vec::with_capacity(LATENCY_SAMPLES);
+    let mut commit_to_audio = Vec::with_capacity(LATENCY_SAMPLES);
+    let mut stage_samples: Vec<(&str, Vec<u64>)> = vec![
+        ("onset_to_commit", Vec::with_capacity(LATENCY_SAMPLES)),
+        (
+            "commit_to_first_llm_token",
+            Vec::with_capacity(LATENCY_SAMPLES),
+        ),
+        (
+            "first_llm_token_to_first_sentence",
+            Vec::with_capacity(LATENCY_SAMPLES),
+        ),
+        (
+            "first_sentence_to_first_synthesis_chunk",
+            Vec::with_capacity(LATENCY_SAMPLES),
+        ),
+        (
+            "first_synthesis_chunk_to_first_audio",
+            Vec::with_capacity(LATENCY_SAMPLES),
+        ),
+    ];
 
-    h.events.llm_post_finished.notified().await;
-    let llm_done_ms = t0.elapsed().as_millis();
+    for turn in 1..=LATENCY_SAMPLES as u64 {
+        // Subscribe before the onset so no marker can be missed.
+        let mut latency_rx = h.events.latency_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let tts_first_ms = t0.elapsed().as_millis();
+        pipe.open_turn(turn).await.expect("open turn");
+        let onset = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::VadOnset,
+            deadline,
+        )
+        .await;
 
-    h.barge_in();
-    E2eHarness::_wait_for_tasks(h_llm, h_sen, h_tts).await;
+        pipe.speech_end(turn, "Hola, qué hora es").await;
+        let commit = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::Commit,
+            deadline,
+        )
+        .await;
+        let first_token = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::FirstLlmToken,
+            deadline,
+        )
+        .await;
+        let first_sentence = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::FirstSentence,
+            deadline,
+        )
+        .await;
+        let first_chunk = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::FirstSynthesisChunk,
+            deadline,
+        )
+        .await;
+        let first_audio = wait_for_latency_stage(
+            &mut latency_rx,
+            seneschal_core::pipeline::LatencyStage::FirstAudioCallback,
+            deadline,
+        )
+        .await;
 
-    let sentences = h.tts_sentences();
-    assert!(
-        !sentences.is_empty(),
-        "expected TTS to receive at least one sentence"
+        let ms = |from: std::time::Instant, to: std::time::Instant| {
+            to.saturating_duration_since(from).as_millis() as u64
+        };
+        onset_to_audio.push(ms(onset, first_audio));
+        commit_to_audio.push(ms(commit, first_audio));
+        stage_samples[0].1.push(ms(onset, commit));
+        stage_samples[1].1.push(ms(commit, first_token));
+        stage_samples[2].1.push(ms(first_token, first_sentence));
+        stage_samples[3].1.push(ms(first_sentence, first_chunk));
+        stage_samples[4].1.push(ms(first_chunk, first_audio));
+
+        pipe.wait_for_captured_contains("diez")
+            .await
+            .expect("TTS synthesis barrier");
+        pipe.wait_for_idle()
+            .await
+            .expect("turn must settle to Idle before the next sample");
+    }
+
+    pipe.shutdown().await;
+
+    let (p50_budget, p95_budget, stage_budget) = latency_budgets_from_file();
+    let p50 = nearest_rank_percentile(&onset_to_audio, 50);
+    let p95 = nearest_rank_percentile(&onset_to_audio, 95);
+    eprintln!(
+        "latency: onset->audio p50={p50}ms p95={p95}ms (n={LATENCY_SAMPLES}); commit->audio p50={}ms p95={}ms",
+        nearest_rank_percentile(&commit_to_audio, 50),
+        nearest_rank_percentile(&commit_to_audio, 95),
     );
+    for (name, samples) in &stage_samples {
+        eprintln!(
+            "latency: {name} p50={}ms p95={}ms",
+            nearest_rank_percentile(samples, 50),
+            nearest_rank_percentile(samples, 95),
+        );
+    }
 
     assert!(
-        llm_done_ms < 1500,
-        "LLM done latency too high: {llm_done_ms}ms (target < 1500ms)"
+        p50 <= p50_budget,
+        "onset->first audio p50 {p50}ms exceeds {p50_budget}ms budget: {onset_to_audio:?}"
     );
     assert!(
-        tts_first_ms < 1500,
-        "TTS first sentence latency too high: {tts_first_ms}ms (target < 1500ms)"
+        p95 <= p95_budget,
+        "onset->first audio p95 {p95}ms exceeds {p95_budget}ms budget: {onset_to_audio:?}"
     );
+    let commit_p95 = nearest_rank_percentile(&commit_to_audio, 95);
+    assert!(
+        commit_p95 <= p95_budget,
+        "commit->first audio p95 {commit_p95}ms exceeds {p95_budget}ms budget: {commit_to_audio:?}"
+    );
+    for (name, samples) in &stage_samples {
+        let p95 = nearest_rank_percentile(samples, 95);
+        assert!(
+            p95 <= stage_budget,
+            "{name} p95 {p95}ms exceeds {stage_budget}ms budget: {samples:?}"
+        );
+    }
 }
 
 /// Ambient mode — main user wake word switches to Active, subsequent speech works.

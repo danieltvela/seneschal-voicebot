@@ -466,6 +466,7 @@ pub async fn llm_task(
         collect_future_cancels(&mut cancel_rx, &mut pending_cancels);
         let cancelled_before_start = take_matching_cancel(&mut pending_cancels, pipeline_id);
         if !cancelled_before_start {
+            events.emit_latency(pipeline_id, super::LatencyStage::Commit);
             let _ = pipeline_state_tx.send(PipelineState::Thinking {
                 utterance_id: pipeline_id,
             });
@@ -640,6 +641,7 @@ pub async fn llm_task(
             // so the sentence/first-audio log does not attribute stale
             // previous-turn LLM time to the promoted answer.
             *t_llm_post_send.lock().unwrap() = None;
+            events.emit_latency(pipeline_id, super::LatencyStage::FirstLlmToken);
             turn_text.push_str(&answer);
             final_response = answer.clone();
             let _ = llm_tx
@@ -798,6 +800,10 @@ pub async fn llm_task(
                                         if t.is_empty() { continue; }
                                         if !first_token_logged {
                                             first_token_logged = true;
+                                            events.emit_latency(
+                                                pipeline_id,
+                                                super::LatencyStage::FirstLlmToken,
+                                            );
                                             if let Some(t0) = t_llm_post_send.lock().unwrap().as_ref() {
                                                 info!(target: "performance", "[+{}ms] LLM request → first token (TTFT)", t0.elapsed().as_millis());
                                             }

@@ -95,6 +95,15 @@ sleeps, so they are **not** the contract proof. In particular:
   cancelling one id stops exactly that task.
 
 
+## Latency benchmark (issue #59)
+
+`latency_voice_turn_p50_p95_budgets` replaces the old sleep-based
+`latency_transcript_to_tts_under_1500ms` scenario. It waits on real
+`PipelineEvents` latency markers (`VadOnset`, `Commit`, `FirstLlmToken`,
+`FirstSentence`, `FirstSynthesisChunk`, `FirstAudioCallback`) over repeated
+turns and asserts p50/p95 budgets. See
+[`voice-quality-evaluation.md`](voice-quality-evaluation.md).
+
 ## Test scenarios
 
 ### Mocked transcript tests (no Whisper needed)

@@ -289,6 +289,13 @@ pub struct Config {
     /// (EOT_MODEL_SHA256). Required when `eot_model_path` is set.
     #[serde(default)]
     pub eot_model_sha256: Option<String>,
+    /// Explicit activation gate for probability-driven EOT scoring
+    /// (EOT_ACTIVATION_ENABLED, default false). The Smart Turn scorer is never
+    /// loaded unless this is true *and* the pinned model path+SHA are set.
+    /// Activation requires corpus evidence (see `doc/voice-quality-evaluation.md`);
+    /// without it the runtime stays on the timing-only/legacy path.
+    #[serde(default = "default_eot_activation_enabled")]
+    pub eot_activation_enabled: bool,
     /// Listener fillers/re-engage are deprecated and disabled. Kept only so
     /// old config files remain parseable and observable.
     /// Soft listener signal while a logical turn is held (TURN_BACKCHANNEL_MS).
@@ -1048,6 +1055,10 @@ fn default_interruption_min_ms() -> u64 {
     600
 }
 
+fn default_eot_activation_enabled() -> bool {
+    false
+}
+
 fn default_turn_adaptive_enabled() -> bool {
     false
 }
@@ -1605,6 +1616,9 @@ impl Config {
         }
         if let Ok(v) = env::var("EOT_MODEL_SHA256") {
             self.eot_model_sha256 = Some(v);
+        }
+        if let Ok(v) = env::var("EOT_ACTIVATION_ENABLED") {
+            self.eot_activation_enabled = v == "1" || v.to_lowercase() == "true";
         }
         if let Ok(v) = env::var("TURN_BACKCHANNEL_MS") {
             self.turn_backchannel_ms = v.parse().context("Invalid TURN_BACKCHANNEL_MS")?;
@@ -2774,14 +2788,31 @@ mod tests {
     #[test]
     fn turn_taking_defaults_disable_listener_signals_and_ema() {
         let config = Config::embedded_defaults();
-        assert_eq!(config.turn_policy, "conversation");
+        // Conservative defaults until corpus evidence approves conversational/
+        // adaptive behavior and audio EOT activation.
+        assert_eq!(config.turn_policy, "legacy");
         assert_eq!(config.turn_commit_grace_ms, 2_000);
         assert_eq!(config.turn_max_hold_ms, 3_500);
-        assert_eq!(config.interruption_mode, "adaptive");
+        assert_eq!(config.interruption_mode, "vad");
+        assert!(!config.eot_activation_enabled);
         assert_eq!(config.turn_backchannel_ms, 0);
         assert!(!config.backchannel_enabled);
         assert!(!config.turn_reengage_enabled);
         assert!(!config.turn_adaptive_enabled);
+    }
+
+    #[test]
+    fn eot_activation_defaults_off_and_requires_explicit_env() {
+        use temp_env::with_vars;
+        assert!(!Config::embedded_defaults().eot_activation_enabled);
+        with_vars([("EOT_ACTIVATION_ENABLED", Some("1"))], || {
+            let config = Config::from_env().unwrap();
+            assert!(config.eot_activation_enabled);
+        });
+        with_vars([("EOT_ACTIVATION_ENABLED", Some("0"))], || {
+            let config = Config::from_env().unwrap();
+            assert!(!config.eot_activation_enabled);
+        });
     }
 
     #[test]
