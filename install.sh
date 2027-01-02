@@ -926,7 +926,7 @@ verify_local_assets() {
     if [ ! -f "$SENESCHAL_MODELS_DIR/ggml-silero-vad.bin" ]; then
         warn "  Missing Silero VAD model."; _missing=1
     fi
-    if [ ! -f "$SENESCHAL_MODELS_DIR/smart-turn-v3.2-cpu.onnx" ]; then
+    if [ "${SENESCHAL_ENABLE_EOT:-0}" = "1" ] && [ ! -f "$SENESCHAL_MODELS_DIR/smart-turn-v3.2-cpu.onnx" ]; then
         warn "  Missing Smart Turn model."; _missing=1
     fi
     if [ "$_missing" = "1" ]; then
