@@ -87,3 +87,11 @@ npm-debug.log
 # Seneschal user data
 SENESCHAL.md
 data/archives/*.jsonl
+
+# CI runner registration and local Xcode metadata (never commit credentials/state)
+.runner
+xcuserdata/
+*.xcuserstate
+*.xcbkptlist
+!*.xcodeproj/project.pbxproj
+!*.xcodeproj/project.xcworkspace/xcshareddata/
