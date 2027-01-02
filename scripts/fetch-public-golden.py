@@ -540,6 +540,15 @@ def main() -> int:
     pinned_path = Path(args.pinned_manifest)
     if not args.skip_pinned_check and pinned_path.exists():
         check_pinned_manifest(manifest, pinned_path)
+        # Carry pinned real model hypotheses from the committed metadata snapshot
+        # into the materialized manifest so reports score real outputs without
+        # regenerating them from the network/private artifacts.
+        pinned = json.loads(pinned_path.read_text(encoding="utf-8"))
+        by_id = {r["recording_id"]: r for r in pinned.get("recordings", [])}
+        for recording in manifest["recordings"]:
+            pinned_recording = by_id.get(recording["recording_id"], {})
+            if pinned_recording.get("hypotheses"):
+                recording["hypotheses"] = pinned_recording["hypotheses"]
         print(f"Pinned snapshot verified: {pinned_path}")
 
     (out_dir / "sessions").mkdir(parents=True, exist_ok=True)

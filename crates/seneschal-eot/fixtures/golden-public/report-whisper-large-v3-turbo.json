@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "corpus_version": "fleurs-public-v1",
+  "evidence": "insufficient_evidence",
+  "coverage": {
+    "recordings": 8,
+    "languages": {
+      "en": 4,
+      "es": 4
+    },
+    "profiles": {
+      "conversation": 8
+    },
+    "microphone_conditions": 1,
+    "barge_in_cases": 0,
+    "model_hypotheses": 8,
+    "missing": [
+      "missing golden coverage cell 'es/command'",
+      "missing golden coverage cell 'en/command'",
+      "missing profile 'command'",
+      "need at least two microphone/noise conditions",
+      "missing barge-in kind 'genuine_interruption'",
+      "missing barge-in kind 'backchannel'",
+      "missing barge-in kind 'filler'",
+      "missing barge-in kind 'noise'"
+    ]
+  },
+  "transcript_scores": [
+    {
+      "model_id": "whisper-large-v3-turbo",
+      "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+      "recordings": 8,
+      "reference_words": 205,
+      "word_substitutions": 5,
+      "word_deletions": 1,
+      "word_insertions": 0,
+      "wer": {
+        "errors": 6,
+        "reference_units": 205,
+        "rate": 0.02926829268292683,
+        "wilson_low": 0.013481339617691643,
+        "wilson_high": 0.06237327938541885
+      },
+      "cer": {
+        "errors": 10,
+        "reference_units": 948,
+        "rate": 0.010548523206751054,
+        "wilson_low": 0.005739639511895867,
+        "wilson_high": 0.019308225595071508
+      },
+      "exact_match": {
+        "successes": 3,
+        "total": 8,
+        "rate": 0.375,
+        "wilson_low": 0.13684175946152105,
+        "wilson_high": 0.6942621454161981
+      }
+    }
+  ],
+  "barge_in": {
+    "total_cases": 0,
+    "genuine_interruption_cancel": {
+      "successes": 0,
+      "total": 0,
+      "rate": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 1.0
+    },
+    "genuine_suppressed_or_delayed": {
+      "successes": 0,
+      "total": 0,
+      "rate": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 1.0
+    },
+    "non_genuine_false_cancel": {
+      "successes": 0,
+      "total": 0,
+      "rate": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 1.0
+    },
+    "onset_to_stop": {
+      "count": 0,
+      "missing": 0,
+      "p50_ms": null,
+      "p95_ms": null
+    },
+    "by_kind": {}
+  },
+  "eot": null
+}

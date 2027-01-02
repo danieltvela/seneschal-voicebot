@@ -211,6 +211,10 @@ The desktop speaker/microphone/loopback diagnostics and `VOICE_CAPTURE_DIR`
 alignment capture can make that manual session repeatable, but they are not
 automated evidence and are never required by `make qa`.
 
+## Public open corpus baseline
+
+The opt-in FLEURS public corpus (`scripts/fetch-public-golden.py`, `make fetch-public-golden`, `make test-public-golden`) pins 8 real ES/EN test recordings under CC BY 4.0 and a `whisper-large-v3-turbo` hypothesis set. Its committed report (`crates/seneschal-eot/fixtures/golden-public/report-whisper-large-v3-turbo.md`) publishes real WER/CER with Wilson intervals and is budget-gated by `scripts/voice-quality-budgets.json`. Coverage is still honestly `InsufficientEvidence` for release claims (read speech only; no command cell, EOT labels, barge-in observations, or second microphone condition).
+
 ## Remaining human blockers
 
 1. Consented real ES/EN (and code-switching) command/conversation recordings in

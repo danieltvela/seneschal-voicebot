@@ -179,7 +179,9 @@ fn committed_public_fleurs_snapshot_validates_without_committed_audio() {
         assert_eq!(recording.audio_path, None);
         assert_eq!(recording.split, Split::Test);
         assert_eq!(recording.profile, Profile::Conversation);
-        assert!(recording.hypotheses.is_empty());
+        assert_eq!(recording.hypotheses.len(), 1);
+        assert_eq!(recording.hypotheses[0].model_id, "whisper-large-v3-turbo");
+        assert!(!recording.hypotheses[0].transcript.trim().is_empty());
         assert!(recording.barge_in.is_empty());
     }
     assert_eq!(
@@ -219,7 +221,7 @@ fn committed_public_fleurs_snapshot_validates_without_committed_audio() {
 }
 
 #[test]
-fn public_snapshot_report_is_insufficient_evidence_without_hypotheses() {
+fn public_snapshot_report_is_insufficient_evidence_but_scores_pinned_hypotheses() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join("golden-public");
@@ -227,10 +229,16 @@ fn public_snapshot_report_is_insufficient_evidence_without_hypotheses() {
     let report = build_golden_report(&manifest, None);
     assert_eq!(report.evidence, EvidenceStatus::InsufficientEvidence);
     assert_eq!(report.coverage.recordings, 8);
-    assert_eq!(report.coverage.model_hypotheses, 0);
+    assert_eq!(report.coverage.model_hypotheses, 8);
     assert_eq!(report.coverage.languages.get("es"), Some(&4));
     assert_eq!(report.coverage.languages.get("en"), Some(&4));
-    assert!(report.transcript_scores.is_empty());
+    assert_eq!(report.transcript_scores.len(), 1);
+    assert_eq!(
+        report.transcript_scores[0].model_id,
+        "whisper-large-v3-turbo"
+    );
+    assert!(report.transcript_scores[0].wer.rate < 0.05);
+    assert!(report.transcript_scores[0].cer.rate < 0.03);
     assert!(
         report
             .coverage
@@ -242,8 +250,9 @@ fn public_snapshot_report_is_insufficient_evidence_without_hypotheses() {
     );
     let rendered = render_golden_report(&report);
     assert!(rendered.contains("INSUFFICIENT EVIDENCE"));
-    assert!(rendered.contains("Model hypotheses: 0"));
-    assert!(rendered.contains("No model hypotheses supplied."));
+    assert!(rendered.contains("Model hypotheses: 8"));
+    assert!(rendered.contains("whisper-large-v3-turbo"));
+    assert!(rendered.contains("WER (Wilson 95%)"));
 
     // Budgets must not treat empty denominators as zero error.
     let budgets = QualityBudgets::from_path(
@@ -252,7 +261,7 @@ fn public_snapshot_report_is_insufficient_evidence_without_hypotheses() {
     .unwrap();
     assert!(
         check_quality_budgets(&report, &budgets).is_empty(),
-        "public snapshot without hypotheses/barge-in cases must not fail zero-denominator budgets"
+        "public snapshot with pinned hypotheses and empty barge-in cases must not fail budgets"
     );
 }
 

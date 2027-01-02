@@ -100,3 +100,7 @@ but it does **not** close the human-evidence blockers for issue #59:
 - **No private-speaker split or consent claims.** FLEURS is public read speech
   under CC BY 4.0; the manifest's consent basis records the license and revision
   and uses a public group identifier, not private participant identifiers.
+
+## Pinned ASR baseline hypotheses
+
+The committed `fixtures/golden-public/golden.json` pins real hypotheses produced by `whisper-large-v3-turbo` (`models/ggml-large-v3-turbo.bin`, SHA-256 `1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69`). The generated report is committed at `crates/seneschal-eot/fixtures/golden-public/report-whisper-large-v3-turbo.md`: WER 0.029, CER 0.011, exact match 0.375 on the 8 FLEURS test clips (coverage still reports InsufficientEvidence because the public read-speech subset has no command profile, barge-in labels, second microphone condition, or EOT traces). The budget entry is in `scripts/voice-quality-budgets.json`.

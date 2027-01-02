@@ -20,7 +20,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "Se recomienda enfáticamente a los viajeros que se informen sobre cualquier riesgo de clima extremo en el área que visitan, dado que ello puede afectar sus planes de viaje.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "Se recomienda enfáticamente a los viajeros que se informen sobre cualquier riesgo del clima extremo en el área que visitan, dado que ello puede afectar sus planes de viaje."
+        }
+      ],
       "barge_in": []
     },
     {
@@ -37,7 +43,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "El uso adecuado de los blogs «puede empoderar a los alumnos para que sean más analíticos y críticos, a través de la respuesta activa a los contenidos de internet, pueden definir sus posturas en el contexto de los escritos de otros, además de establecer sus perspectivas sobre temas específicos» (Oravec, 2002).",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "El uso adecuado de los blogs puede empoderar a los alumnos para que sean más analíticos y críticos a través de la respuesta activa a los contenidos de Internet. Pueden definir sus posturas en el contexto de los escritos de otros, además de establecer sus perspectivas sobre temas específicos. ORAVEC 2002"
+        }
+      ],
       "barge_in": []
     },
     {
@@ -54,7 +66,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "Fue tanta la cantidad de gente que se concentró, que no todos pudieron acceder al funeral en la Plaza de San Pedro.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "Fue tanta la cantidad de gente que se concentró que no todos pudieron acceder al funeral en la plaza de San Pedro."
+        }
+      ],
       "barge_in": []
     },
     {
@@ -71,7 +89,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "Esto parece tener sentido, ya que en la Tierra no se percibe su movimiento, ¿cierto?",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "Esto parece tener sentido, ya que en la Tierra no se percibe su movimiento, ¿cierto?"
+        }
+      ],
       "barge_in": []
     },
     {
@@ -88,7 +112,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "However, due to the slow communication channels, styles in the west could lag behind by 25 to 30 year.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "However, due to the slow communication channels, styles in the West could lag behind by 25 to 30 years."
+        }
+      ],
       "barge_in": []
     },
     {
@@ -105,7 +135,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "All nouns, alongside the word Sie for you, always begin with a capital letter, even in the middle of a sentence.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "All nouns alongside the words say for you always begin with a capital letter, even in the middle of a sentence."
+        }
+      ],
       "barge_in": []
     },
     {
@@ -122,7 +158,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "To the north and within easy reach is the romantic and fascinating town of Sintra and which was made famous to foreigners after a glowing account of its splendours recorded by Lord Byron.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "To the north and within easy reach is the romantic and fascinating town of Sintra and which was made famous to foreigners after a glowing account of its splendorous recorded by Lord Byron."
+        }
+      ],
       "barge_in": []
     },
     {
@@ -139,7 +181,13 @@
         "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
       },
       "transcript": "The cabbage juice changes color depending on how acidic or basic (alkaline) the chemical is.",
-      "hypotheses": [],
+      "hypotheses": [
+        {
+          "model_id": "whisper-large-v3-turbo",
+          "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "transcript": "The cabbage juice changes color depending on how acidic, basic, alkaline the chemical is."
+        }
+      ],
       "barge_in": []
     }
   ]
