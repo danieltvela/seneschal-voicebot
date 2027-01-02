@@ -6,6 +6,11 @@
 #   - WER/CER + barge-in + EOT golden report against scripts/voice-quality-budgets.json
 #   - barrier-based voice latency p50/p95 e2e regression test
 #
+# Optional public open corpus stage (runs when PUBLIC_GOLDEN_DIR is set; no
+# network access, no fabricated hypotheses):
+#   - validates a materialized FLEURS CC BY 4.0 golden corpus and writes an
+#     honest coverage/report with any missing hypotheses/coverage called out
+#
 # Real/pinned-corpus stage (runs when GOLDEN_CORPUS_DIR or EOT_CORPUS_DIR points
 # at a consented private corpus; no private audio is ever committed):
 #   - validates the real golden/EOT corpus with --require-complete
@@ -41,6 +46,20 @@ echo "=== Voice quality: deterministic synthetic budgets ==="
     --out "$OUT_DIR/voice-quality-synthetic.md" \
     --json-out "$OUT_DIR/voice-quality-synthetic.json" \
     || fail "synthetic golden report/budget gate failed"
+
+if [[ -n "${PUBLIC_GOLDEN_DIR:-}" ]]; then
+    echo "=== Voice quality: public open ES/EN golden corpus ==="
+    [[ -f "$PUBLIC_GOLDEN_DIR/golden.json" ]] || fail "PUBLIC_GOLDEN_DIR has no golden.json"
+    "$CARGO" run -p seneschal-eot --bin eot --quiet -- validate-golden \
+        --golden "$PUBLIC_GOLDEN_DIR" \
+        || fail "public golden corpus validation failed"
+    "$CARGO" run -p seneschal-eot --bin eot --quiet -- golden-report \
+        --golden "$PUBLIC_GOLDEN_DIR" \
+        --budgets "$BUDGETS" \
+        --out "$OUT_DIR/voice-quality-public.md" \
+        --json-out "$OUT_DIR/voice-quality-public.json" \
+        || fail "public golden report/budget gate failed"
+fi
 
 echo "=== Voice quality: barrier latency budgets (p50/p95) ==="
 "$CARGO" test --features full --quiet latency_voice_turn_p50_p95_budgets -- --ignored --nocapture \

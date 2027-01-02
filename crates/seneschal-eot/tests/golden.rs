@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs;
 use std::path::Path;
 
 use seneschal_eot::golden::{
@@ -155,6 +156,104 @@ fn golden_validation_rejects_bad_versions_hashes_and_barge_in_expectations() {
     let mut bad = manifest;
     bad.recordings[0].audio_sha256 = "not-a-hash".to_string();
     assert!(validate_golden(&bad, None, false).is_err());
+}
+
+#[test]
+fn committed_public_fleurs_snapshot_validates_without_committed_audio() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("golden-public");
+    assert!(
+        !dir.join("sessions").exists(),
+        "public snapshot must not commit downloaded audio"
+    );
+    let manifest = GoldenManifest::from_path(&dir).expect("public snapshot manifest");
+    assert!(
+        !manifest.synthetic,
+        "FLEURS is real public speech, not a synthetic fixture"
+    );
+    assert_eq!(manifest.corpus_version, "fleurs-public-v1");
+    assert_eq!(manifest.recordings.len(), 8);
+    validate_golden(&manifest, Some(&dir), false).expect("snapshot manifest validates");
+    for recording in &manifest.recordings {
+        assert_eq!(recording.audio_path, None);
+        assert_eq!(recording.split, Split::Test);
+        assert_eq!(recording.profile, Profile::Conversation);
+        assert!(recording.hypotheses.is_empty());
+        assert!(recording.barge_in.is_empty());
+    }
+    assert_eq!(
+        manifest
+            .recordings
+            .iter()
+            .filter(|r| r.language == Language::Es)
+            .count(),
+        4
+    );
+    assert_eq!(
+        manifest
+            .recordings
+            .iter()
+            .filter(|r| r.language == Language::En)
+            .count(),
+        4
+    );
+
+    let attribution: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("attribution.json")).unwrap()).unwrap();
+    assert_eq!(attribution["dataset"]["id"], "google/fleurs");
+    assert_eq!(
+        attribution["dataset"]["revision"],
+        "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
+    );
+    assert_eq!(attribution["dataset"]["license"], "CC BY 4.0");
+    let attributed = attribution["recordings"].as_array().unwrap();
+    assert_eq!(attributed.len(), manifest.recordings.len());
+    for (entry, recording) in attributed.iter().zip(&manifest.recordings) {
+        assert_eq!(entry["recording_id"], recording.recording_id);
+        assert_eq!(entry["canonical_audio_sha256"], recording.audio_sha256);
+    }
+    let rendered_attribution = fs::read_to_string(dir.join("ATTRIBUTION.md")).unwrap();
+    assert!(rendered_attribution.contains("CC BY 4.0"));
+    assert!(rendered_attribution.contains("70bb2e84b976b7e960aa89f1c648e09c59f894dd"));
+}
+
+#[test]
+fn public_snapshot_report_is_insufficient_evidence_without_hypotheses() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("golden-public");
+    let manifest = GoldenManifest::from_path(&dir).unwrap();
+    let report = build_golden_report(&manifest, None);
+    assert_eq!(report.evidence, EvidenceStatus::InsufficientEvidence);
+    assert_eq!(report.coverage.recordings, 8);
+    assert_eq!(report.coverage.model_hypotheses, 0);
+    assert_eq!(report.coverage.languages.get("es"), Some(&4));
+    assert_eq!(report.coverage.languages.get("en"), Some(&4));
+    assert!(report.transcript_scores.is_empty());
+    assert!(
+        report
+            .coverage
+            .missing
+            .iter()
+            .any(|gap| gap.contains("missing golden coverage cell 'es/command'")),
+        "profile gap must be reported: {:?}",
+        report.coverage.missing
+    );
+    let rendered = render_golden_report(&report);
+    assert!(rendered.contains("INSUFFICIENT EVIDENCE"));
+    assert!(rendered.contains("Model hypotheses: 0"));
+    assert!(rendered.contains("No model hypotheses supplied."));
+
+    // Budgets must not treat empty denominators as zero error.
+    let budgets = QualityBudgets::from_path(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/voice-quality-budgets.json"),
+    )
+    .unwrap();
+    assert!(
+        check_quality_budgets(&report, &budgets).is_empty(),
+        "public snapshot without hypotheses/barge-in cases must not fail zero-denominator budgets"
+    );
 }
 
 #[test]

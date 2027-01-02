@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "corpus_version": "fleurs-public-v1",
+  "created_revision": "issue-59",
+  "split_policy": "Source FLEURS test split; deterministic first-four-WAV selection per configured language from the pinned revision; no speaker-group split claims.",
+  "storage_policy": "Public FLEURS canonical audio is not committed; run scripts/fetch-public-golden.py to materialize it. Canonical audio SHA-256 hashes, transcripts and attribution are pinned here.",
+  "synthetic": false,
+  "recordings": [
+    {
+      "recording_id": "fleurs-es-419-0001",
+      "split": "test",
+      "language": "es",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "7cf1568a19e1c36fc2477bf09cd029a7c00cc6001ca365fd962a6388daee072e",
+      "duration_ms": 12840,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-es_419",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "Se recomienda enfáticamente a los viajeros que se informen sobre cualquier riesgo de clima extremo en el área que visitan, dado que ello puede afectar sus planes de viaje.",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-es-419-0002",
+      "split": "test",
+      "language": "es",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "1c694cd72342eaa87ac37abf58beb2d8d35ed45b69fb86060af14d2df3c03fcd",
+      "duration_ms": 21360,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-es_419",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "El uso adecuado de los blogs «puede empoderar a los alumnos para que sean más analíticos y críticos, a través de la respuesta activa a los contenidos de internet, pueden definir sus posturas en el contexto de los escritos de otros, además de establecer sus perspectivas sobre temas específicos» (Oravec, 2002).",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-es-419-0003",
+      "split": "test",
+      "language": "es",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "c3c06abb147193501b980e1607472c89d53c5f7ca709c732d15cc174d2899637",
+      "duration_ms": 9720,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-es_419",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "Fue tanta la cantidad de gente que se concentró, que no todos pudieron acceder al funeral en la Plaza de San Pedro.",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-es-419-0004",
+      "split": "test",
+      "language": "es",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "9ba1e4f8b06c4fe95f8ecc9679612624d6a013594d30b5e4db86a70f63a4b1b5",
+      "duration_ms": 8580,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-es_419",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "Esto parece tener sentido, ya que en la Tierra no se percibe su movimiento, ¿cierto?",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-en-us-0001",
+      "split": "test",
+      "language": "en",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "2534b7925ac5791bdac1687c3ccdde99ca390773db3f4eb8023119fd5d94e4a9",
+      "duration_ms": 10560,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-en_us",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "However, due to the slow communication channels, styles in the west could lag behind by 25 to 30 year.",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-en-us-0002",
+      "split": "test",
+      "language": "en",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "44de1bd6a81909a493064887ffd49dc146f6450e5f0911363449e27fd1357402",
+      "duration_ms": 8760,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-en_us",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "All nouns, alongside the word Sie for you, always begin with a capital letter, even in the middle of a sentence.",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-en-us-0003",
+      "split": "test",
+      "language": "en",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "7279a48a6b2a031c4c565c6d17c363b7b202d1aa0c3aaf63b67d44e8fd190a93",
+      "duration_ms": 11460,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-en_us",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "To the north and within easy reach is the romantic and fascinating town of Sintra and which was made famous to foreigners after a glowing account of its splendours recorded by Lord Byron.",
+      "hypotheses": [],
+      "barge_in": []
+    },
+    {
+      "recording_id": "fleurs-en-us-0004",
+      "split": "test",
+      "language": "en",
+      "profile": "conversation",
+      "microphone_condition": "fleurs_public_read_speech",
+      "audio_sha256": "defa7713ad42e8c7047e2880adbf165874e2e2d1359b187d6c2fb972e23a0c49",
+      "duration_ms": 5760,
+      "consent": {
+        "granted": true,
+        "participant_id": "public-fleurs-en_us",
+        "basis": "CC BY 4.0 public dataset license (google/fleurs revision 70bb2e84b976b7e960aa89f1c648e09c59f894dd); read speech, no private participant identifiers"
+      },
+      "transcript": "The cabbage juice changes color depending on how acidic or basic (alkaline) the chemical is.",
+      "hypotheses": [],
+      "barge_in": []
+    }
+  ]
+}

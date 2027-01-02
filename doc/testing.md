@@ -162,10 +162,15 @@ Silero's probability behavior on synthetic audio is the usual suspect.
 release) validates the committed synthetic golden corpus, writes a
 `golden-report` with WER/CER, barge-in/backchannel and EOT metrics with Wilson
 intervals, and applies `scripts/voice-quality-budgets.json`. It never reads real
-audio unless `GOLDEN_CORPUS_DIR`/`EOT_CORPUS_DIR` is explicitly supplied; the
-real stage requires `--require-complete`, `--require-real` evidence and the
-pinned Smart Turn test when `EOT_MODEL_PATH`/`EOT_MODEL_SHA256` are set. See
-[`voice-quality-evaluation.md`](voice-quality-evaluation.md).
+audio unless `GOLDEN_CORPUS_DIR`/`EOT_CORPUS_DIR`/`PUBLIC_GOLDEN_DIR` is
+explicitly supplied; the private stage requires `--require-complete`,
+`--require-real` evidence and the pinned Smart Turn test when
+`EOT_MODEL_PATH`/`EOT_MODEL_SHA256` are set. The committed FLEURS public
+snapshot (`fixtures/golden-public`) is validated offline by `cargo test -p
+seneschal-eot`; `make test-public-golden` is the explicit network fetch/verify
+target and is never part of `make qa`. See
+[`voice-quality-evaluation.md`](voice-quality-evaluation.md) and
+[`third-party-corpus-attribution.md`](third-party-corpus-attribution.md).
 
 `latency_voice_turn_p50_p95_budgets` (`src/e2e_tests.rs`, `#[ignore]`, fast
 mock pipeline) waits on real `PipelineEvents::latency_tx` markers for VAD

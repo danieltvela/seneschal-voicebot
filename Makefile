@@ -31,7 +31,7 @@
 SHELL := /usr/bin/env bash
 QA    := bash scripts/qa.sh
 
-.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-eval test-installers test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build brand-check license-check audit coverage
+.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-eval fetch-public-golden test-public-golden test-installers test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build brand-check license-check audit coverage
 
 help:
 	@printf 'Seneschal QA targets:\n'
@@ -44,6 +44,8 @@ help:
 	@printf '  make test-ci    cargo test --features full\n'
 	@printf '  make test-e2e   cargo test e2e -- --ignored (wiremock e2e)\n'
 	@printf '  make test-eval  voice-quality WER/CER/barge-in/EOT + latency budgets\n'
+	@printf '  make fetch-public-golden  download/verify pinned FLEURS CC BY 4.0 ES/EN corpus\n'
+	@printf '  make test-public-golden   fetch + validate public golden corpus/report (network)\n'
 	@printf '  make test-installers  offline installer strict-fake suite\n'
 
 	@printf '  make test-barge-in  contractual barge-in e2e (fast feedback)\n'
@@ -74,6 +76,19 @@ test-ci:    ; @$(QA) test-ci
 test-e2e:   ; @$(QA) test-e2e
 test-eval:
 	@bash scripts/eval-voice-quality.sh
+fetch-public-golden:
+	@python3 scripts/fetch-public-golden.py --out target/public-golden/fleurs
+test-public-golden:
+	@python3 scripts/fetch-public-golden.py --out target/public-golden/fleurs
+	@mkdir -p target/voice-quality
+	@cargo run -p seneschal-eot --bin eot --quiet -- validate-golden \
+		--golden target/public-golden/fleurs
+	@cargo run -p seneschal-eot --bin eot --quiet -- golden-report \
+		--golden target/public-golden/fleurs \
+		--budgets scripts/voice-quality-budgets.json \
+		--out target/voice-quality/voice-quality-public.md \
+		--json-out target/voice-quality/voice-quality-public.json
+	@cargo test -p seneschal-eot --quiet --test golden public
 test-installers: ; @$(QA) test-installers
 test-barge-in: ; @$(QA) test-barge-in
 test-stt:   ; @$(QA) test-stt

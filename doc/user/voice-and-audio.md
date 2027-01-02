@@ -256,6 +256,13 @@ repositorio**: viven en un almacén privado inmutable fuera de git
 (`GOLDEN_CORPUS_DIR` / `EOT_CORPUS_DIR`). Los ficheros incluidos en el repo son
 tonos sintéticos marcados como tales y solo validan el formato y las métricas.
 
+También se integra una instantánea pública de 8 grabaciones ES/EN de Google
+FLEURS (licencia CC BY 4.0, revisión fijada): solo se versionan transcripciones,
+atribución y hashes SHA-256; el audio canónico PCM16 de 16 kHz mono se descarga
+fuera de git con `make fetch-public-golden`. No se fabrican hipótesis ASR: sin
+un modelo fijado el informe muestra «sin evidencia suficiente» y ausencia de
+WER/CER. Consulta [`doc/third-party-corpus-attribution.md`](../third-party-corpus-attribution.md).
+
 `make test-eval` (y los jobs nocturnos y de release) generan informes con
 WER/CER, falsos cortes, posibles falsas respuestas, barge-in/backchannel y
 latencia EOT con intervalos de Wilson, y aplican presupuestos de regresión

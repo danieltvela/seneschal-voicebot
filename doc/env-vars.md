@@ -111,6 +111,8 @@ See [eot-evaluation.md](eot-evaluation.md) and
 `GOLDEN_CORPUS_DIR`, `EOT_CORPUS_DIR`, `EOT_MODEL_PATH`, `EOT_MODEL_SHA256` and
 `REQUIRE_REAL_EVAL=1` only in nightly/release jobs; never commit real audio.
 
+| `PUBLIC_GOLDEN_DIR` | — | Optional `scripts/eval-voice-quality.sh` stage: validates and reports a materialized/snapshot public FLEURS CC BY 4.0 golden corpus (no `--require-real`, no fabricated hypotheses). Fetch with `make fetch-public-golden`; see [third-party-corpus-attribution.md](third-party-corpus-attribution.md). |
+
 ### Voice session capture (local diagnostics)
 
 Opt-in and default-off. Set `VOICE_CAPTURE_DIR` to a local directory to write

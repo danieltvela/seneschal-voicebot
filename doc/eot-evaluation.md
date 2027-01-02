@@ -146,6 +146,9 @@ cargo run -p seneschal-eot --bin eot -- validate-corpus --corpus "$EOT_CORPUS_DI
 cargo run -p seneschal-eot --bin eot -- report --corpus "$EOT_CORPUS_DIR" --out tasks/eot-42-smart-turn-result.md
 cargo run -p seneschal-eot --bin eot -- validate-golden --golden crates/seneschal-eot/fixtures/golden --require-complete
 cargo run -p seneschal-eot --bin eot -- golden-report --golden crates/seneschal-eot/fixtures/golden --budgets scripts/voice-quality-budgets.json
+cargo run -p seneschal-eot --bin eot -- validate-golden --golden crates/seneschal-eot/fixtures/golden-public
+make fetch-public-golden
+make test-public-golden
 make test-eval
 
 # Compile-only feature checks; no model or service is read.

@@ -588,6 +588,8 @@ pub struct GoldenCoverage {
     pub profiles: BTreeMap<String, usize>,
     pub microphone_conditions: usize,
     pub barge_in_cases: usize,
+    /// Number of per-model ASR hypothesis transcript entries supplied.
+    pub model_hypotheses: usize,
     pub missing: Vec<String>,
 }
 
@@ -742,6 +744,7 @@ pub fn build_golden_report(
     let mut profiles: BTreeMap<String, usize> = BTreeMap::new();
     let mut microphones = HashSet::new();
     let mut barge_in_cases = 0usize;
+    let mut model_hypotheses = 0usize;
     let mut model_hashes: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut overall: BTreeMap<String, ScoreAccumulator> = BTreeMap::new();
     let mut by_language: BTreeMap<(String, String), ScoreAccumulator> = BTreeMap::new();
@@ -757,6 +760,7 @@ pub fn build_golden_report(
         microphones.insert(recording.microphone_condition.clone());
         barge_in_cases += recording.barge_in.len();
         for hypothesis in &recording.hypotheses {
+            model_hypotheses += 1;
             models_seen.insert(hypothesis.model_id.clone());
             if let Some(sha) = &hypothesis.model_sha256 {
                 model_hashes
@@ -811,6 +815,7 @@ pub fn build_golden_report(
             profiles,
             microphone_conditions: microphones.len(),
             barge_in_cases,
+            model_hypotheses,
             missing,
         },
         transcript_scores,
@@ -840,6 +845,7 @@ pub fn render_golden_report(report: &GoldenReport) -> String {
             report.coverage.microphone_conditions
         ),
         format!("- Barge-in cases: {}", report.coverage.barge_in_cases),
+        format!("- Model hypotheses: {}", report.coverage.model_hypotheses),
     ];
     if report.coverage.missing.is_empty() {
         lines.push("- Coverage gaps: none".to_string());
@@ -851,7 +857,11 @@ pub fn render_golden_report(report: &GoldenReport) -> String {
     }
     lines.extend([String::new(), "## ASR WER/CER".to_string(), String::new()]);
     if report.transcript_scores.is_empty() {
-        lines.push("No model hypotheses supplied.".to_string());
+        lines.push(
+            "No model hypotheses supplied. WER/CER cannot be computed without pinned ASR \
+             outputs, so model accuracy is absent rather than zero error."
+                .to_string(),
+        );
     } else {
         lines.push(
             "| Model | n | WER (Wilson 95%) | CER (Wilson 95%) | Exact match (Wilson 95%) |"
@@ -1082,7 +1092,11 @@ pub fn check_quality_budgets(report: &GoldenReport, budgets: &QualityBudgets) ->
     }
     let barge = &report.barge_in;
     let budget = &budgets.default;
-    if let Some(min) = budget.min_genuine_interruption_cancel_rate {
+    // Empty denominators are missing evidence, not zero error: never gate a
+    // rate without observations.
+    if let Some(min) = budget.min_genuine_interruption_cancel_rate
+        && barge.genuine_interruption_cancel.total > 0
+    {
         check(
             &mut failures,
             "genuine interruption cancel",
@@ -1091,7 +1105,9 @@ pub fn check_quality_budgets(report: &GoldenReport, budgets: &QualityBudgets) ->
             false,
         );
     }
-    if let Some(max) = budget.max_genuine_suppressed_or_delayed_rate {
+    if let Some(max) = budget.max_genuine_suppressed_or_delayed_rate
+        && barge.genuine_suppressed_or_delayed.total > 0
+    {
         check(
             &mut failures,
             "genuine suppressed/delayed",
@@ -1100,7 +1116,9 @@ pub fn check_quality_budgets(report: &GoldenReport, budgets: &QualityBudgets) ->
             true,
         );
     }
-    if let Some(max) = budget.max_backchannel_false_cancel_rate {
+    if let Some(max) = budget.max_backchannel_false_cancel_rate
+        && barge.non_genuine_false_cancel.total > 0
+    {
         check(
             &mut failures,
             "non-genuine false cancel",
@@ -1126,7 +1144,9 @@ pub fn check_quality_budgets(report: &GoldenReport, budgets: &QualityBudgets) ->
         ));
     }
     if let Some(eot) = &report.eot {
-        if let Some(max) = budget.max_eot_false_cut_rate {
+        if let Some(max) = budget.max_eot_false_cut_rate
+            && eot.false_cut.total > 0
+        {
             check(
                 &mut failures,
                 "EOT false cut",
@@ -1137,6 +1157,7 @@ pub fn check_quality_budgets(report: &GoldenReport, budgets: &QualityBudgets) ->
         }
         if let Some(max) = budget.max_potential_false_respond_rate
             && let Some(rate) = eot.potential_false_respond
+            && rate.total > 0
         {
             check(
                 &mut failures,

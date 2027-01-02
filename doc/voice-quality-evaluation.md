@@ -1,7 +1,12 @@
 # Voice quality evaluation and regression budgets (issue #59)
 
-**Status:** deterministic infrastructure is implemented and tested. Real
-consented ES/EN recordings, human-adjudicated labels, a pinned-model run and
+**Status:** deterministic infrastructure is implemented and tested. A real
+public ES/EN read-speech subset from Google FLEURS (CC BY 4.0, pinned revision)
+is integrated for reference transcripts and canonical audio-hash validation;
+see [third-party-corpus-attribution.md](third-party-corpus-attribution.md).
+No ASR hypotheses are fabricated for it, so the public snapshot report is
+`INSUFFICIENT EVIDENCE` and has no WER/CER rows. Consented command/conversation
+recordings, human-adjudicated EOT/barge-in labels, pinned-model hypotheses and
 real acoustic hardware evidence remain **human-blocked**. Synthetic fixtures
 validate format, hashing, WER/CER, Wilson intervals, reporting and budget
 plumbing only; they are never human evaluation evidence.
@@ -17,6 +22,19 @@ sessions/<id>.json          # optional EOT session metadata
 labels/<id>.json            # optional EOT human turn/pause labels
 traces/<id>.jsonl           # optional EOT recorded production trace
 ```
+
+Two committed golden manifests exist:
+
+- `crates/seneschal-eot/fixtures/golden/` — explicitly `"synthetic": true`
+  tones exercising complete ES/EN coverage, hypotheses, barge-in and EOT
+  plumbing.
+- `crates/seneschal-eot/fixtures/golden-public/` — `"synthetic": false` pinned
+  snapshot of 8 real FLEURS ES/EN test recordings (transcripts and canonical
+  audio SHA-256 hashes only; audio lives outside git). It carries attribution
+  metadata and no hypotheses/barge-in/EOT labels, so reports honestly show
+  missing coverage and `Model hypotheses: 0` rather than fabricated metrics.
+  `scripts/fetch-public-golden.py` materializes and hash-verifies the canonical
+  16 kHz mono PCM16 WAVs under `target/public-golden/fleurs/`.
 
 Each `recording` contains:
 
@@ -76,7 +94,9 @@ microphone/noise conditions and every barge-in kind.
   sample to `.completed` receipt), separate from detector/policy latency.
 - **Evidence status**: `synthetic_fixture`, `insufficient_evidence` or
   `evaluated`. Synthetic/partial reports explicitly say **INSUFFICIENT
-  EVIDENCE**.
+  EVIDENCE**. Coverage reports the number of `model_hypotheses`; when zero the
+  report states WER/CER are absent rather than zero error, and budgets never
+  gate empty-denominator rates.
 
 ## Regression budgets and jobs
 
@@ -89,12 +109,30 @@ budgets used by the deterministic mock e2e test. Unknown models fall back to
 `scripts/eval-voice-quality.sh` (also `make test-eval`) runs in CI:
 
 1. deterministic synthetic golden validation, report and budget gate;
-2. `seneschal-eot` tests;
-3. the barrier-based voice latency p50/p95 test;
-4. when `GOLDEN_CORPUS_DIR`/`EOT_CORPUS_DIR`/`EOT_MODEL_PATH` are supplied by a
+2. if `PUBLIC_GOLDEN_DIR` is set, validates and reports the public FLEURS
+   golden corpus without `--require-real`/`--require-complete` (honest gaps, no
+   fabricated hypotheses);
+3. `seneschal-eot` tests;
+4. the barrier-based voice latency p50/p95 test;
+5. when `GOLDEN_CORPUS_DIR`/`EOT_CORPUS_DIR`/`EOT_MODEL_PATH` are supplied by a
    private runner, validates the real corpus with `--require-complete`, writes
    per-model/release reports under `target/voice-quality/`, applies the same
    budgets, requires real evidence and runs the pinned Smart Turn parity test.
+
+The public corpus fetch is an explicit network target, never part of `make qa`:
+
+```bash
+make fetch-public-golden                    # download + verify -> target/public-golden/fleurs
+make test-public-golden                     # fetch + validate + report + snapshot tests
+PUBLIC_GOLDEN_DIR=target/public-golden/fleurs bash scripts/eval-voice-quality.sh
+```
+
+FLEURS provides real ES/EN reference transcripts and audio hashes, but without
+a pinned ASR model there are no model hypotheses, so only corpus validation,
+hash/attribution verification, coverage diagnostics and report plumbing are
+produced. Real WER/CER requires adding genuine pinned-model outputs to
+`hypotheses`; EOT/barge-in metrics still require human labels and traces. See
+[third-party-corpus-attribution.md](third-party-corpus-attribution.md).
 
 `.github/workflows/nightly.yml` runs the deterministic job nightly and the
 pinned-model/real-corpus job when repository variables point at the private
@@ -108,6 +146,13 @@ cargo run -p seneschal-eot --bin eot -- validate-golden \
 cargo run -p seneschal-eot --bin eot -- golden-report \
   --golden crates/seneschal-eot/fixtures/golden \
   --budgets scripts/voice-quality-budgets.json
+
+# Public open ES/EN reference corpus (CC BY 4.0; audio fetched outside git):
+cargo run -p seneschal-eot --bin eot -- validate-golden \
+  --golden crates/seneschal-eot/fixtures/golden-public
+make fetch-public-golden
+make test-public-golden
+
 make test-eval
 
 # Real private corpus (not committed):
@@ -168,11 +213,13 @@ automated evidence and are never required by `make qa`.
 
 ## Remaining human blockers
 
-1. Consented real ES/EN (and code-switching) recordings in a private immutable
-   store, with frozen session/speaker splits agreed before scoring.
+1. Consented real ES/EN (and code-switching) command/conversation recordings in
+   a private immutable store, with frozen session/speaker splits agreed before
+   scoring (FLEURS supplies public read speech, not command coverage).
 2. Human-adjudicated EOT turn/pause labels and barge-in/backchannel labels.
 3. Real ASR hypotheses per pinned model/release and a pinned Smart Turn model
-   hash; currently only synthetic hypotheses exist.
+   hash; currently only synthetic hypotheses exist and the public FLEURS
+   snapshot intentionally carries none.
 4. Human-approved quality/latency budgets for real hardware and the go/no-go
    decision that may enable EOT activation or conversational defaults.
 5. Real microphone/speaker acoustic barge-in evidence (including echo
