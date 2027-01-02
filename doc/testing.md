@@ -87,6 +87,10 @@ Barge-in is guarded at four complementary levels:
 `make qa` runs (3) automatically. The `test-e2e` stage fails when its filter
 matches zero tests, and it verifies by `--list` discovery that all three
 contractual barge-in tests (including the agent-owned scenario) still exist.
+The fast suite also runs `test-installers` (`bash scripts/test-installers.sh`,
+offline strict fakes); the heavy real-binary post-install smoke
+(`scripts/install-smoke.sh`) runs in clean containers via
+`.github/workflows/install-test.yml` rather than in `make qa`.
 `make test-barge-in` is the fast feedback target and runs those three tests
 individually, failing if any is missing or executes zero tests.
 Legacy `barge_in_*` e2e scenarios inject the broadcast directly and are not a
@@ -109,9 +113,11 @@ concurrency while `main` pushes and releases are never cancelled.
 | Tests · feature-gated | `cargo test --workspace --features full --locked` |
 | Tests · E2E | `bash scripts/qa.sh test-e2e` (wiremock + three barge-in discovery guards) |
 | QA harness self-checks | `bash scripts/test-qa.sh` (fake cargo/curl tests for `scripts/qa.sh`) |
+| Installer · syntax + shellcheck + offline tests | `bash -n install.sh scripts/test-installers.sh scripts/install-smoke.sh`; `shellcheck install.sh scripts/test-installers.sh scripts/install-smoke.sh`; `bash scripts/test-installers.sh` |
+| Install smoke · clean containers + macOS | `.github/workflows/install-test.yml` (Ubuntu 22.04/24.04 Docker `install-smoke.sh`, macOS offline installer suite) |
 | Desktop · Check + Bundle | desktop frontend checks, Rust formatting/tests/clippy (`--locked`), sidecar and unsigned bundle verification |
 | Release build · CLI macOS | `speech,avspeech,tui,parakeet,eot-smart-turn` on `aarch64-apple-darwin` |
-| Release build · CLI Linux | `kokoro,phonon,eot-smart-turn` |
+| Release build · CLI Linux | `kokoro,phonon,openai-tts,eot-smart-turn` |
 | Release build · Sidecar macOS | `control,avspeech,speech,openai-tts,eot-smart-turn` (arm64); `control,avspeech,speech,openai-tts` (x86_64) |
 | Release build · Sidecar Linux | `control,kokoro,phonon,openai-tts,eot-smart-turn` |
 

@@ -46,6 +46,7 @@ QA_SKIP=audit,coverage make qa
 | `test` | `cargo test --workspace` | any default-features test fails |
 | `test-ci` | `cargo test --features full` | any feature test fails |
 | `test-e2e` | `cargo test e2e -- --ignored` | wiremock e2e harness fails |
+| `test-installers` | `bash scripts/test-installers.sh` | offline strict-fake installer suite fails |
 | `test-stt` | `cargo test -- --ignored stt` | real-Whisper STT fails (skipped if no model) |
 | `test-llm` | `cargo test -- --ignored llm` | real-LLM test fails (skipped if no LLM server) |
 | `build` | `cargo build --features full` | release/feature build breaks |

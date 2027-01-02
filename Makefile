@@ -10,6 +10,7 @@
 #   make test-ci    — cargo test --features full
 #   make test-e2e   — cargo test e2e -- --ignored (wiremock e2e)
 #   make eval       — voice-quality WER/CER/barge-in/EOT + latency budget gate
+#   make test-installers — offline installer strict-fake suite
 #   make test-barge-in — contractual barge-in e2e (fast feedback)
 #   make test-stt   — ignored STT tests (needs WHISPER_MODEL)
 #   make test-stt-nemotron — live Nemotron REST + real VAD fixtures
@@ -29,7 +30,7 @@
 SHELL := /usr/bin/env bash
 QA    := bash scripts/qa.sh
 
-.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-eval test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build brand-check audit coverage
+.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-eval test-installers test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build brand-check audit coverage
 
 help:
 	@printf 'Seneschal QA targets:\n'
@@ -42,6 +43,8 @@ help:
 	@printf '  make test-ci    cargo test --features full\n'
 	@printf '  make test-e2e   cargo test e2e -- --ignored (wiremock e2e)\n'
 	@printf '  make test-eval  voice-quality WER/CER/barge-in/EOT + latency budgets\n'
+	@printf '  make test-installers  offline installer strict-fake suite\n'
+
 	@printf '  make test-barge-in  contractual barge-in e2e (fast feedback)\n'
 	@printf '  make test-stt   ignored STT tests (needs WHISPER_MODEL)\n'
 	@printf '  make test-stt-nemotron  live Nemotron REST + real VAD fixtures\n'
@@ -69,6 +72,7 @@ test-ci:    ; @$(QA) test-ci
 test-e2e:   ; @$(QA) test-e2e
 test-eval:
 	@bash scripts/eval-voice-quality.sh
+test-installers: ; @$(QA) test-installers
 test-barge-in: ; @$(QA) test-barge-in
 test-stt:   ; @$(QA) test-stt
 test-stt-nemotron:

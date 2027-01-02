@@ -131,8 +131,10 @@
             <div class="container">
                 <h2>Quick Start</h2>
                 <div class="code-block">
-                    <pre><code># Install with one command
-curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | sh
+                    <pre><code># Install with one command (requires bash)
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
+# Pin any release/prerelease tag (immutable URL)
+# curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/<tag>/install.sh | SENESCHAL_VERSION=<tag> bash
 
 # Or build from source
 git clone https://github.com/danieltvela/seneschal-voicebot.git
@@ -216,7 +218,7 @@ cargo run --release</code></pre>
     <footer>
         <div class="container">
             <p>Built with ❤️ by Daniel and the Seneschal Team</p>
-            <p>Licensed under MIT with commercialization restrictions. <a href="https://github.com/danieltvela/seneschal-voicebot/blob/master/LICENSE-SENESCHAL.md" target="_blank">View License</a></p>
+            <p>Licensed under MIT with commercialization restrictions. <a href="https://github.com/danieltvela/seneschal-voicebot/blob/main/LICENSE-SENESCHAL.md" target="_blank">View License</a></p>
             <p class="trademark">Seneschal is an independent open-source project.</p>
         </div>
     </footer>

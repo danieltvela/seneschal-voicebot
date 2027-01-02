@@ -41,9 +41,11 @@
                         <div class="method-card recommended">
                             <div class="badge">Recommended</div>
                             <h3>Quick Install</h3>
-                            <p>For end users who want to get started immediately. Automatically downloads required models.</p>
+                            <p>For end users who want to get started immediately. Requires <strong>bash</strong>, verifies the release checksum, and downloads only models for providers compiled into the release (Linux defaults to Whisper; Parakeet is macOS-release only).</p>
                             <div class="code-block">
-                                <pre><code>curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | sh</code></pre>
+                                <pre><code>curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
+# Specific stable tag or prerelease:
+# curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/&lt;tag&gt;/install.sh | SENESCHAL_VERSION=&lt;tag&gt; bash</code></pre>
                             </div>
                         </div>
                         
@@ -292,7 +294,7 @@ AUDIO_INPUT_DEVICE="Poly Sync 20-M#0"</code></pre>
 
                 <div class="next-steps">
                     <h2>Next Steps</h2>
-                    <p>Once installed, learn about <a href="architecture.html">how Seneschal works</a> or check out the <a href="https://github.com/danieltvela/seneschal-voicebot/blob/master/CONTRIBUTING.md" target="_blank">contributing guidelines</a>.</p>
+                    <p>Once installed, learn about <a href="architecture.html">how Seneschal works</a> or check out the <a href="https://github.com/danieltvela/seneschal-voicebot/blob/main/CONTRIBUTING.md" target="_blank">contributing guidelines</a>.</p>
                 </div>
             </div>
         </section>
@@ -301,7 +303,7 @@ AUDIO_INPUT_DEVICE="Poly Sync 20-M#0"</code></pre>
     <footer>
         <div class="container">
             <p>Built with ❤️ by Daniel and the Seneschal Team</p>
-            <p>Licensed under MIT with commercialization restrictions. <a href="https://github.com/danieltvela/seneschal-voicebot/blob/master/LICENSE-SENESCHAL.md" target="_blank">View License</a></p>
+            <p>Licensed under MIT with commercialization restrictions. <a href="https://github.com/danieltvela/seneschal-voicebot/blob/main/LICENSE-SENESCHAL.md" target="_blank">View License</a></p>
             <p class="trademark">Seneschal is an independent open-source project.</p>
         </div>
     </footer>

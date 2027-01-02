@@ -165,6 +165,31 @@ jobs:
       - name: Run qa.sh self-checks
         run: bash scripts/test-qa.sh
 
+  # ── Installer syntax, shellcheck and deterministic strict-fake tests ───────
+  installers:
+    name: Installer · syntax + shellcheck + offline tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Syntax checks (bash contract)
+        run: |
+          bash -n install.sh
+          bash -n scripts/test-installers.sh
+          bash -n scripts/install-smoke.sh
+
+      - name: Shellcheck
+        run: shellcheck install.sh scripts/test-installers.sh scripts/install-smoke.sh
+
+      - name: Strict-fake installer tests (offline)
+        run: bash scripts/test-installers.sh
+
   # ── Desktop checks and unsigned bundle smoke ───────────────────────────────
   desktop-check:
     name: Desktop · Check + Bundle
@@ -287,7 +312,7 @@ jobs:
           key: cli-linux
 
       - name: Build CLI (release-shaped)
-        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,eot-smart-turn
+        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
 
   build-sidecar-macos:
     name: Release build · Sidecar macOS (${{ matrix.target }})

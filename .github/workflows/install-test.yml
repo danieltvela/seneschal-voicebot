@@ -1,0 +1,66 @@
+name: Install Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Full clean-container install + daemon mock turn on both supported Ubuntu
+  # LTS baselines. The image builds the real binary and drives the tagged
+  # install flow through a local release mirror.
+  install-smoke-linux:
+    name: Install smoke · Ubuntu ${{ matrix.ubuntu }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['22.04', '24.04']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build clean-container test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/install-test/Dockerfile
+          build-args: |
+            UBUNTU_VERSION=${{ matrix.ubuntu }}
+          tags: seneschal-install-test:${{ matrix.ubuntu }}
+          load: true
+          cache-from: type=gha,scope=install-${{ matrix.ubuntu }}
+          cache-to: type=gha,mode=max,scope=install-${{ matrix.ubuntu }}
+
+      - name: Run install smoke in clean container
+        run: docker run --rm seneschal-install-test:${{ matrix.ubuntu }}
+
+  # Offline installer contract on macOS: bash syntax and strict-fake fixtures
+  # (including the macOS provider/tool set). The full daemon smoke runs in the
+  # Linux containers above.
+  installer-macos:
+    name: Installer offline tests · macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax and strict-fake installer tests
+        run: |
+          bash -n install.sh
+          bash -n scripts/test-installers.sh
+          bash scripts/test-installers.sh

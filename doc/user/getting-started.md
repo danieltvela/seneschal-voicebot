@@ -10,6 +10,26 @@
   macOS, `kokoro`/`phonon` en Linux u `openai` para un servicio compatible).
 - Micrófono y altavoz accesibles por CPAL.
 
+## Instalación pública
+
+El instalador requiere **bash** (no `sh`/`dash`). Verifica el SHA-256 del
+tarball de release antes de extraerlo y solo escribe proveedores compilados en
+el binario instalado (`seneschal --print-providers`).
+
+```bash
+# Última release estable
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
+
+# Tag concreto o prerelease (URL inmutable del tag)
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/<tag>/install.sh | SENESCHAL_VERSION=<tag> bash
+```
+
+`SENESCHAL_VERSION=<tag>` debe ir después de la tubería para que llegue a
+`bash`. La release Linux incluye Whisper (STT por defecto) y Phonon/Kokoro;
+Parakeet solo se usa donde el binario lo compila (release macOS o builds de
+fuente con `--features parakeet`). Un `STT_PROVIDER`/`TTS_PROVIDER` explícito
+no compilado falla con un error claro y no descarga modelos inutilizables.
+
 Los modelos locales (Silero VAD, Smart Turn, Kokoro, Phonon, Whisper o
 Parakeet) se pueden descargar con el instalador o con el gestor de modelos del
 escritorio. La raíz administrada es `SENESCHAL_MODELS_DIR` o el directorio de

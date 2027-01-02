@@ -27,8 +27,10 @@ concierge o a especialistas externos.
 
 ## STT
 
-- `STT_PROVIDER`: `nemotron` por defecto; también `whisper`, `parakeet`,
-  `speech` y `openai` cuando la compilación los incluye.
+- `STT_PROVIDER`: `nemotron` por defecto en el runtime; el instalador usa
+  `whisper` en Linux y `speech`/`parakeet` en macOS según la compilación.
+  También `openai` cuando la compilación lo incluye. El instalador rechaza
+  proveedores no compilados y nunca descarga Parakeet en Linux por defecto.
 - `STT_URL`, `STT_MODEL`, `STT_TIMEOUT_MS`, `STT_API_KEY`.
 - `STT_REALTIME_PARTIALS` (por defecto activo): parciales WebSocket de
   `nemotron-asr`; el final REST sigue siendo autoritativo.

@@ -325,9 +325,18 @@ where
                 | "--doctor"
                 | "--doctor-no-probe"
                 | "--dream"
+                | "--print-providers"
         )
     });
     cli_flag || list_devices_env || list_voices_env
+}
+
+/// Machine-readable provider capability report consumed by installers and
+/// smoke tests. Kept stable: one `key=comma,separated` line per family.
+fn providers_report() -> String {
+    let stt = seneschal_core::stt::supported_providers().join(",");
+    let tts = seneschal_core::tts::TtsEngine::supported_providers().join(",");
+    format!("stt={stt}\ntts={tts}\n")
 }
 
 fn is_cli_only_invocation() -> bool {
@@ -340,6 +349,11 @@ fn is_cli_only_invocation() -> bool {
 
 async fn async_main() -> Result<()> {
     dotenvy::dotenv().ok();
+
+    if std::env::args().any(|arg| arg == "--print-providers") {
+        print!("{}", providers_report());
+        return Ok(());
+    }
 
     let active_env = SeneschalEnv::from_env_var();
 
@@ -4955,7 +4969,8 @@ mod tests {
 
     use super::{
         Config, ContextFiles, ConversationMode, PluginManager, SYSTEM_PROMPT_FILE,
-        current_base_prompt, is_cli_only_args, startup_greeting_text, toggled_conversation_mode,
+        current_base_prompt, is_cli_only_args, providers_report, startup_greeting_text,
+        toggled_conversation_mode,
     };
 
     #[test]
@@ -4976,6 +4991,11 @@ mod tests {
             false
         ));
         assert!(is_cli_only_args(["seneschal", "--dream"], false, false));
+        assert!(is_cli_only_args(
+            ["seneschal", "--print-providers"],
+            false,
+            false
+        ));
         assert!(is_cli_only_args(["seneschal", "--doctor"], false, false));
         assert!(is_cli_only_args(
             ["seneschal", "--doctor-no-probe"],
@@ -4990,6 +5010,24 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn providers_report_lists_compiled_backends() {
+        let report = providers_report();
+        let stt = report
+            .lines()
+            .find_map(|line| line.strip_prefix("stt="))
+            .expect("stt line");
+        let tts = report
+            .lines()
+            .find_map(|line| line.strip_prefix("tts="))
+            .expect("tts line");
+        let stt: Vec<&str> = stt.split(',').collect();
+        let tts: Vec<&str> = tts.split(',').collect();
+        assert!(stt.contains(&"nemotron"));
+        assert!(stt.contains(&"whisper"));
+        assert_eq!(tts, seneschal_core::tts::TtsEngine::supported_providers());
     }
 
     #[test]

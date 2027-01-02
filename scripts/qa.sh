@@ -5,8 +5,9 @@
 #   bash scripts/qa.sh [MODE|STAGE]
 #
 # Modes:  fast (default) | full | all
-# Stages: fmt | lint | test | test-ci | test-e2e | test-barge-in | test-stt
-#         | test-llm | test-openai | test-stt-openai | build | audit | coverage
+# Stages: fmt | lint | test | test-ci | test-e2e | test-installers | test-barge-in
+#         | test-stt | test-llm | test-openai | test-stt-openai | build | audit
+#         | coverage
 #
 # Env overrides:
 #   QA_NO_COLOR=1     disable ANSI colors
@@ -188,6 +189,22 @@ stage_test_e2e() {
         return 1
     else
         stage_fail "test-e2e" "e2e tests failed"
+        return 1
+    fi
+}
+
+stage_test_installers() {
+    banner "Stage: test-installers  (bash scripts/test-installers.sh, offline strict fakes)"
+    local log
+    log="$(mktemp "${TMPDIR:-/tmp}/seneschal-test-installers.XXXXXX")"
+    if (cd "$PROJECT_ROOT" && bash scripts/test-installers.sh) >"$log" 2>&1; then
+        tail -n 5 "$log"
+        rm -f "$log"
+        stage_ok "test-installers"
+    else
+        tail -n 80 "$log"
+        rm -f "$log"
+        stage_fail "test-installers" "installer offline tests failed"
         return 1
     fi
 }
@@ -388,10 +405,11 @@ run_stage() {
 run_fast() {
     run_one fmt      || return 1
     run_one lint     || return 1
-    run_one test     || return 1
-    run_one test-ci  || return 1
-    run_one test-e2e || return 1
-    run_one build    || return 1
+    run_one test             || return 1
+    run_one test-ci          || return 1
+    run_one test-e2e         || return 1
+    run_one test-installers  || return 1
+    run_one build            || return 1
 }
 
 run_full() {
@@ -443,6 +461,7 @@ main() {
         test|\
         test-ci|\
         test-e2e|\
+        test-installers|\
         test-barge-in|\
         test-stt|\
         test-llm|\
@@ -455,7 +474,7 @@ main() {
         *)
             printf '%sUnknown mode/stage: %s%s\n' "$C_RED" "$MODE" "$C_RESET" >&2
             printf 'Valid modes: fast, full, all\n' >&2
-            printf 'Valid stages: fmt, lint, test, test-ci, test-e2e, test-barge-in, test-stt, test-llm, test-openai, test-stt-openai, build, audit, coverage\n' >&2
+            printf 'Valid stages: fmt, lint, test, test-ci, test-e2e, test-installers, test-barge-in, test-stt, test-llm, test-openai, test-stt-openai, build, audit, coverage\n' >&2
             exit 2
             ;;
     esac

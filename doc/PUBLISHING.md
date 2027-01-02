@@ -4,8 +4,15 @@ This document explains how to build and publish a new seneschal release so that
 users can install it with:
 
 ```sh
-curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
 ```
+
+The installer shell contract is **bash** (it uses bash arrays and parameter
+expansion; `sh`/`dash` are not supported). Public commands, release notes,
+README and site must use `bash`. The installer verifies the downloaded
+`seneschal-<target>.tar.gz.sha256` asset before extracting and refuses
+`STT_PROVIDER`/`TTS_PROVIDER` values not reported by the binary's
+`--print-providers` command.
 
 ---
 
@@ -31,10 +38,15 @@ of the desktop release matrix yet.
 
 ### Compiled features per platform
 
-| Platform | Feature flags | TTS backend |
-|----------|--------------|-------------|
-| macOS Apple Silicon | `--features speech,avspeech,tui,parakeet,eot-smart-turn` | AVSpeechSynthesizer (system, no models needed) |
-| Linux x86_64 | `--features kokoro,phonon,eot-smart-turn` | Phonon 40m CPU (installer default) or Kokoro fallback |
+| Platform | Feature flags | Installer STT / TTS defaults |
+|----------|--------------|------------------------------|
+| macOS Apple Silicon | `--features speech,avspeech,tui,parakeet,eot-smart-turn` | `speech` (local preset) or `parakeet`; AVSpeechSynthesizer (system, no models needed) |
+| Linux x86_64 | `--features kokoro,phonon,openai-tts,eot-smart-turn` | `whisper` STT (Parakeet is **not** compiled; Linux defaults never download Parakeet); Phonon 40m CPU TTS (installer default), Kokoro fallback, or `openai` for the NeMo preset |
+
+The installer queries `seneschal --print-providers` after installation and
+validates the selected providers before downloading any model or writing the
+config. Explicit unsupported overrides (for example `STT_PROVIDER=parakeet` on
+the Linux release) fail with an actionable error.
 
 Desktop sidecar feature sets come from `desktop/scripts/build-sidecar.sh`:
 macOS Apple Silicon builds `control,avspeech,speech,openai-tts,eot-smart-turn`,
@@ -119,12 +131,20 @@ desktop updater artifacts.
 
 Tags that contain a hyphen (e.g. `v0.1.0-beta.1`, `v1.2.0-rc.1`) are
 automatically marked as **pre-release** on GitHub and are **not** served by the
-`/releases/latest/download/` URL.  CLI users must opt in explicitly:
+`/releases/latest/download/` URL (both `install.sh` and the CLI tarball must
+come from the immutable tag URL). CLI users must opt in explicitly by
+downloading that tag's `install.sh` and setting `SENESCHAL_VERSION` to the same
+tag:
 
 ```sh
-SENECHAL_VERSION=v0.1.0-beta.1 \
-curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/v0.1.0-beta.1/install.sh \
+  | SENESCHAL_VERSION=v0.1.0-beta.1 bash
 ```
+
+(`SENESCHAL_VERSION=... curl ... | bash` only sets the variable for `curl`, not
+for `bash`, so it must be placed after the pipe as shown.) The same tagged
+command works for stable tags when you want an immutable version instead of
+`/releases/latest/`.
 
 Desktop prereleases update through the preview feed described above.
 
@@ -180,7 +200,7 @@ strip target/release/seneschal
 # Build-time dependencies
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
 
-cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
+cargo build --release --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
 strip target/release/seneschal
 tar -czf seneschal-x86_64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -192,7 +212,7 @@ AWS Graviton, or an OrbStack/QEMU VM):
 
 ```sh
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
-cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
+cargo build --release --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
 strip target/release/seneschal
 tar -czf seneschal-aarch64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -271,13 +291,18 @@ When a user runs `install.sh`, the following files are downloaded automatically:
 
 | File | Source | Size | Platform |
 |------|--------|------|----------|
-| `seneschal` binary | GitHub Releases | ~30–50 MB | both |
-| `ggml-large-v3-turbo.bin` | Hugging Face (ggerganov/whisper.cpp) | ~1.6 GB | both |
-| `kokoro-v1.0.onnx` | GitHub (thewh1teagle/kokoro-onnx) | ~305 MB | Linux only |
-| `voices-v1.0.bin` | GitHub (thewh1teagle/kokoro-onnx) | ~28 MB | Linux only |
+| `seneschal` binary + `.sha256` | GitHub Releases | ~30–50 MB | both |
+| `ggml-large-v3-turbo.bin` (or selected Whisper size) | Hugging Face (ggerganov/whisper.cpp) | ~1.6 GB | Linux default (Whisper) |
+| Parakeet ONNX files | Hugging Face | ~2.4 GB | macOS release when `STT_PROVIDER=parakeet` (never Linux default) |
+| `kokoro-v1.0.onnx` | GitHub (thewh1teagle/kokoro-onnx) | ~305 MB | Linux when `TTS_PROVIDER=kokoro` |
+| `voices-v1.0.bin` | GitHub (thewh1teagle/kokoro-onnx) | ~28 MB | Linux when `TTS_PROVIDER=kokoro` |
+| Phonon 40m checkpoints + voices | Hugging Face (gated, CC BY-NC 4.0) | ~150 MB+ | Linux default (`TTS_PROVIDER=phonon`, needs `HF_TOKEN`) |
+| `ggml-silero-vad.bin` + `smart-turn-v3.2-cpu.onnx` | Hugging Face | ~18 MB | both (checksum/pinned) |
 
-On macOS, Kokoro models are not needed — AVSpeechSynthesizer is a system
-framework that requires no additional files.
+The tarball SHA-256 is always verified against the `.sha256` release asset
+before extraction; Smart Turn is verified against its pinned SHA-256. On macOS,
+Kokoro/Phonon models are not needed — AVSpeechSynthesizer is a system framework
+that requires no additional files.
 
 ---
 
@@ -302,22 +327,45 @@ python3 -m http.server 9000 &
 # 4. Run the installer pointing at your local server
 GITHUB_REPO="localhost:9000"  \
   SENECHAL_VERSION=""          \
-  sh install.sh
+  bash install.sh
 ```
 
 Or simply test with the binary already in place by running install.sh directly:
 
-```sh
+```bash
 # Override SENECHAL_HOME to avoid touching ~/.seneschal during testing
-SENECHAL_HOME=/tmp/seneschal-test sh install.sh
+SENESCHAL_HOME=/tmp/seneschal-test bash install.sh
 ```
+
+### Installer test layers
+
+- **Offline strict-fake suite** (`bash scripts/test-installers.sh`, also a
+  `test-installers` stage in `scripts/qa.sh`/`make qa`): no network, no real
+  binary; verifies public URL patterns, checksum failure before extraction,
+  generated TOML provider defaults/overrides, the negative unavailable-provider
+  case, the Phonon token preflight and launcher stderr behavior.
+- **Real post-install smoke** (`SENESCHAL_BIN=target/release/seneschal bash
+  scripts/install-smoke.sh`): installs a real built binary through the tagged
+  `curl ... | SENESCHAL_VERSION=<tag> bash` flow served by a local mirror,
+  compares TOML providers with `--print-providers`, runs `--doctor`, then starts
+  the installed daemon with null audio, waits for Control `/control/health`,
+  and completes one mock SSE LLM + OpenAI TTS turn via `/control/input` and
+  `/control/history`.
+- **CI**: `.github/workflows/ci.yml` runs `bash -n`, `shellcheck` and the
+  offline suite. `.github/workflows/install-test.yml` runs the full clean
+  container smoke on Ubuntu 22.04 and 24.04 (`docker/install-test/Dockerfile`)
+  and the offline suite on macOS.
 
 ---
 
 ## Updating the install.sh URL in documentation
 
-The `readme.md` and `install.sh` already use the real GitHub URL
-(`danieltvela/seneschal-voicebot`). No manual replacement is needed.
+Public install commands use the release asset URL
+`https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh`
+piped to `bash` (or the immutable tag URL
+`releases/download/<tag>/install.sh` with `SENESCHAL_VERSION=<tag>`). Do not
+link the branch raw URL (the default branch is `main`, and branch files are not
+immutable release artifacts).
 
 ---
 
@@ -335,7 +383,10 @@ The `readme.md` and `install.sh` already use the real GitHub URL
 - [ ] VAD model URL in installers is correct (`VAD_MODEL_URL` defaults to k2-fsa/sherpa-onnx release)
 - [ ] All model URLs overrideable: `WHISPER_MODEL_URL`, `VAD_MODEL_URL`, `KOKORO_MODEL_URL`, `KOKORO_VOICES_URL`, `PHONON_ES_MODEL_BASE`, `PHONON_MULTILINGUAL_MODEL_BASE`, `PHONON_VOICES_BASE`
 - [ ] Linux release includes `phonon`; installer smoke test covers the Kokoro fallback and the Phonon token preflight, and a manual gated-model install with `HF_TOKEN` was verified
-- [ ] Installer smoke test passes: `bash scripts/test-installers.sh`
+- [ ] Installer offline tests pass: `bash scripts/test-installers.sh`
+- [ ] Installer syntax/shellcheck pass: `bash -n install.sh scripts/test-installers.sh scripts/install-smoke.sh` and `shellcheck install.sh scripts/test-installers.sh scripts/install-smoke.sh`
+- [ ] Real post-install smoke passes with the release-shaped binary (or clean-container CI `install-test.yml` is green on Ubuntu 22.04/24.04 and macOS): `SENESCHAL_BIN=target/release/seneschal bash scripts/install-smoke.sh`
+- [ ] Generated TOML providers match `seneschal --print-providers`; Linux default is Whisper (not Parakeet)
 - [ ] `readme.md` updated for new features / config vars
 - [ ] `GITHUB_REPO` at the top of `install.sh` points to the real repo
 - [ ] CI workflow exists and is valid: `.github/workflows/ci.yml`
@@ -349,5 +400,4 @@ The `readme.md` and `install.sh` already use the real GitHub URL
 - [ ] AppImage and `.deb` pass a fresh Debian/Ubuntu smoke and complete onboarding
 - [ ] Updater rehearsal N → N+1 succeeds on macOS and Linux AppImage
 - [ ] CLI/headless/TUI and `install.sh` remain unaffected
-- [ ] Gitea Actions build passes (`http://tesla.local:3000/danielvela/seneschal/actions`)
-- [ ] Test `install.sh` on at least one macOS and one Linux machine
+- [ ] Test `install.sh` on at least one macOS and one Linux machine (CI `install-test.yml` covers both)

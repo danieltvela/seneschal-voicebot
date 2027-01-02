@@ -21,10 +21,21 @@ Real-time voice interaction with natural conversation flow, proactive assistance
 ### Quick Install (recommended for end users)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/danieltvela/seneschal-voicebot/refs/heads/master/install.sh | sh
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
 ```
 
-The installer downloads all required models and sets up a working configuration.
+The installer requires **bash** (not POSIX `sh`/`dash`). It verifies the
+release tarball SHA-256 before extracting, downloads the required models for
+your platform, and writes a configuration that only selects providers compiled
+into that release (Linux defaults to Whisper STT; Parakeet is used only where
+the binary includes it, i.e. the macOS release).
+
+To install a specific stable tag or a prerelease, use the immutable tag URL and
+set `SENESCHAL_VERSION` for the same tag:
+
+```bash
+curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/v0.1.0-alpha.10/install.sh | SENESCHAL_VERSION=v0.1.0-alpha.10 bash
+```
 
 ### For Developers
 
@@ -334,7 +345,7 @@ brew install node
 
 ### Models Required
 
-The installer (`install.sh`) automatically downloads the local models (Whisper/Parakeet STT, Silero VAD, and Phonon TTS on Linux; Kokoro is the explicit fallback). Phonon 40m weights are CC BY-NC 4.0 and their Hugging Face repos are gated, so a first download needs `HF_TOKEN`. The runtime Nemotron path needs the local Silero VAD and the Docker `nemotron-asr` REST service; its server-side VAD/endpointer is not used.
+The installer (`install.sh`, run with `bash`) automatically downloads the local models for the selected compiled providers: Whisper STT on Linux (Parakeet is macOS-release only, or source builds with `--features parakeet`), on-device speech + Parakeet on the macOS release, Silero VAD, and Phonon TTS on Linux (Kokoro is the explicit fallback). It refuses explicit `STT_PROVIDER`/`TTS_PROVIDER` values that are not compiled into the installed binary. Phonon 40m weights are CC BY-NC 4.0 and their Hugging Face repos are gated, so a first download needs `HF_TOKEN`. The runtime Nemotron path needs the local Silero VAD and the Docker `nemotron-asr` REST service; its server-side VAD/endpointer is not used.
 
 **What the installer downloads:**
 
@@ -467,7 +478,7 @@ Most configuration is done via environment variables (or `.env` file):
 | `VAD_SILENCE_MS` | `600` | Silence threshold (ms) before processing speech |
 | `VAD_MODEL` | `models/ggml-silero-vad.bin` | Path to Silero VAD model file |
 | **STT Provider** | | |
-| `STT_PROVIDER` | `nemotron` | Documental en el runtime: `crates/asr` siempre usa Nemotron. Los proveedores legacy (`whisper`, `parakeet`, `speech`, `openai`) siguen en `seneschal-core`. |
+| `STT_PROVIDER` | `nemotron` (runtime) / `whisper` (installer on Linux) | Documental en el runtime: `crates/asr` siempre usa Nemotron. Los proveedores legacy (`whisper`, `parakeet`, `speech`, `openai`) siguen en `seneschal-core`. El instalador solo escribe proveedores compilados en el binario instalado (`--print-providers`). |
 | `PARAKEET_MODEL_DIR` | - | Path to Parakeet ONNX model directory (required when `STT_PROVIDER=parakeet`) |
 | **STT (Whisper)** | | |
 | `WHISPER_MODEL` | *required* | Path to Whisper `.bin` model |

@@ -195,7 +195,7 @@ jobs:
           key: cli-linux
 
       - name: Build
-        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,eot-smart-turn
+        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
 
       - name: Package
         run: |
@@ -378,14 +378,16 @@ jobs:
             echo ""
             echo "## CLI"
             echo ""
+            echo "The installer requires bash (Linux and macOS)."
+            echo ""
+            echo "Install the latest stable release:"
             echo '```sh'
-            echo "curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh"
+            echo "curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | bash"
             echo '```'
             echo ""
-            echo "Pin a specific version:"
+            echo "Install this specific tag (required for prereleases, which are not served by /releases/latest/):"
             echo '```sh'
-            echo "SENECHAL_VERSION=${TAG} \\"
-            echo "  curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh"
+            echo "curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/install.sh | SENESCHAL_VERSION=${TAG} bash"
             echo '```'
           } > release-notes.md
 

@@ -1,6 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Seneschal Installer — GitHub release edition
-# Usage: curl -fsSL https://raw.githubusercontent.com/danieltvela/seneschal-voicebot/main/install.sh | sh
+# Usage: curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/latest/download/install.sh | bash
+# Require bash (not sh/dash): the installer uses bash arrays and parameter
+# expansion. Pin a release or prerelease with the immutable tag URL:
+#   curl -fsSL https://github.com/danieltvela/seneschal-voicebot/releases/download/<tag>/install.sh | SENESCHAL_VERSION=<tag> bash
 #
 # Modes:
 #   Interactive (default): prompts for language, LLM, voice, etc.
@@ -13,7 +16,12 @@
 #   BIN_DIR           — where to place the `seneschal` launcher (default: ~/.local/bin)
 #   SENESCHAL_VERSION — pin a release tag, e.g. v1.2.0 (default: latest)
 #   SENESCHAL_PRESET    — mac-local | linux-local | linux-nemo | byo-endpoint
-#   STT_PROVIDER        — parakeet | whisper | speech | nemotron (default: parakeet)
+#   STT_PROVIDER        — parakeet | whisper | speech | nemotron
+#                         (default: whisper on Linux; speech on macOS local preset;
+#                          explicit values must be compiled into the installed binary)
+#   TTS_PROVIDER        — phonon | kokoro | avspeech | openai
+#                         (default: phonon on Linux, avspeech on macOS; explicit
+#                          values must be compiled into the installed binary)
 #   PARAKEET_MODEL_BASE — base URL for Parakeet model files (default: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main)
 #   SENESCHAL_ENABLE_EOT — 1 to install and explicitly activate Smart Turn v3.2
 #                          (default 0; activation requires corpus evidence, see
@@ -62,7 +70,6 @@ esac
 TARBALL="seneschal-${ARCH_TRIPLE}-${PLATFORM}.tar.gz"
 
 # TTS defaults — overridden at runtime by the voice/model selectors.
-DEFAULT_TTS_PROVIDER="avspeech"
 DEFAULT_TTS_VOICE="Marisol (Enhanced)"
 DEFAULT_KOKORO_VOICE="es_xb"
 DEFAULT_KOKORO_LANG="es"
@@ -316,6 +323,66 @@ _detect_platform() {
     esac
     TARGET="${ARCH_TRIPLE}-${PLATFORM}"
     BINARY_URL="${RELEASE_BASE}/${TARBALL}"
+    _platform_provider_defaults
+}
+
+# ── Compiled provider reporting ──────────────────────────────────────────────
+# Public release feature sets are platform-specific (Linux CLI ships
+# kokoro,phonon,openai-tts,eot-smart-turn without parakeet; macOS includes speech and
+# parakeet). Before downloading any model the installer validates the selected
+# STT/TTS providers against the binary's own `--print-providers` report so a
+# generated TOML can never name an uncompiled backend.
+_platform_provider_defaults() {
+    case "$OS" in
+        Darwin)
+            _PLATFORM_STT_PROVIDERS="speech parakeet whisper nemotron"
+            _PLATFORM_TTS_PROVIDERS="avspeech"
+            ;;
+        *)
+            _PLATFORM_STT_PROVIDERS="whisper nemotron"
+            _PLATFORM_TTS_PROVIDERS="phonon kokoro openai"
+            ;;
+    esac
+    _COMPILED_STT_PROVIDERS="$_PLATFORM_STT_PROVIDERS"
+    _COMPILED_TTS_PROVIDERS="$_PLATFORM_TTS_PROVIDERS"
+    _PROVIDERS_DETECTED=0
+}
+
+_provider_in_list() {
+    _needle="$1"; _haystack="$2"
+    case " $_haystack " in
+        *" $_needle "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_detect_compiled_providers() {
+    _platform_provider_defaults
+    _providers_report="$("$SENESCHAL_BIN_DIR/seneschal" --print-providers 2>/dev/null)" || _providers_report=""
+    _stt_report=$(printf '%s\n' "$_providers_report" | awk -F= '$1 == "stt" {print $2; exit}')
+    _tts_report=$(printf '%s\n' "$_providers_report" | awk -F= '$1 == "tts" {print $2; exit}')
+    if [ -n "$_stt_report" ] && [ -n "$_tts_report" ]; then
+        _COMPILED_STT_PROVIDERS=$(printf '%s' "$_stt_report" | tr ',' ' ')
+        _COMPILED_TTS_PROVIDERS=$(printf '%s' "$_tts_report" | tr ',' ' ')
+        _PROVIDERS_DETECTED=1
+        info "  Compiled providers: STT [$_COMPILED_STT_PROVIDERS], TTS [$_COMPILED_TTS_PROVIDERS]"
+    else
+        warn "  Installed binary did not report compiled providers; assuming public release defaults for $OS_NAME."
+        warn "  STT [$_COMPILED_STT_PROVIDERS], TTS [$_COMPILED_TTS_PROVIDERS]"
+    fi
+}
+
+_verify_selected_providers() {
+    if ! _provider_in_list "$_STT_CHOICE" "$_COMPILED_STT_PROVIDERS"; then
+        error "STT_PROVIDER='$_STT_CHOICE' is not compiled into this Seneschal binary.
+  Compiled STT providers: $_COMPILED_STT_PROVIDERS
+  Linux CLI releases do not include Parakeet; use STT_PROVIDER=whisper (default) or nemotron."
+    fi
+    if ! _provider_in_list "$_TTS_CHOICE" "$_COMPILED_TTS_PROVIDERS"; then
+        error "TTS_PROVIDER='$_TTS_CHOICE' is not compiled into this Seneschal binary.
+  Compiled TTS providers: $_COMPILED_TTS_PROVIDERS
+  Choose one of the compiled providers or use a binary built with that feature."
+    fi
 }
 
 # ── Utility: download a file ──────────────────────────────────────────────────
@@ -341,7 +408,7 @@ download() {
 # Never printed or written to the generated configuration.
 hf_token() {
     if [ -n "${HF_TOKEN:-}" ]; then
-        printf "%s" "${HF_TOKEN//[$'\r\n']/}"
+        printf "%s" "$HF_TOKEN" | tr -d '\r\n'
         return
     fi
     _token_file="${HF_TOKEN_PATH:-}"
@@ -445,7 +512,7 @@ sha256_file() {
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print $1}'
     else
-        error "Neither sha256sum nor shasum found; cannot verify the EOT model."
+        error "Neither sha256sum nor shasum found; cannot verify downloaded artifacts."
     fi
 }
 
@@ -543,6 +610,21 @@ install_binary() {
     # shellcheck disable=SC2064
     trap "rm -rf '$_tmp_dir'" EXIT
     download "$BINARY_URL" "$_tmp_dir/$TARBALL" "seneschal ($TARGET)"
+    download "${BINARY_URL}.sha256" "$_tmp_dir/${TARBALL}.sha256" "seneschal checksum ($TARGET)"
+    _expected_sha=$(awk 'NR == 1 {print $1}' "$_tmp_dir/${TARBALL}.sha256" | tr '[:upper:]' '[:lower:]')
+    case "$_expected_sha" in
+        ''|*[!0-9a-f]*)
+            error "Invalid SHA-256 checksum file for $TARBALL: $_tmp_dir/${TARBALL}.sha256"
+            ;;
+    esac
+    if [ "${#_expected_sha}" != "64" ]; then
+        error "Invalid SHA-256 checksum length for $TARBALL: expected 64 hex characters, got ${#_expected_sha}"
+    fi
+    _actual_sha=$(sha256_file "$_tmp_dir/$TARBALL")
+    if [ "$_actual_sha" != "$_expected_sha" ]; then
+        error "SHA-256 mismatch for $TARBALL: expected $_expected_sha, got $_actual_sha. Refusing to extract."
+    fi
+    info "  Verified $TARBALL SHA-256."
     info "  Extracting binary..."
     tar -xzf "$_tmp_dir/$TARBALL" -C "$_tmp_dir"
     if [ ! -f "$_tmp_dir/seneschal" ]; then
@@ -572,6 +654,7 @@ _pick_whisper_model() {
 '
     for _line in $_WHISPER_REGISTRY; do
         IFS='|'
+        # shellcheck disable=SC2086
         set -- $_line
         _id="$1"; _name="$2"; _fname="$3"; _url="$4"
         IFS="$_OLD_IFS"
@@ -606,6 +689,7 @@ _pick_whisper_model() {
     rm -f "$_items_file"
     # Use eval-ish: pick_from_list expects positional args, but we have
     # variable-count items with newlines. Call directly with field splitting.
+    # shellcheck disable=SC2086
     _chosen_label=$(pick_from_list "Whisper model size (controls transcription quality vs install time)" "$_defaults_idx" $_labels)
     rm -f "$_items_file" 2>/dev/null
     # Map label back to id.
@@ -615,6 +699,7 @@ _pick_whisper_model() {
 '
     for _line in $_WHISPER_REGISTRY; do
         IFS='|'
+        # shellcheck disable=SC2086
         set -- $_line
         _id="$1"; _name="$2"; _fname="$3"; _url="$4"
         IFS="$_OLD_IFS"
@@ -688,7 +773,8 @@ select_user_name() {
     _USER_NAME=""
     if [ "${_INTERACTIVE:-1}" = "1" ]; then
         _raw_name=$(ask "What should Seneschal call you? (optional)" "")
-        _USER_NAME=$(printf "%s" "$_raw_name" | tr -d '"\\')
+        # shellcheck disable=SC1003
+        _USER_NAME=$(printf "%s" "$_raw_name" | tr -d '"' | tr -d '\\')
     fi
 }
 
@@ -823,7 +909,7 @@ verify_local_assets() {
     fi
     step "Verifying local speech engine assets"
     _missing=0
-    case "${_STT_CHOICE:-parakeet}" in
+    case "${_STT_CHOICE:-whisper}" in
         parakeet)
             for _f in encoder-model.onnx encoder-model.onnx.data decoder_joint-model.onnx vocab.txt; do
                 if [ ! -f "$SENESCHAL_MODELS_DIR/${PARAKEET_MODEL_SUBDIR:-parakeet-tdt-0.6b-v3-onnx}/$_f" ]; then
@@ -850,11 +936,25 @@ verify_local_assets() {
     info "  Local speech assets verified."
 }
 
-# ── Step 3.5: STT provider selection (issue #223 — parakeet default) ───
-# Sets _STT_CHOICE to "parakeet" or "whisper". Parakeet is the default:
-# fastest STT for real-time interaction (25 languages incl. ES/EN).
+# ── Step 3.5: STT provider selection ──────────────────────────────────────────
+# Explicit STT_PROVIDER wins over presets. Defaults select only providers
+# compiled into the release for the current platform: whisper on Linux (the
+# Linux release has no parakeet), speech/parakeet on macOS (where compiled).
 configure_stt_provider() {
     step "Configuring STT (speech-to-text)"
+    _stt_env=$(printf "%s" "${STT_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
+    case "$_stt_env" in
+        parakeet|whisper|speech|nemotron)
+            _STT_CHOICE="$_stt_env"
+            info "  STT provider from STT_PROVIDER env: $_STT_CHOICE"
+            return
+            ;;
+        "") : ;;
+        *)
+            error "Unknown STT_PROVIDER '$_stt_env'. Expected: parakeet, whisper, speech or nemotron."
+            ;;
+    esac
+
     if [ "$OS" = "Darwin" ] && [ "${_PRESET:-mac-local}" = "mac-local" ]; then
         _STT_CHOICE="speech"
         info "  macOS local preset: on-device speech recognition (no model download)."
@@ -865,67 +965,79 @@ configure_stt_provider() {
         info "  Linux NeMo preset: Nemotron ASR."
         return
     fi
-    _stt_env=$(printf "%s" "${STT_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
-    case "$_stt_env" in
-        parakeet|whisper)
-            _STT_CHOICE="$_stt_env"
-            info "  STT provider from STT_PROVIDER env: $_STT_CHOICE"
-            return
-            ;;
-        "") : ;;
-        *)
-            warn "  Unknown STT_PROVIDER '$_stt_env' (expected: parakeet | whisper)."
-            ;;
-    esac
-    _choice=$(pick_from_list "Speech-to-text (STT) engine" 1 \
-        "Parakeet (recommended — fastest, 25 languages incl. ES/EN)" \
-        "Whisper (99 languages, auto-detect)")
-    case "$_choice" in
-        "Whisper"*) _STT_CHOICE="whisper" ;;
-        *)          _STT_CHOICE="parakeet" ;;
-    esac
+
+    if _provider_in_list parakeet "$_COMPILED_STT_PROVIDERS" \
+        && _provider_in_list whisper "$_COMPILED_STT_PROVIDERS"; then
+        _default_idx=1
+        if [ "$OS" != "Darwin" ]; then
+            _default_idx=2
+        fi
+        _choice=$(pick_from_list "Speech-to-text (STT) engine" "$_default_idx" \
+            "Parakeet (recommended — fastest, 25 languages incl. ES/EN)" \
+            "Whisper (99 languages, auto-detect)")
+        case "$_choice" in
+            "Whisper"*) _STT_CHOICE="whisper" ;;
+            *)          _STT_CHOICE="parakeet" ;;
+        esac
+    elif _provider_in_list whisper "$_COMPILED_STT_PROVIDERS"; then
+        _STT_CHOICE="whisper"
+    elif _provider_in_list parakeet "$_COMPILED_STT_PROVIDERS"; then
+        _STT_CHOICE="parakeet"
+    elif _provider_in_list speech "$_COMPILED_STT_PROVIDERS"; then
+        _STT_CHOICE="speech"
+    elif _provider_in_list nemotron "$_COMPILED_STT_PROVIDERS"; then
+        _STT_CHOICE="nemotron"
+    else
+        error "No compiled local STT provider found in this Seneschal binary."
+    fi
     info "  Selected STT: $_STT_CHOICE"
 }
 
 # ── Step 3.6: TTS provider selection ─────────────────────────────────────────
-# Linux defaults to Phonon on CPU; Kokoro remains available explicitly.
+# Explicit TTS_PROVIDER wins over presets. Linux defaults to Phonon on CPU
+# (compiled in the release), macOS to AVSpeech; explicit values must be
+# compiled into the installed binary.
 configure_tts_provider() {
     step "Configuring TTS (text-to-speech)"
-
-    if [ "$OS" = "Darwin" ]; then
-        _TTS_CHOICE="avspeech"
-        _PHONON_MODEL_VARIANT=""
-        info "  macOS: AVSpeechSynthesizer (no model download)"
-        return
-    fi
-
-    if [ "${_PRESET:-linux-local}" = "linux-nemo" ]; then
-        _TTS_CHOICE="openai"
-        _PHONON_MODEL_VARIANT=""
-        info "  Linux NeMo preset: OpenAI-compatible TTS service."
-        return
-    fi
-
     _tts_env=$(printf "%s" "${TTS_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
     case "$_tts_env" in
-        phonon|kokoro)
+        phonon|kokoro|avspeech|openai)
             _TTS_CHOICE="$_tts_env"
             info "  TTS provider from TTS_PROVIDER env: $_TTS_CHOICE"
             ;;
         "")
-            _choice=$(pick_from_list "TTS engine (Linux)" 1 \
-                "Phonon 40m (recommended — CPU, best Spanish quality)" \
-                "Kokoro (lightweight ONNX, lower quality)")
-            case "$_choice" in
-                "Kokoro"*) _TTS_CHOICE="kokoro" ;;
-                *)         _TTS_CHOICE="phonon" ;;
-            esac
+            if [ "$OS" = "Darwin" ]; then
+                _TTS_CHOICE="avspeech"
+            elif [ "${_PRESET:-linux-local}" = "linux-nemo" ]; then
+                _TTS_CHOICE="openai"
+                info "  Linux NeMo preset: OpenAI-compatible TTS service."
+            elif _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS" \
+                && _provider_in_list kokoro "$_COMPILED_TTS_PROVIDERS"; then
+                _choice=$(pick_from_list "TTS engine (Linux)" 1 \
+                    "Phonon 40m (recommended — CPU, best Spanish quality)" \
+                    "Kokoro (lightweight ONNX, lower quality)")
+                case "$_choice" in
+                    "Kokoro"*) _TTS_CHOICE="kokoro" ;;
+                    *)         _TTS_CHOICE="phonon" ;;
+                esac
+            elif _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS"; then
+                _TTS_CHOICE="phonon"
+            elif _provider_in_list kokoro "$_COMPILED_TTS_PROVIDERS"; then
+                _TTS_CHOICE="kokoro"
+            else
+                error "No compiled TTS provider found in this Seneschal binary."
+            fi
             ;;
         *)
-            warn "  Unknown TTS_PROVIDER '$_tts_env' (expected: phonon | kokoro)."
-            _TTS_CHOICE="phonon"
+            error "Unknown TTS_PROVIDER '$_tts_env'. Expected: phonon, kokoro, avspeech or openai."
             ;;
     esac
+
+    if [ "$OS" = "Darwin" ] && [ "$_TTS_CHOICE" = "avspeech" ]; then
+        _PHONON_MODEL_VARIANT=""
+        info "  macOS: AVSpeechSynthesizer (no model download)"
+        return
+    fi
 
     if [ "$_TTS_CHOICE" = "phonon" ]; then
         _PHONON_MODEL_VARIANT=$(printf "%s" "${PHONON_MODEL_VARIANT:-$DEFAULT_PHONON_MODEL_VARIANT}" | tr '[:upper:]' '[:lower:]')
@@ -969,6 +1081,9 @@ configure_tts_provider() {
        TTS_PROVIDER=kokoro ./install.sh"
         fi
         info "  Accept the model terms on Hugging Face; gated downloads use HF_TOKEN."
+    elif [ "$_TTS_CHOICE" = "openai" ]; then
+        _PHONON_MODEL_VARIANT=""
+        info "  Selected TTS: OpenAI-compatible service"
     else
         _PHONON_MODEL_VARIANT=""
         info "  Selected TTS: Kokoro ONNX"
@@ -1006,6 +1121,7 @@ install_whisper_model() {
 '
     for _line in $_WHISPER_REGISTRY; do
         IFS='|'
+        # shellcheck disable=SC2086
         set -- $_line
         _id="$1"; _name="$2"; _fname="$3"; _url="$4"
         IFS="$_OLD_IFS"
@@ -1125,14 +1241,14 @@ discover_llm_models() {
     if command -v jq >/dev/null 2>&1; then
         _model_ids=$(printf "%s" "$_disc_body" | jq -r '.data[].id // empty' 2>/dev/null) || _model_ids=""
     elif command -v python3 >/dev/null 2>&1; then
-        _model_ids=$(python3 -c "
+        _model_ids=$(printf '%s' "$_disc_body" | python3 -c "
 import sys, json
 try:
     d = json.loads(sys.stdin.read())
     for m in d.get('data', []):
         print(m.get('id', ''))
 except: pass
-" <<< "$_disc_body" 2>/dev/null) || _model_ids=""
+" 2>/dev/null) || _model_ids=""
     else
         # Fallback: grep for "id" fields — works for standard OpenAI format
         _model_ids=$(printf "%s\n" "$_disc_body" | grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/' 2>/dev/null) || _model_ids=""
@@ -1169,7 +1285,9 @@ configure_llm_provider() {
     case "$_choice" in
         "Use my own LLM provider"*)
             _LLM_CHOICE="own"
-            _LLM_URL=$(ask "LLM server URL (OpenAI-compatible)" "http://127.0.0.1:8000")
+            _default_llm_url="${LLM_URL:-http://127.0.0.1:8000}"
+            _default_llm_model="${LLM_MODEL:-mlx-community/gemma-4-26b-a4b-it-4bit}"
+            _LLM_URL=$(ask "LLM server URL (OpenAI-compatible)" "$_default_llm_url")
             _LLM_API_KEY=$(ask "API key (leave blank if not needed)" "")
             if [ -n "$_LLM_API_KEY" ]; then
                 info "  API key configured."
@@ -1204,7 +1322,7 @@ configure_llm_provider() {
                     if [ -z "$_args" ]; then _args="$_mid"; else _args="$_args|$_mid"; fi
                     # Prefer Gemma-4 as default selection
                     case "$_mid" in
-                        *gemma*4*|*gemma-4*|*Gemma-4*|*Gemma4*) _first_idx=$_i ;;
+                        *[Gg]emma*4*) _first_idx=$_i ;;
                     esac
                 done <<EOF
 $_model_ids
@@ -1221,7 +1339,7 @@ EOF
                 warn "  Could not auto-discover models from $_LLM_URL/v1/models"
                 warn "  ⚠ Gemma-4 models are recommended for seneschal (≥50 tok/s)."
                 warn "  Recommended: mlx-community/gemma-4-26b-a4b-it-4bit"
-                _LLM_MODEL=$(ask "LLM model name" "mlx-community/gemma-4-26b-a4b-it-4bit")
+                _LLM_MODEL=$(ask "LLM model name" "$_default_llm_model")
             fi
 
             if [ "${_PRESET:-}" = "byo-endpoint" ]; then
@@ -1324,7 +1442,7 @@ _parse_say_voices() {
             esac
         done
         if [ -n "$_locale" ]; then
-            _name="${_line%%$_locale*}"
+            _name="${_line%%"$_locale"*}"
             _name=$(printf "%s" "$_name" | sed 's/[[:space:]]*$//')
             if [ -n "$_name" ]; then
                 if [ -z "$_out" ]; then
@@ -1414,7 +1532,7 @@ _voice_locale() {
             esac
         done
         if [ -n "$_locale" ]; then
-            _vname="${_line%%$_locale*}"
+            _vname="${_line%%"$_locale"*}"
             _vname=$(printf "%s" "$_vname" | sed 's/[[:space:]]*$//')
             if [ "$_vname" = "$_name" ]; then
                 printf "%s" "$_locale"
@@ -1554,6 +1672,7 @@ install_phonon_models() {
 '
     for _row in $PHONON_ES_VOICES; do
         IFS='|'
+        # shellcheck disable=SC2086
         set -- $_row
         _voice_id="$1"; _voice_sha="$2"
         IFS='
@@ -1736,13 +1855,13 @@ _AGENT_COUNT=0
 # Args: name mode [cli_command] [acp_command] [warmup] [when_to_use] [prompt]
 _add_agent() {
     _idx=$_AGENT_COUNT
-    _AGENT_NAMES[$_idx]="$1"
-    _AGENT_MODES[$_idx]="$2"
-    _AGENT_COMMANDS[$_idx]="${3:-}"
-    _AGENT_ACP_CMDS[$_idx]="${4:-}"
-    _AGENT_WARMUPS[$_idx]="${5:-}"
-    _AGENT_WHEN[$_idx]="${6:-}"
-    _AGENT_PROMPT[$_idx]="${7:-}"
+    _AGENT_NAMES[_idx]="$1"
+    _AGENT_MODES[_idx]="$2"
+    _AGENT_COMMANDS[_idx]="${3:-}"
+    _AGENT_ACP_CMDS[_idx]="${4:-}"
+    _AGENT_WARMUPS[_idx]="${5:-}"
+    _AGENT_WHEN[_idx]="${6:-}"
+    _AGENT_PROMPT[_idx]="${7:-}"
     _AGENT_COUNT=$((_AGENT_COUNT + 1))
 }
 
@@ -1763,13 +1882,17 @@ _configure_hermes() {
         if [ "$_install_hermes" = "y" ]; then
             info "  Installing Hermes..."
             if command -v pip3 >/dev/null 2>&1; then
-                pip3 install 'hermes-agent[acp]' 2>/dev/null && \
-                    info "  Hermes installed successfully." || \
+                if pip3 install 'hermes-agent[acp]' 2>/dev/null; then
+                    info "  Hermes installed successfully."
+                else
                     warn "  Hermes installation failed. Install manually:"
+                fi
             elif command -v pip >/dev/null 2>&1; then
-                pip install 'hermes-agent[acp]' 2>/dev/null && \
-                    info "  Hermes installed successfully." || \
+                if pip install 'hermes-agent[acp]' 2>/dev/null; then
+                    info "  Hermes installed successfully."
+                else
                     warn "  Hermes installation failed. Install manually:"
+                fi
             else
                 warn "  Python pip not found. Install Hermes manually:"
             fi
@@ -2083,9 +2206,9 @@ llm_command = \"${_LLM_MLX_COMMAND:-mlx_lm.server} --model mlx-community/gemma-4
     _system_prompt=$(build_neutral_prompt "$_LANGUAGE" "${_USER_NAME:-}")
 
     # TTS config block based on the selected backend.
-    if [ "$OS" = "Darwin" ] && [ -n "${SELECTED_VOICE:-}" ]; then
+    if [ "${_TTS_CHOICE:-avspeech}" = "avspeech" ]; then
         _tts_config="tts_provider = \"avspeech\"
-avspeech_voice = \"${SELECTED_VOICE}\""
+avspeech_voice = \"${SELECTED_VOICE:-$DEFAULT_TTS_VOICE}\""
     elif [ "${_TTS_CHOICE:-phonon}" = "openai" ]; then
         _tts_config="tts_provider = \"openai\"
 openai_tts_url = \"${OPENAI_TTS_URL:-http://127.0.0.1:8025}\"
@@ -2115,14 +2238,21 @@ kokoro_voices = \"${SENESCHAL_MODELS_DIR}/voices-v1.0.bin\""
         printf '  Enter one or more names, comma-separated (or press Enter for "seneschal"): '
         read -r _WAKE_WORD || _WAKE_WORD=""
         # Strip quotes and backslashes to avoid breaking TOML
-        _WAKE_WORD=$(echo "$_WAKE_WORD" | tr -d '"\\')
+        # shellcheck disable=SC1003
+        _WAKE_WORD=$(printf "%s" "$_WAKE_WORD" | tr -d '"' | tr -d '\\')
         _WAKE_WORD="${_WAKE_WORD:-seneschal}"
     fi
     info "  Bot name set to: $_WAKE_WORD"
 
-    # STT provider chosen in configure_stt_provider() (issue #223: parakeet
-    # default; STT_PROVIDER env or the interactive picker override it).
-    _STT_PROVIDER="${_STT_CHOICE:-parakeet}"
+    # STT provider chosen in configure_stt_provider(); default to whisper on
+    # Linux, and never write a provider that is not compiled into the binary.
+    _STT_PROVIDER="${_STT_CHOICE:-whisper}"
+    if ! _provider_in_list "$_STT_PROVIDER" "$_COMPILED_STT_PROVIDERS"; then
+        error "Refusing to write STT provider '$_STT_PROVIDER' that is not compiled into this binary (compiled: $_COMPILED_STT_PROVIDERS)."
+    fi
+    if ! _provider_in_list "${_TTS_CHOICE:-avspeech}" "$_COMPILED_TTS_PROVIDERS"; then
+        error "Refusing to write TTS provider '${_TTS_CHOICE:-avspeech}' that is not compiled into this binary (compiled: $_COMPILED_TTS_PROVIDERS)."
+    fi
     # Ensure WHISPER_MODEL_FILE is set (the whisper_model line is always
     # written; only the selected provider's model is downloaded).
     WHISPER_MODEL_FILE="${WHISPER_MODEL_FILE:-ggml-large-v3-turbo.bin}"
@@ -2249,11 +2379,6 @@ CONFIGEOF
 install_launcher() {
     step "Installing launcher script"
     _launcher="$BIN_DIR/seneschal"
-    if [ "$OS" = "Darwin" ]; then
-        _default_tts="avspeech"
-    else
-        _default_tts="phonon"
-    fi
     cat > "$_launcher" << LAUNCHEOF
 #!/bin/sh
 # seneschal launcher — generated by install.sh
@@ -2268,7 +2393,7 @@ export SENESCHAL_CONFIG_FILE="\$SENESCHAL_HOME/seneschal.pro.toml"
 # defined in the configuration file. Do not hard-code defaults here.
 
 cd "\$SENESCHAL_HOME" || exit 1
-exec "\$SENESCHAL_HOME/bin/seneschal" "\$@" 2>/dev/null
+exec "\$SENESCHAL_HOME/bin/seneschal" "\$@"
 LAUNCHEOF
     chmod +x "$_launcher"
     info "  Launcher installed: $_launcher"
@@ -2405,9 +2530,11 @@ main() {
     prompt_calendar_reminders
     setup_directories
     configure_preset
+    configure_stt_provider
     configure_tts_provider
     install_binary
-    configure_stt_provider
+    _detect_compiled_providers
+    _verify_selected_providers
     if [ "$_STT_CHOICE" = "whisper" ]; then
         install_whisper_model
     elif [ "$_STT_CHOICE" = "parakeet" ]; then
@@ -2430,17 +2557,19 @@ main() {
     configure_external_agents
 
     # Voice selection happens AFTER models are installed because the
-    # Kokoro enumerator invokes the binary.
-    if [ "$OS" = "Darwin" ]; then
-        select_voice_macos
-    elif [ "${_TTS_CHOICE:-phonon}" = "openai" ]; then
+    # Kokoro/Phonon enumerators invoke the binary.
+    if [ "${_TTS_CHOICE:-avspeech}" = "openai" ]; then
         info "  Skipping local TTS model download (NeMo/OpenAI-compatible TTS)."
-    elif [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
+    elif [ "${_TTS_CHOICE:-avspeech}" = "phonon" ]; then
         install_phonon_models
         select_voice_phonon
-    else
+    elif [ "${_TTS_CHOICE:-avspeech}" = "kokoro" ]; then
         install_kokoro_models
         select_voice_kokoro
+    elif [ "$OS" = "Darwin" ]; then
+        select_voice_macos
+    else
+        error "Unsupported TTS provider '${_TTS_CHOICE:-}' for this platform."
     fi
 
     verify_local_assets
