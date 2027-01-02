@@ -98,6 +98,7 @@ use seneschal_memory::{SDreamConfig, SDreamDaemon};
 use seneschal_plugins::{
     OriginalConfigSnapshot, PluginManager, SpawnedMcpServers, build_plugin_prompt_section,
 };
+use seneschal_scheduler::{ChannelNotifier, Scheduler, SchedulerConfig, SystemClock};
 use seneschal_settings::{ManagementService, SettingsService};
 use seneschal_tools_core::CurrentTimeTool;
 use worker_context::ConciergeContextProvider;
@@ -639,6 +640,10 @@ async fn async_main() -> Result<()> {
         ensure_port_available(port, "WebSocket")?;
     }
 
+    // ── Database ──────────────────────────────────────────────────────────────
+    // Created before the tools so the scheduler tools can share the same pool.
+    let db = Database::new(&config.db_path).await?;
+
     // Ephemeral Presentation Board store (issue #47). Created only when the
     // dedicated port is enabled; the worker publishes into it and the Control
     // adapter serves it without mounting any mutating Control routes.
@@ -666,6 +671,19 @@ async fn async_main() -> Result<()> {
     let (proactive_tx, proactive_rx) = mpsc::channel::<ProactiveEvent>(32);
     // Cancels the long-lived Buzz subscription on graceful shutdown.
     let buzz_shutdown = tokio_util::sync::CancellationToken::new();
+    // Cancels the durable scheduler loop on graceful shutdown.
+    let scheduler_shutdown = tokio_util::sync::CancellationToken::new();
+    // Durable timers/reminders/alarms (issue #58). Shared by the loop and the
+    // voice/concierge tools; delivery goes through ProactiveEvent so the
+    // pipeline speaks it and publishes a Control/TUI SystemNotification.
+    let scheduler: Option<Arc<Scheduler>> = config.scheduler_enabled.then(|| {
+        Arc::new(Scheduler::new(
+            db.clone(),
+            Arc::new(SystemClock),
+            Arc::new(ChannelNotifier::new(proactive_tx.clone())),
+            SchedulerConfig::from_config(&config),
+        ))
+    });
     // Per-session flag: ensures L1Saturated is emitted at most once.
     let l1_saturation_notified: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
@@ -688,6 +706,14 @@ async fn async_main() -> Result<()> {
         wake_word: config.wake_word.clone(),
     }));
     tool_registry.register(CurrentTimeTool);
+    if let Some(scheduler) = &scheduler {
+        seneschal_scheduler::register_tools(&mut tool_registry, Arc::clone(scheduler));
+        info!(
+            target: "scheduler",
+            timezone = scheduler.timezone(),
+            "Scheduled jobs tools enabled (set_timer, set_reminder, set_alarm, list/snooze/cancel, quick_notes)"
+        );
+    }
     // Permission decision tool (issue #167). Lets the frontend LLM resolve a
     // pending backend-agent `session/request_permission` request by its
     // `authorization_id` (mirrors qwen-audio-agent's `respondAgentPermission`).
@@ -866,6 +892,13 @@ async fn async_main() -> Result<()> {
         let mut worker_registry = ToolRegistry::new();
         worker_registry.register(seneschal_tools_core::ReadFileTool);
         worker_registry.register(seneschal_tools_core::ListDirTool);
+        if let Some(scheduler) = &scheduler {
+            seneschal_scheduler::register_tools(&mut worker_registry, Arc::clone(scheduler));
+            info!(
+                target: "deep_worker",
+                "scheduled jobs tools enabled in the concierge pool"
+            );
+        }
         info!(
             target: "deep_worker",
             "native fs tools (read_file/list_dir) enabled in the concierge pool"
@@ -1459,8 +1492,7 @@ async fn async_main() -> Result<()> {
         seneschal_extras::self_help::HELP_TOPICS.len()
     );
 
-    // ── Database ──────────────────────────────────────────────────────────────
-    let db = Database::new(&config.db_path).await?;
+    // ── Database session / context ────────────────────────────────────────────
     let is_first_launch = match db.is_first_launch().await {
         Ok(v) => v,
         Err(e) => {
@@ -1992,6 +2024,22 @@ async fn async_main() -> Result<()> {
     // audio loop drains capture chunks without feeding VAD/STT/EOT.
     let input_muted = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
+
+    if let Some(scheduler) = &scheduler {
+        let loop_scheduler = Arc::clone(scheduler);
+        let loop_shutdown = scheduler_shutdown.clone();
+        let poll = std::time::Duration::from_millis(config.scheduler_poll_ms);
+        tokio::spawn(async move {
+            loop_scheduler.run(loop_shutdown, poll).await;
+        });
+        info!(
+            target: "scheduler",
+            poll_ms = config.scheduler_poll_ms,
+            timezone = %config.scheduler_timezone,
+            quiet_hours = %config.scheduler_quiet_hours,
+            "Durable scheduler loop started"
+        );
+    }
 
     // Control applies TTS/volume directly and asks the audio loop to reload
     // language/wake-word/prompt; `hot_settings` is constructed with the tools.
@@ -3430,6 +3478,29 @@ async fn async_main() -> Result<()> {
                                         debug!(target: "pipeline", "AgentMilestone skipped (pipeline busy): {milestone}");
                                     }
                                 }
+                                ProactiveEvent::ScheduledJob { job_id: _, kind, text } => {
+                                    let kind_label = match (config.language.as_str(), kind.as_str()) {
+                                        ("es", "timer") => "temporizador",
+                                        ("es", "reminder") => "recordatorio",
+                                        ("es", "alarm") => "alarma",
+                                        ("es", "task") => "tarea",
+                                        ("en", "timer") => "timer",
+                                        ("en", "reminder") => "reminder",
+                                        ("en", "alarm") => "alarm",
+                                        ("en", "task") => "task",
+                                        (_, other) => other,
+                                    };
+                                    let notification = seneschal_common::i18n::get_notification(
+                                        "scheduled_job",
+                                        &config.language,
+                                    )
+                                    .replace("{kind}", kind_label)
+                                    .replace("{text}", &text);
+                                    transcript_tx
+                                        .send(PipelineFrame::SystemNotification { text: notification })
+                                        .await
+                                        .ok();
+                                }
                                 ProactiveEvent::McpNotification { server_name, method, params } => {
                                     info!(
                                         target: "mcp",
@@ -4050,6 +4121,7 @@ async fn async_main() -> Result<()> {
                 events.barge_in_tx.send(0).ok();
                 play_cancel.store(true, Ordering::SeqCst);
                 buzz_shutdown.cancel();
+                scheduler_shutdown.cancel();
                 shutdown.store(true, Ordering::SeqCst);
             }
             _ = tui_shutdown_rx.changed() => {
@@ -4057,6 +4129,7 @@ async fn async_main() -> Result<()> {
                 events.barge_in_tx.send(0).ok();
                 play_cancel.store(true, Ordering::SeqCst);
                 buzz_shutdown.cancel();
+                scheduler_shutdown.cancel();
                 shutdown.store(true, Ordering::SeqCst);
             }
         }
@@ -4327,6 +4400,10 @@ fn build_runtime_capabilities(
         clause_streaming_tts: true,
         backchannels_enabled: false,
         voice_capture_enabled: voice_capture::is_enabled(),
+        scheduler_enabled: config.scheduler_enabled,
+        scheduler_timezone: config.scheduler_timezone.clone(),
+        scheduler_quiet_hours: config.scheduler_quiet_hours.clone(),
+        scheduler_poll_ms: config.scheduler_poll_ms,
         device_controls,
         deep_worker: config.deep_worker_enabled.then(|| ProviderSnapshot {
             provider: "deep_worker".to_string(),

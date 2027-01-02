@@ -42,7 +42,7 @@ pub struct SearchResult {
 /// SQLite database for persistent chat history.
 #[derive(Clone)]
 pub struct Database {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 impl Database {
@@ -61,6 +61,22 @@ impl Database {
             .await
             .context("Failed to connect to database")?;
 
+        let db = Self { pool };
+        db.run_migrations().await?;
+        Ok(db)
+    }
+
+    /// In-memory database used by deterministic scheduler tests. Single
+    /// connection so the schema and data stay alive for the pool lifetime.
+    pub async fn new_in_memory() -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(":memory:")
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .context("Failed to connect to in-memory database")?;
         let db = Self { pool };
         db.run_migrations().await?;
         Ok(db)
@@ -216,6 +232,51 @@ impl Database {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_buzz_inbound_relay_created
                 ON buzz_inbound_events(relay_url, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Durable scheduled jobs (issue #58): timers, reminders, alarms and tasks.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                id                TEXT PRIMARY KEY,
+                kind              TEXT NOT NULL,
+                payload           TEXT NOT NULL DEFAULT '{}',
+                due_at            INTEGER NOT NULL,
+                timezone          TEXT NOT NULL DEFAULT 'UTC',
+                recurrence        TEXT NOT NULL DEFAULT '{\"type\":\"once\"}',
+                status            TEXT NOT NULL DEFAULT 'pending',
+                idempotency_key   TEXT UNIQUE,
+                last_fired_at     INTEGER,
+                delivery_count    INTEGER NOT NULL DEFAULT 0,
+                created_at        INTEGER NOT NULL,
+                updated_at        INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+                ON scheduled_jobs(status, due_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS quick_notes (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                content    TEXT NOT NULL,
+                done       INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_quick_notes_done ON quick_notes(done, created_at)",
         )
         .execute(&self.pool)
         .await?;

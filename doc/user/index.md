@@ -25,6 +25,7 @@ instalación, debe decirlo en vez de inventarlo.
 - `settings`: configuración, precedencia, aplicación en caliente y reinicio.
 - `memory-and-personalization`: perfil, reglas, recuerdos y consolidación.
 - `tools-and-specialists`: herramientas de voz, concierge y especialistas.
+- `scheduling`: temporizadores, recordatorios, alarmas, recurrencia, DND y notas rápidas.
 - `presentation-board`: tablero web de resultados del conserje, acceso y seguridad.
 - `skills`: skills nativas, formato, uso y aprobación de cambios.
 - `integrations`: MCP, plugins y agentes externos.

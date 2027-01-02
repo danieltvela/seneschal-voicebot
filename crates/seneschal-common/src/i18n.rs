@@ -62,6 +62,13 @@ pub fn get_notification(key: &str, lang: &str) -> &'static str {
             "[System: you've finished reorganizing your memory. It's {now}. Tell the user you're available again.]"
         }
 
+        ("scheduled_job", "es") => {
+            "[Sistema: ha vencido un trabajo programado ({kind}).]\n {text}\n Avísalo al usuario de forma natural y muy breve."
+        }
+        ("scheduled_job", "en") => {
+            "[System: a scheduled job ({kind}) is due.]\n {text}\n Tell the user naturally and very briefly."
+        }
+
         ("l1_saturated", "es") => {
             "[Sistema: el bloque de memoria ocupa {total_chars} caracteres y supera el presupuesto configurado ({threshold} caracteres). ¿Quieres que lo compacte?]"
         }

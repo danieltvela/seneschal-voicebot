@@ -60,6 +60,21 @@ restart-only, excluded from Settings/management and capability output).
 - See [`design/47-presentation-board.md`](design/47-presentation-board.md) for
   the HTTP surface, security model and content contract.
 
+## Durable scheduler (issue #58)
+
+`seneschal.pro.toml` / `seneschal.dev.toml` carry four restart-tier,
+non-secret scheduler fields overridden by environment variables:
+
+- `scheduler_enabled` (`SCHEDULER_ENABLED`, default `true`)
+- `scheduler_poll_ms` (`SCHEDULER_POLL_MS`, default `500`, validated 50–60000)
+- `scheduler_timezone` (`SCHEDULER_TIMEZONE`, default `UTC`, validated IANA)
+- `scheduler_quiet_hours` (`SCHEDULER_QUIET_HOURS`, default empty; `HH:MM-HH:MM`)
+
+They are validated by `Config::validate_scheduler_config()` at startup and are
+not part of the mutable Settings allow-list yet; change them in the active TOML
+or environment and restart. See [`design/58-durable-scheduler.md`](design/58-durable-scheduler.md)
+and [`user/scheduling.md`](user/scheduling.md).
+
 ## Migration from single-seneschal.toml
 
 If you have an existing `data/seneschal.db`, manually move it to `data/pro/seneschal.db`:

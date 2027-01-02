@@ -42,6 +42,12 @@ pub enum ProactiveEvent {
         method: String,
         params: serde_json::Value,
     },
+    /// A durable scheduled job fired (timer, reminder or alarm).
+    ScheduledJob {
+        job_id: String,
+        kind: String,
+        text: String,
+    },
 }
 
 impl std::fmt::Debug for ProactiveEvent {
@@ -82,6 +88,9 @@ impl std::fmt::Debug for ProactiveEvent {
                 method,
                 ..
             } => write!(f, "McpNotification(server={server_name}, method={method})"),
+            Self::ScheduledJob { job_id, kind, text } => {
+                write!(f, "ScheduledJob({job_id}, {kind}, {text:?})")
+            }
         }
     }
 }

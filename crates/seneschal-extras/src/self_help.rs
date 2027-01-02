@@ -103,6 +103,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         "tools-and-specialists.md"
     ),
     topic!(
+        "scheduling",
+        "Temporizadores, recordatorios y notas",
+        "Temporizadores, recordatorios, alarmas, recurrencia, DND/horas de silencio, reinicios y notas rápidas durables.",
+        "temporizador timer recordatorio reminder alarma alarm recurrencia diario weekly semana horario silencio dnd no molestar nota nota rapida tarea quick note task programado scheduler",
+        "scheduling.md"
+    ),
+    topic!(
         "presentation-board",
         "Tablero de presentación",
         "Visor web en directo de resultados del conserje, contenido enriquecido, acceso por token y seguridad.",
@@ -218,6 +225,11 @@ pub struct RuntimeCapabilities {
     pub backchannels_enabled: bool,
     /// Local diagnostic audio/event capture is enabled by `VOICE_CAPTURE_DIR`.
     pub voice_capture_enabled: bool,
+    /// Effective durable scheduler availability (issue #58).
+    pub scheduler_enabled: bool,
+    pub scheduler_timezone: String,
+    pub scheduler_quiet_hours: String,
+    pub scheduler_poll_ms: u64,
     /// Effective runtime state of standard device-control buttons (evdev).
     pub device_controls: DeviceControlsSnapshot,
     pub deep_worker: Option<ProviderSnapshot>,
@@ -519,6 +531,17 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
     output.push_str(&format!(
         "Captura local de diagnóstico: {} (mic.wav + agent.wav + events.jsonl; solo local)\n",
         enabled_label(capabilities.voice_capture_enabled),
+    ));
+    output.push_str(&format!(
+        "Planificador durable: {}; zona={}; silencio={}; polling={}ms\n",
+        enabled_label(capabilities.scheduler_enabled),
+        empty_as_dash(&capabilities.scheduler_timezone),
+        if capabilities.scheduler_quiet_hours.trim().is_empty() {
+            "desactivado"
+        } else {
+            capabilities.scheduler_quiet_hours.as_str()
+        },
+        capabilities.scheduler_poll_ms,
     ));
     output.push_str(&format!(
         "Controles de dispositivo (evdev): {}; monitor={}; bindings={}; dispositivos={}\n",
@@ -823,6 +846,10 @@ mod tests {
             clause_streaming_tts: true,
             backchannels_enabled: false,
             voice_capture_enabled: false,
+            scheduler_enabled: true,
+            scheduler_timezone: "UTC".into(),
+            scheduler_quiet_hours: "22:00-07:00".into(),
+            scheduler_poll_ms: 500,
             device_controls: DeviceControlsSnapshot {
                 enabled: true,
                 monitor_active: true,

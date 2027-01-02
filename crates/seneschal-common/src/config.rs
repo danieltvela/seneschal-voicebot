@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use tracing::{info, warn};
 
 use crate::context_files::SYSTEM_PROMPT_FILE;
@@ -841,6 +842,27 @@ pub struct Config {
     /// Default: true. (APPLE_EVENTS_ENABLED)
     pub apple_events_enabled: bool,
 
+    // ── Durable scheduler (issue #58) ───────────────────────────────────────
+    /// Enable the SQLite-backed scheduled jobs loop and voice tools
+    /// (SCHEDULER_ENABLED, default true). Restart-tier, non-secret.
+    #[serde(default = "default_scheduler_enabled")]
+    pub scheduler_enabled: bool,
+    /// Poll interval for the scheduler loop in milliseconds
+    /// (SCHEDULER_POLL_MS, default 500, clamped 50..=60000). Restart-tier,
+    /// non-secret.
+    #[serde(default = "default_scheduler_poll_ms")]
+    pub scheduler_poll_ms: u64,
+    /// Default IANA timezone for new jobs and quiet hours
+    /// (SCHEDULER_TIMEZONE, default "UTC"). Restart-tier, non-secret.
+    #[serde(default = "default_scheduler_timezone")]
+    pub scheduler_timezone: String,
+    /// Optional quiet hours/DND window as `HH:MM-HH:MM` in
+    /// `scheduler_timezone` (SCHEDULER_QUIET_HOURS, default empty = off).
+    /// Reminders/tasks are deferred to the window end; timers/alarms still
+    /// fire. Restart-tier, non-secret.
+    #[serde(default)]
+    pub scheduler_quiet_hours: String,
+
     // ── Plugins ───────────────────────────────────────────────────────────────
     /// Paths to plugin directories or files (SENECHAL_PLUGINS, comma-separated).
     pub plugins: Vec<PathBuf>,
@@ -867,6 +889,18 @@ where
 
 fn default_speaker_enabled() -> bool {
     true
+}
+
+fn default_scheduler_enabled() -> bool {
+    true
+}
+
+fn default_scheduler_poll_ms() -> u64 {
+    500
+}
+
+fn default_scheduler_timezone() -> String {
+    "UTC".to_string()
 }
 
 fn default_presentation_host() -> String {
@@ -2142,6 +2176,20 @@ impl Config {
             self.apple_events_enabled = v == "1" || v.to_lowercase() == "true";
         }
 
+        // Durable scheduler (issue #58)
+        if let Ok(v) = env::var("SCHEDULER_ENABLED") {
+            self.scheduler_enabled = v == "1" || v.to_lowercase() == "true";
+        }
+        if let Ok(v) = env::var("SCHEDULER_POLL_MS") {
+            self.scheduler_poll_ms = v.parse().context("Invalid SCHEDULER_POLL_MS")?;
+        }
+        if let Ok(v) = env::var("SCHEDULER_TIMEZONE") {
+            self.scheduler_timezone = v;
+        }
+        if let Ok(v) = env::var("SCHEDULER_QUIET_HOURS") {
+            self.scheduler_quiet_hours = v;
+        }
+
         // Plugins
         if let Ok(v) = env::var("SENECHAL_PLUGINS") {
             self.plugins = v
@@ -2323,7 +2371,50 @@ impl Config {
             }
         }
 
+        self.validate_scheduler_config()?;
         self.validate_buzz_config()?;
+        Ok(())
+    }
+
+    /// Validate the scheduler block. Called by `validate()` and at startup so a
+    /// bad timezone/window fails fast with an actionable message.
+    pub fn validate_scheduler_config(&self) -> Result<()> {
+        if !(50..=60_000).contains(&self.scheduler_poll_ms) {
+            anyhow::bail!("SCHEDULER_POLL_MS must be between 50 and 60000");
+        }
+        if chrono_tz::Tz::from_str(self.scheduler_timezone.trim()).is_err() {
+            anyhow::bail!(
+                "Invalid SCHEDULER_TIMEZONE '{}': expected an IANA timezone such as UTC or Europe/Madrid",
+                self.scheduler_timezone
+            );
+        }
+        let quiet = self.scheduler_quiet_hours.trim();
+        if !quiet.is_empty() {
+            let Some((start, end)) = quiet.split_once('-') else {
+                anyhow::bail!(
+                    "Invalid SCHEDULER_QUIET_HOURS '{}': expected HH:MM-HH:MM",
+                    self.scheduler_quiet_hours
+                );
+            };
+            for part in [start, end] {
+                let Some((hour, minute)) = part.trim().split_once(':') else {
+                    anyhow::bail!(
+                        "Invalid SCHEDULER_QUIET_HOURS '{}': expected HH:MM-HH:MM",
+                        self.scheduler_quiet_hours
+                    );
+                };
+                let hour: u32 = hour.parse().context("Invalid SCHEDULER_QUIET_HOURS hour")?;
+                let minute: u32 = minute
+                    .parse()
+                    .context("Invalid SCHEDULER_QUIET_HOURS minute")?;
+                if hour > 23 || minute > 59 {
+                    anyhow::bail!(
+                        "Invalid SCHEDULER_QUIET_HOURS '{}': hour must be 0-23 and minute 0-59",
+                        self.scheduler_quiet_hours
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

@@ -7,6 +7,10 @@ Seneschal separa dos superficies para mantener la voz rápida.
 El modelo de voz solo ve herramientas ligeras y de respuesta rápida:
 
 - `current_time`: hora y fecha actuales.
+- `set_timer`, `set_reminder`, `set_alarm`, `list_scheduled_jobs`,
+  `snooze_job`, `cancel_job` y `quick_notes`: planificador durable de
+  temporizadores, recordatorios, alarmas y notas rápidas (consulta la guía
+  `scheduling`).
 - `set_conversation_mode` y `get_conversation_mode`: modos de escucha.
 - `respond_agent_permission`: responder a permisos de agentes externos.
 - `quick_search`: búsqueda rápida cuando hay proveedor configurado.
@@ -25,6 +29,9 @@ con su propio endpoint y su propio pool de herramientas de solo lectura:
 - `quick_search`
 - `read_file` y `list_dir`
 - `apple_events` si está habilitado
+- las herramientas del planificador durable (`set_timer`, `set_reminder`,
+  `set_alarm`, `list_scheduled_jobs`, `snooze_job`, `cancel_job`,
+  `quick_notes`)
 - `recover_historical_context`
 - `seneschal_help`
 - `run_agent`, cuando hay especialistas registrados

@@ -189,6 +189,10 @@ non-blocking so disk I/O never stalls the microphone or playback callbacks.
 | `PRESENTATION_HOST` | `127.0.0.1` | Presentation Board bind address. Use `0.0.0.0` only on a trusted LAN or behind a private tunnel. |
 | `PRESENTATION_ACCESS_TOKEN` | — (required when port set) | Secret login token for the Presentation Board; at least 32 characters. Never exposed in Settings, logs or `seneschal_help`. Rotate by changing the env/TOML and restarting. |
 | `SENESCHAL_DEFER_STARTUP_GREETING` | `false` | Desktop onboarding only (#36): suppress the startup and device-connected greeting until the final restart. Normal TUI/headless runs are unaffected. |
+| `SCHEDULER_ENABLED` | `true` | Enable the durable SQLite scheduler loop and voice tools (issue #58). Restart-tier, non-secret. |
+| `SCHEDULER_POLL_MS` | `500` | Scheduler poll interval in milliseconds (50–60000). Restart-tier, non-secret. |
+| `SCHEDULER_TIMEZONE` | `UTC` | Default IANA timezone for new scheduled jobs and quiet hours. Restart-tier, non-secret. |
+| `SCHEDULER_QUIET_HOURS` | _(empty)_ | Optional DND window `HH:MM-HH:MM` in `SCHEDULER_TIMEZONE`; reminders/tasks defer to the window end, timers/alarms still fire. Restart-tier, non-secret. |
 | `S_DREAM_INTERVAL_SECS` | `3600` | Seconds between consolidation cycles (0 = disabled) |
 | `S_DREAM_ON_IDLE` | `1` | Trigger consolidation when user is idle (1 = true) |
 | `S_DREAM_IDLE_THRESHOLD_SECS` | `600` | Idle seconds before consolidation triggers |

@@ -342,6 +342,15 @@ eyes_interval_secs = 0
 # ── Apple Calendar & Reminders ─────────────────────────────────────────────────
 apple_events_enabled = true
 
+# ── Durable scheduler (issue #58) ──────────────────────────────────────────────
+# SQLite-backed timers, reminders, alarms and quick notes. Restart-tier,
+# non-secret; overridden by SCHEDULER_ENABLED / SCHEDULER_POLL_MS /
+# SCHEDULER_TIMEZONE / SCHEDULER_QUIET_HOURS.
+scheduler_enabled = true
+scheduler_poll_ms = 500
+scheduler_timezone = "UTC"
+scheduler_quiet_hours = ""
+
 # ── Shell tool ────────────────────────────────────────────────────────────────
 shell_enabled = false
 shell_timeout_secs = 30
