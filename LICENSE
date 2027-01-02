@@ -1,0 +1,50 @@
+# Seneschal License (O'Saasy-inspired) v1.0
+
+Copyright (c) 2024-2027 Dani Vela and Seneschal Contributors.
+
+This license is inspired by the O'Saasy License (https://osaasy.dev/), adapted
+for Seneschal so that personal use is free while any commercial use requires a
+separate negotiated commercial license.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish, distribute, and sublicense the Software for
+personal, educational, research, and other non-commercial purposes, subject to
+the following conditions:
+
+1. The above copyright notice, this permission notice, and the notice in
+   `COMMERCIAL-LICENSE.md` must be included in all copies or substantial
+   portions of the Software.
+
+2. **Commercial use is not granted by this license.** "Commercial Use" means
+   any use of the Software by or for a business, organization, or individual
+   for commercial advantage or monetary compensation, including without
+   limitation: using the Software in a paid product or paid service; selling
+   the Software or services powered by it; charging for access to it; offering
+   it to third parties as a hosted, managed, or Software-as-a-Service (SaaS)
+   product or cloud service; incorporating it into a monetized product; or
+   using it in production for commercial internal operations. Any Commercial
+   Use requires a separate written commercial license negotiated with the
+   copyright holder. Contact the maintainer through the project repository or
+   the process described in `COMMERCIAL-LICENSE.md`.
+
+3. You may not use the Software to train, fine-tune, distill, or create
+   derivative machine-learning models intended to compete with the Licensor's
+   Software or services without prior written permission from the copyright
+   holder.
+
+4. This license grants no rights to the Seneschal name, wordmark, or logos as
+   trademarks. You may not use them to endorse or promote derivative products
+   without written permission, except for truthful attribution and notices
+   required by this license.
+
+5. Any modified or derivative version must retain this license and clearly
+   identify the changes. The original copyright notice must not be removed.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

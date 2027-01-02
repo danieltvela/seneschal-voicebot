@@ -3,6 +3,7 @@ name = "seneschal-models"
 version = "0.1.0"
 edition = "2024"
 description = "Central model registry, downloader and NeMo service status for the desktop model manager (issue #35)"
+license = "LicenseRef-Seneschal-1.0"
 
 [dependencies]
 anyhow = "1"

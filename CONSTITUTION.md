@@ -17,7 +17,7 @@ sovereign** the assistant serves.
 - Refer to the project only as **Seneschal** (the legacy repository slug is
   `seneschal-voicebot`). It is an independent
   project, not affiliated with or endorsed by any third-party franchise; see
-  `LICENSE-SENESCHAL.md` for legal notices.
+  `LICENSE` for legal notices.
 - The binary is `seneschal`. The repository is `seneschal-voicebot`. The config
   prefix in env vars is `SENESCHAL_`.
 

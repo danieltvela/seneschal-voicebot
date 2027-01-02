@@ -2,13 +2,13 @@
 
 <div align="center">
 
-**An open-source voice-first AI butler built in Rust for macOS.**
+**A source-available voice-first AI butler built in Rust for macOS.**
 
-> Seneschal is an independent open-source project. See [LICENSE-SENESCHAL.md](LICENSE-SENESCHAL.md) for license details.
+> Seneschal is an independent source-available project. Free for personal use; commercial use requires a negotiated license. See [LICENSE](LICENSE) and [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
 
 Real-time voice interaction with natural conversation flow, proactive assistance, and computer automation.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Seneschal O'Saasy-inspired](https://img.shields.io/badge/License-Seneschal%20O%27Saasy--inspired-lightgrey.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-macOS-red.svg)](https://www.apple.com/macos)
 
@@ -831,11 +831,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 ## License
 
-This project is released under the **MIT License** with **commercialization restrictions**.
+This project is released under the **Seneschal O'Saasy-inspired License**: free for personal/non-commercial use; commercial use requires a separate negotiated license.
 
-Seneschal is an independent open-source project.
+Seneschal is an independent source-available project.
 
-See [LICENSE-SENESCHAL.md](LICENSE-SENESCHAL.md) for full legal details and license terms.
+See [LICENSE](LICENSE) for full legal details and license terms.
 
 ---
 

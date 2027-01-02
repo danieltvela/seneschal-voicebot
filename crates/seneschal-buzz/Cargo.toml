@@ -2,7 +2,7 @@
 name = "seneschal-buzz"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "LicenseRef-Seneschal-1.0"
 description = "Buzz (Nostr NIP-29/NIP-42) bridge for Seneschal"
 
 [dependencies]

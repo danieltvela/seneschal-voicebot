@@ -4,6 +4,7 @@ version = "0.1.0-alpha.10"
 description = "Tauri shell for the Seneschal daemon"
 edition = "2024"
 repository = "https://github.com/danieltvela/seneschal-voicebot"
+license = "LicenseRef-Seneschal-1.0"
 
 [lib]
 name = "seneschal_desktop_lib"

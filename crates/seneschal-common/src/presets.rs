@@ -95,7 +95,7 @@ pub fn available_presets(platform: &str, stt: &[&str], tts: &[&str]) -> Vec<Pres
     }
     if platform != "macos" {
         if let Some(stt_provider) = pick(&["parakeet", "whisper", "nemotron"], stt)
-            && let Some(tts_provider) = pick(&["phonon", "kokoro", "openai", "avspeech"], tts)
+            && let Some(tts_provider) = pick(&["kokoro", "openai", "phonon", "avspeech"], tts)
         {
             choices.push(choice(
                 OnboardingPreset::LinuxLocal,
@@ -116,9 +116,9 @@ pub fn available_presets(platform: &str, stt: &[&str], tts: &[&str]) -> Vec<Pres
         pick(&["parakeet", "whisper", "nemotron", "openai"], stt)
     };
     let byo_tts = if platform == "macos" {
-        pick(&["avspeech", "kokoro", "phonon", "openai"], tts)
+        pick(&["avspeech", "kokoro", "openai", "phonon"], tts)
     } else {
-        pick(&["phonon", "kokoro", "openai", "avspeech"], tts)
+        pick(&["kokoro", "openai", "phonon", "avspeech"], tts)
     };
     if let (Some(stt_provider), Some(tts_provider)) = (byo_stt, byo_tts) {
         choices.push(choice(
@@ -188,7 +188,7 @@ pub fn generate_toml(input: &PresetConfig<'_>) -> Result<String, String> {
             let stt = pick(&["parakeet", "whisper", "nemotron"], input.compiled_stt)
                 .ok_or_else(|| "no compiled STT provider for Linux local preset".to_string())?;
             let tts = pick(
-                &["phonon", "kokoro", "openai", "avspeech"],
+                &["kokoro", "openai", "phonon", "avspeech"],
                 input.compiled_tts,
             )
             .ok_or_else(|| "no compiled TTS provider for Linux local preset".to_string())?;
@@ -209,12 +209,12 @@ pub fn generate_toml(input: &PresetConfig<'_>) -> Result<String, String> {
             .ok_or_else(|| "no compiled STT provider".to_string())?;
             let tts = if input.platform == "macos" {
                 pick(
-                    &["avspeech", "kokoro", "phonon", "openai"],
+                    &["avspeech", "kokoro", "openai", "phonon"],
                     input.compiled_tts,
                 )
             } else {
                 pick(
-                    &["phonon", "kokoro", "openai", "avspeech"],
+                    &["kokoro", "openai", "phonon", "avspeech"],
                     input.compiled_tts,
                 )
             }
@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn tts() -> Vec<&'static str> {
-        vec!["phonon", "kokoro", "openai"]
+        vec!["kokoro", "openai", "phonon"]
     }
 
     #[test]
@@ -339,7 +339,7 @@ mod tests {
         .unwrap();
         let config = verify_generated_toml(&linux).unwrap();
         assert_eq!(config.stt_provider, "parakeet");
-        assert_eq!(config.tts_provider, "phonon");
+        assert_eq!(config.tts_provider, "kokoro");
         assert!(config.llm_system_prompt.contains("You are Seneschal"));
         assert!(config.llm_system_prompt.contains("Alex"));
         assert!(!linux.contains("tesla"));

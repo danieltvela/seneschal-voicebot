@@ -2,6 +2,7 @@
 name = "seneschal-classifier"
 version = "0.1.0"
 edition = "2024"
+license = "LicenseRef-Seneschal-1.0"
 
 [dependencies]
 seneschal-common = { path = "../seneschal-common" }

@@ -44,7 +44,7 @@ Log with `RUST_LOG=trace cargo run` for detailed timing.
 
 ## References
 
-- `LICENSE-SENESCHAL.md`: Trademark information
+- `LICENSE`: Trademark information
 - `readme.md`: User-facing documentation
 - `CONTRIBUTING.md`: Contributor guidelines
 - `secondary-agent.md`: Secondary LLM orchestration design (Spanish)

@@ -20,7 +20,7 @@
 #                         (default: whisper on Linux; speech on macOS local preset;
 #                          explicit values must be compiled into the installed binary)
 #   TTS_PROVIDER        — phonon | kokoro | avspeech | openai
-#                         (default: phonon on Linux, avspeech on macOS; explicit
+#                         (default: kokoro on Linux, avspeech on macOS; explicit
 #                          values must be compiled into the installed binary)
 #   PARAKEET_MODEL_BASE — base URL for Parakeet model files (default: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main)
 #   SENESCHAL_ENABLE_EOT — 1 to install and explicitly activate Smart Turn v3.2
@@ -328,8 +328,9 @@ _detect_platform() {
 
 # ── Compiled provider reporting ──────────────────────────────────────────────
 # Public release feature sets are platform-specific (Linux CLI ships
-# kokoro,phonon,openai-tts,eot-smart-turn without parakeet; macOS includes speech and
-# parakeet). Before downloading any model the installer validates the selected
+# kokoro,openai-tts,eot-smart-turn without parakeet; macOS includes speech and
+# parakeet). Phonon is excluded from the public/commercial Linux build because
+# its weights are CC BY-NC 4.0. Before downloading any model the installer validates the selected
 # STT/TTS providers against the binary's own `--print-providers` report so a
 # generated TOML can never name an uncompiled backend.
 _platform_provider_defaults() {
@@ -340,7 +341,7 @@ _platform_provider_defaults() {
             ;;
         *)
             _PLATFORM_STT_PROVIDERS="whisper nemotron"
-            _PLATFORM_TTS_PROVIDERS="phonon kokoro openai"
+            _PLATFORM_TTS_PROVIDERS="kokoro openai"
             ;;
     esac
     _COMPILED_STT_PROVIDERS="$_PLATFORM_STT_PROVIDERS"
@@ -1011,19 +1012,22 @@ configure_tts_provider() {
             elif [ "${_PRESET:-linux-local}" = "linux-nemo" ]; then
                 _TTS_CHOICE="openai"
                 info "  Linux NeMo preset: OpenAI-compatible TTS service."
-            elif _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS" \
-                && _provider_in_list kokoro "$_COMPILED_TTS_PROVIDERS"; then
+            elif _provider_in_list kokoro "$_COMPILED_TTS_PROVIDERS" \
+                && _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS"; then
                 _choice=$(pick_from_list "TTS engine (Linux)" 1 \
-                    "Phonon 40m (recommended — CPU, best Spanish quality)" \
-                    "Kokoro (lightweight ONNX, lower quality)")
+                    "Kokoro (recommended — permissive ONNX, commercial-compatible)" \
+                    "Phonon 40m (non-commercial CC BY-NC 4.0 weights only)")
                 case "$_choice" in
-                    "Kokoro"*) _TTS_CHOICE="kokoro" ;;
-                    *)         _TTS_CHOICE="phonon" ;;
+                    "Phonon"*) _TTS_CHOICE="phonon" ;;
+                    *)         _TTS_CHOICE="kokoro" ;;
                 esac
-            elif _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS"; then
-                _TTS_CHOICE="phonon"
             elif _provider_in_list kokoro "$_COMPILED_TTS_PROVIDERS"; then
                 _TTS_CHOICE="kokoro"
+            elif _provider_in_list openai "$_COMPILED_TTS_PROVIDERS"; then
+                _TTS_CHOICE="openai"
+            elif _provider_in_list phonon "$_COMPILED_TTS_PROVIDERS"; then
+                _TTS_CHOICE="phonon"
+                warn "  Phonon 40m weights are CC BY-NC 4.0: non-commercial use only."
             else
                 error "No compiled TTS provider found in this Seneschal binary."
             fi

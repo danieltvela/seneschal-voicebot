@@ -14,9 +14,16 @@ Thank you for your interest in contributing to **Seneschal**! This document prov
 - [Testing](#testing)
 - [Documentation](#documentation)
 - [Submitting Changes](#submitting-changes)
+- [License & Contributor Rights](#license--contributor-rights)
 - [Feature Requests & Bug Reports](#feature-requests--bug-reports)
 
 ---
+
+## License & Contributor Rights
+
+Seneschal is source-available under the O'Saasy-inspired license in [`LICENSE`](LICENSE): free for personal/non-commercial use, with commercial use requiring a negotiated written agreement ([`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md)). By contributing you agree to sign off commits with DCO 1.1 (`git commit -s`) and to the contributor license grant in [`CLA.md`](CLA.md), which lets the maintainer distribute accepted contributions under the current license and negotiated commercial licenses.
+
+Do not add third-party code, models, or assets with non-commercial, no-derivatives, or incompatible licenses without prior written approval. Run `make license-check` and `make brand-check` before opening a PR. See [`doc/COMMERCIAL-LICENSING.md`](doc/COMMERCIAL-LICENSING.md) and [`licenses/third-party.json`](licenses/third-party.json).
 
 ## Code of Conduct
 

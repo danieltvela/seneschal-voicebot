@@ -278,7 +278,7 @@ buzz_rate_limit_per_minute = 6
 # ── TTS ───────────────────────────────────────────────────────────────────────
 # Sin `tts_provider` aquí ni `TTS_PROVIDER` en el entorno, el backend se elige
 # por plataforma: "avspeech" en macOS, "kokoro" en Linux (issue #33/#36).
-# El instalador Linux escribe `tts_provider = "phonon"` por defecto.
+# El instalador Linux escribe `tts_provider = "kokoro"` por defecto (compatible con uso comercial).
 avspeech_voice = "Jorge (Enhanced)"
 avspeech_rate = 0.55
 kokoro_model = "models/kokoro-v1.0.onnx"
@@ -287,9 +287,10 @@ kokoro_voice = "af_bella"
 kokoro_language = "en-us"
 kokoro_speed = 1.3
 
-# Phonon 40m (CPU, feature `phonon`) — usado cuando tts_provider = "phonon".
-# Los pesos 40m son CC BY-NC 4.0 y se descargan desde repos gated; el runtime
-# nunca descarga nada. El catálogo es opcional: vacío = solo voces del checkpoint.
+# Phonon 40m (CPU, feature `phonon`) — usado solo cuando tts_provider = "phonon".
+# Los pesos 40m son CC BY-NC 4.0 (NO comercial) y se descargan desde repos
+# gated; esta feature está fuera de `full` y de los releases públicos. El
+# catálogo es opcional: vacío = solo voces del checkpoint.
 phonon_model_dir = "models/phonon-40m-es"
 phonon_voice_catalog = ""
 phonon_language = "es"
@@ -353,7 +354,7 @@ shell_timeout_secs = 30
 
 # ── Web Search (native API providers) ─────────────────────────────────────────
 # Brave public search (default, free, no API key).  Disable with BRAVE_PUBLIC_SEARCH=0.
-brave_public_search_enabled = true
+brave_public_search_enabled = false
 tavily_max_tokens = 512
 
 # ── Web Search (SearXNG fallback) ─────────────────────────────────────────────

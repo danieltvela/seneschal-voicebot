@@ -1,6 +1,6 @@
 use crate::tts::normalize;
 use crate::tts::vocab::VOCAB;
-use espeak_rs::text_to_phonemes;
+use crate::espeak::text_to_phonemes;
 use lazy_static::lazy_static;
 use regex::Regex;
 use std::collections::HashMap;

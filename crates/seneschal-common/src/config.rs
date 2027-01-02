@@ -1201,9 +1201,9 @@ fn default_phonon_voice() -> String {
 fn default_tts_provider() -> String {
     let macos = cfg!(target_os = "macos");
     let preferred = if macos {
-        ["avspeech", "kokoro", "phonon", "openai"]
+        ["avspeech", "kokoro", "openai", "phonon"]
     } else {
-        ["kokoro", "phonon", "openai", "avspeech"]
+        ["kokoro", "openai", "avspeech", "phonon"]
     };
     for candidate in preferred {
         let compiled = match candidate {

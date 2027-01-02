@@ -3,7 +3,7 @@
 **Status:** product-surface cleanup and rename implemented; formal legal review is
 still required before commercial/App Store publication.
 **Date of public research snapshot:** 2027-01-02.
-**See also:** [`BRAND.md`](../BRAND.md), [`LICENSE-SENESCHAL.md`](../LICENSE-SENESCHAL.md).
+**See also:** [`BRAND.md`](../BRAND.md), [`LICENSE`](../LICENSE).
 
 > This document is an engineering decision record and a record of public web /
 > RDAP research. It is **not** legal advice, a trademark clearance opinion, or
@@ -45,7 +45,7 @@ accurate, and that the legal/brand sign-off below is complete.
 - Removed references to a former entertainment-franchise trademark from the
   README, website pages, installer examples, bundled sample prompts, benchmark
   prompts, tests, docs, and assets. The legal notice remains in
-  `LICENSE-SENESCHAL.md`; the maintainer agent instruction remains in
+  `LICENSE`; the maintainer agent instruction remains in
   `AGENTS.md`.
 - Removed fictional-butler/comic-hero persona descriptions from the generated
   installer prompt, `seneschal.{dev,pro}.toml`, benchmark scripts,
@@ -74,7 +74,7 @@ accurate, and that the legal/brand sign-off below is complete.
 - If a commercial product or App Store listing needs an exclusive icon/logo,
   commission a distinct new mark and clear it legally before launch. Do not use
   the current CC BY 4.0 artwork as the basis of an exclusivity claim.
-- The project code remains under the terms in `LICENSE-SENESCHAL.md` (MIT with
+- The project code remains under the terms in `LICENSE` (MIT with
   the stated commercialization restrictions).
 
 ## 4. Trademark availability research (public, non-legal)

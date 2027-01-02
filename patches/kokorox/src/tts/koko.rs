@@ -11,7 +11,7 @@ use ndarray::Array3;
 use ndarray_npy::NpzReader;
 use std::fs::File;
 
-use espeak_rs::text_to_phonemes;
+use crate::espeak::text_to_phonemes;
 
 #[derive(Debug, Clone)]
 pub struct TTSOpts<'a> {

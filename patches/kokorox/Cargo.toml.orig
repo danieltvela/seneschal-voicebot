@@ -9,7 +9,6 @@ description = "Lightning fast text-to-speech with the Kokoro model in rust"
 license = "Apache-2.0"
 
 [dependencies]
-espeak-rs = "0.1.9"
 hound = "3.5.1"
 indicatif = "0.17.9"
 ndarray = "0.16.1"
@@ -22,7 +21,6 @@ ndarray-npy = "0.9.1"
 whatlang = "0.16.4"
 jpreprocess = { version = "0.12.0", features = ["naist-jdic"] }
 
-mp3lame-encoder = "0.2.1"
 parking_lot = "0.12"
 hf-hub = { version = "0.3", features = ["tokio"] }
 dirs = "5.0"

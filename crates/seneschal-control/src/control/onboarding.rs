@@ -59,7 +59,7 @@ pub fn defaults(gpu_available: bool) -> OnboardingDefaults {
     } else {
         (
             pick_provider(&["whisper", "nemotron"], &stt, &tts),
-            pick_provider(&["phonon", "kokoro", "openai", "avspeech"], &stt, &tts),
+            pick_provider(&["kokoro", "openai", "phonon", "avspeech"], &stt, &tts),
         )
     };
 

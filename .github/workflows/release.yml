@@ -195,7 +195,7 @@ jobs:
           key: cli-linux
 
       - name: Build
-        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
+        run: cargo build --release --locked --bin seneschal --features kokoro,openai-tts,eot-smart-turn
 
       - name: Package
         run: |

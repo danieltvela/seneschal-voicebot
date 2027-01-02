@@ -6,9 +6,9 @@ administrator who manages a household on behalf of its owner. In this project,
 **the user is the sovereign** and the assistant serves. The mark is a **plain
 white standard with no shield or emblem**, expressing that restraint.
 
-Seneschal is an independent open-source project. It is not affiliated with or
+Seneschal is an independent source-available project. It is not affiliated with or
 endorsed by any entertainment franchise. Brand provenance and legal-notice
-details live in [`LICENSE-SENESCHAL.md`](LICENSE-SENESCHAL.md) and the brand
+details live in [`LICENSE`](LICENSE) and the brand
 research record in [`doc/BRANDING.md`](doc/BRANDING.md).
 
 ## Logo files
@@ -88,7 +88,7 @@ Decisions recorded under issue #61 (see [`doc/BRANDING.md`](doc/BRANDING.md)):
   as a reserved commercial logo.
 - **Typeface:** Inter is licensed under the **SIL Open Font License (OFL)**.
 - The project code retains its own separate license in
-  [`LICENSE-SENESCHAL.md`](LICENSE-SENESCHAL.md).
+  [`LICENSE`](LICENSE).
 - **App Store / iOS metadata:** no upload should occur before the `seneschal`
   bundle-ID, target, permission-string and metadata review is complete.
 

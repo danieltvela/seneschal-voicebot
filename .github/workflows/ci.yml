@@ -42,6 +42,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: License audit
+        run: python3 scripts/check-licenses.py
+
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04
@@ -312,7 +315,7 @@ jobs:
           key: cli-linux
 
       - name: Build CLI (release-shaped)
-        run: cargo build --release --locked --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
+        run: cargo build --release --locked --bin seneschal --features kokoro,openai-tts,eot-smart-turn
 
   build-sidecar-macos:
     name: Release build · Sidecar macOS (${{ matrix.target }})
@@ -372,5 +375,5 @@ jobs:
       - name: Build sidecar (release-shaped)
         env:
           SENESCHAL_SIDECAR_TARGET: x86_64-unknown-linux-gnu
-          SENESCHAL_SIDECAR_FEATURES: control,kokoro,phonon,openai-tts,eot-smart-turn
+          SENESCHAL_SIDECAR_FEATURES: control,kokoro,openai-tts,eot-smart-turn
         run: bash desktop/scripts/build-sidecar.sh x86_64-unknown-linux-gnu

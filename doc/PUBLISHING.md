@@ -41,7 +41,7 @@ of the desktop release matrix yet.
 | Platform | Feature flags | Installer STT / TTS defaults |
 |----------|--------------|------------------------------|
 | macOS Apple Silicon | `--features speech,avspeech,tui,parakeet,eot-smart-turn` | `speech` (local preset) or `parakeet`; AVSpeechSynthesizer (system, no models needed) |
-| Linux x86_64 | `--features kokoro,phonon,openai-tts,eot-smart-turn` | `whisper` STT (Parakeet is **not** compiled; Linux defaults never download Parakeet); Phonon 40m CPU TTS (installer default), Kokoro fallback, or `openai` for the NeMo preset |
+| Linux x86_64 | `--features kokoro,openai-tts,eot-smart-turn` | `whisper` STT (Parakeet is **not** compiled; Linux defaults never download Parakeet); Kokoro ONNX (commercial-compatible Linux default), or `openai` for the NeMo preset; Phonon CC BY-NC is excluded |
 
 The installer queries `seneschal --print-providers` after installation and
 validates the selected providers before downloading any model or writing the
@@ -51,7 +51,7 @@ the Linux release) fail with an actionable error.
 Desktop sidecar feature sets come from `desktop/scripts/build-sidecar.sh`:
 macOS Apple Silicon builds `control,avspeech,speech,openai-tts,eot-smart-turn`,
 macOS Intel builds `control,avspeech,speech,openai-tts`, and Linux x86_64
-builds `control,kokoro,phonon,openai-tts,eot-smart-turn`. CI checks every one
+builds `control,kokoro,openai-tts,eot-smart-turn`. CI checks every one
 of these release-shaped builds on pull requests.
 
 macOS Intel is **not released**: ONNX Runtime (>= 1.24) and `ort-sys` no
@@ -200,7 +200,7 @@ strip target/release/seneschal
 # Build-time dependencies
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
 
-cargo build --release --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
+cargo build --release --bin seneschal --features kokoro,openai-tts,eot-smart-turn
 strip target/release/seneschal
 tar -czf seneschal-x86_64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -212,7 +212,7 @@ AWS Graviton, or an OrbStack/QEMU VM):
 
 ```sh
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
-cargo build --release --bin seneschal --features kokoro,phonon,openai-tts,eot-smart-turn
+cargo build --release --bin seneschal --features kokoro,openai-tts,eot-smart-turn
 strip target/release/seneschal
 tar -czf seneschal-aarch64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
@@ -296,7 +296,7 @@ When a user runs `install.sh`, the following files are downloaded automatically:
 | Parakeet ONNX files | Hugging Face | ~2.4 GB | macOS release when `STT_PROVIDER=parakeet` (never Linux default) |
 | `kokoro-v1.0.onnx` | GitHub (thewh1teagle/kokoro-onnx) | ~305 MB | Linux when `TTS_PROVIDER=kokoro` |
 | `voices-v1.0.bin` | GitHub (thewh1teagle/kokoro-onnx) | ~28 MB | Linux when `TTS_PROVIDER=kokoro` |
-| Phonon 40m checkpoints + voices | Hugging Face (gated, CC BY-NC 4.0) | ~150 MB+ | Linux default (`TTS_PROVIDER=phonon`, needs `HF_TOKEN`) |
+| Phonon 40m checkpoints + voices | Hugging Face (gated, CC BY-NC 4.0) | ~150 MB+ | Optional personal-only source build (`--features phonon`, `TTS_PROVIDER=phonon`); excluded from public/commercial releases |
 | `ggml-silero-vad.bin` + `smart-turn-v3.2-cpu.onnx` | Hugging Face | ~18 MB | both (checksum/pinned) |
 
 The tarball SHA-256 is always verified against the `.sha256` release asset
@@ -382,7 +382,7 @@ immutable release artifacts).
 - [ ] No old VAD path references: `grep -Rn 'models/silero_vad.onnx' src/e2e_tests.rs readme.md .env.example doc/`
 - [ ] VAD model URL in installers is correct (`VAD_MODEL_URL` defaults to k2-fsa/sherpa-onnx release)
 - [ ] All model URLs overrideable: `WHISPER_MODEL_URL`, `VAD_MODEL_URL`, `KOKORO_MODEL_URL`, `KOKORO_VOICES_URL`, `PHONON_ES_MODEL_BASE`, `PHONON_MULTILINGUAL_MODEL_BASE`, `PHONON_VOICES_BASE`
-- [ ] Linux release includes `phonon`; installer smoke test covers the Kokoro fallback and the Phonon token preflight, and a manual gated-model install with `HF_TOKEN` was verified
+- [ ] Linux release excludes `phonon` (CC BY-NC); installer smoke test covers the commercial-compatible Kokoro path and the Phonon token preflight
 - [ ] Installer offline tests pass: `bash scripts/test-installers.sh`
 - [ ] Installer syntax/shellcheck pass: `bash -n install.sh scripts/test-installers.sh scripts/install-smoke.sh` and `shellcheck install.sh scripts/test-installers.sh scripts/install-smoke.sh`
 - [ ] Real post-install smoke passes with the release-shaped binary (or clean-container CI `install-test.yml` is green on Ubuntu 22.04/24.04 and macOS): `SENESCHAL_BIN=target/release/seneschal bash scripts/install-smoke.sh`

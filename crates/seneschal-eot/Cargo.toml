@@ -3,6 +3,7 @@ name = "seneschal-eot"
 version = "0.1.0"
 edition = "2024"
 description = "Deterministic end-of-turn evidence pipeline: corpus, replay, baselines, metrics and shadow observations"
+license = "LicenseRef-Seneschal-1.0"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

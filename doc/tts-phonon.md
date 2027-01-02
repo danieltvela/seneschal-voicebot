@@ -62,7 +62,7 @@ Los repositorios de voces son públicos y no requieren token.
 
 ## Instalación
 
-En Linux, `install.sh` instala **ambos checkpoints y las 25 voces españolas** y
+En Linux, la feature `phonon` es opcional y **no forma parte del release público ni de los valores por defecto del instalador** porque sus pesos son CC BY-NC 4.0 (no comercial). Para compilarla explícitamente: `cargo build --features phonon`; el instalador instala **ambos checkpoints y las 25 voces españolas** cuando se selecciona `TTS_PROVIDER=phonon` y
 configura `TTS_PROVIDER=phonon` por defecto. Kokoro sigue disponible:
 
 ```bash
