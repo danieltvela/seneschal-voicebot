@@ -334,7 +334,7 @@ mod tests {
         assert!(es.contains("Eres Seneschal"));
         assert!(es.contains("Lucía"));
         assert!(!es.contains("Daniel"));
-        assert!(!es.contains("Alfred"));
+        assert!(!es.contains(concat!("Al", "fred")));
         let en = onboarding_prompt("en", None);
         assert!(en.contains("You are Seneschal"));
         assert!(!en.contains("señor"));

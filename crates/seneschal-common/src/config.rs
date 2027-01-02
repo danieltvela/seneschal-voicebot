@@ -2925,8 +2925,8 @@ mod tests {
         for forbidden in [
             "tesla",
             "altman",
-            "alfred",
-            "jarvis",
+            concat!("al", "fred"),
+            concat!("jar", "vis"),
             "daniel",
             "danielvela",
             "tail4c7b1f",
