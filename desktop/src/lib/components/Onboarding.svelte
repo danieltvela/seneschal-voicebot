@@ -35,11 +35,17 @@
     localBackend,
     missingModels,
     nemoReady,
+    onboardingPresets,
+    presetBackends,
+    presetById,
     recordOnboardingStep,
     relevantModels,
     requiredModelClosure,
     setOnboardingGreeting,
+    testOnboardingLlm,
     validationMessage,
+    writeOnboardingPrompt,
+    type EndpointTestResultWire,
     type OnboardingDefaultsWire,
     type OnboardingStateWire,
     type OnboardingStepId,
@@ -69,6 +75,12 @@
   let step = $state<OnboardingStepId>("language");
   let draft = $state<WizardDraft | null>(null);
   let modelIds = $state<string[]>([]);
+  let endpointTest = $state<EndpointTestResultWire | null>(null);
+  let testingEndpoint = $state(false);
+  const presets = $derived(onboardingPresets(defaults));
+  const activePreset = $derived(
+    draft ? presetById(defaults, draft.preset) : null,
+  );
 
   const selection = $derived(
     draft ? { sttProvider: draft.sttProvider, ttsProvider: draft.ttsProvider } : null,
@@ -116,14 +128,30 @@
       defaults = loadedDefaults;
       await Promise.all([loadSettings(), initModels().catch(() => undefined)]);
       if (!$settings) throw new Error("Settings snapshot unavailable");
-      const backendSelection = defaultBackends($settings, loadedDefaults);
+      const currentUrl = String(
+        $settings.fields.find((field) => field.key === "llm_url")?.value ?? "",
+      );
+      const currentModel = String(
+        $settings.fields.find((field) => field.key === "llm_model")?.value ?? "",
+      );
+      const availablePresets = onboardingPresets(loadedDefaults);
+      const platformPreset =
+        availablePresets.find((preset) => preset.id !== "byo-endpoint") ?? availablePresets[0];
+      const usesRemoteEndpoint =
+        currentUrl.includes("api.openai.com") ||
+        (currentUrl.trim().length > 0 &&
+          !currentUrl.includes("127.0.0.1") &&
+          !currentUrl.includes("localhost"));
+      const selectedPreset = usesRemoteEndpoint ? "byo-endpoint" : platformPreset.id;
+      const backendSelection = presetBackends(loadedDefaults, selectedPreset) ??
+        defaultBackends($settings, loadedDefaults);
       draft = {
         language: defaultLanguage($settings),
-        llmMode: String($settings.fields.find((field) => field.key === "llm_url")?.value ?? "").includes("api.openai.com")
-          ? "openai"
-          : "local",
-        llmUrl: String($settings.fields.find((field) => field.key === "llm_url")?.value ?? ""),
-        llmModel: String($settings.fields.find((field) => field.key === "llm_model")?.value ?? ""),
+        userName: "",
+        preset: selectedPreset as WizardDraft["preset"],
+        llmMode: selectedPreset === "byo-endpoint" ? "openai" : "local",
+        llmUrl: currentUrl,
+        llmModel: currentModel,
         llmApiKey: "",
         clearApiKey: false,
         sttProvider: backendSelection.sttProvider,
@@ -145,6 +173,40 @@
 
   async function invokeDefaults(): Promise<OnboardingDefaultsWire> {
     return invoke<OnboardingDefaultsWire>("get_onboarding_defaults");
+  }
+
+  function selectPreset(id: WizardDraft["preset"]): void {
+    if (!draft) return;
+    const backendSelection = presetBackends(defaults, id);
+    endpointTest = null;
+    draft = {
+      ...draft,
+      preset: id,
+      llmMode: id === "byo-endpoint" ? "openai" : "local",
+      sttProvider: backendSelection?.sttProvider ?? draft.sttProvider,
+      ttsProvider: backendSelection?.ttsProvider ?? draft.ttsProvider,
+    };
+  }
+
+  async function runEndpointTest(): Promise<void> {
+    if (!draft) return;
+    testingEndpoint = true;
+    actionError = null;
+    try {
+      endpointTest = await testOnboardingLlm({
+        url: draft.llmUrl.trim(),
+        model: draft.llmModel.trim(),
+        api_key: draft.clearApiKey ? "" : draft.llmApiKey.trim(),
+      });
+    } catch (error) {
+      endpointTest = {
+        ok: false,
+        checks: [{ area: "connection", ok: false, message: error instanceof Error ? error.message : String(error) }],
+        models: [],
+      };
+    } finally {
+      testingEndpoint = false;
+    }
   }
 
   async function goTo(next: OnboardingStepId, skipped = false): Promise<void> {
@@ -274,6 +336,8 @@
         await activateModel(id);
         await refreshModels();
       }
+      // Neutral prompt based on the selected language and optional user name.
+      await writeOnboardingPrompt(draft.language, draft.userName).catch(() => undefined);
       // applySettings may already have restarted while suppressed; now switch
       // to the final daemon that starts with the normal greeting.
       await setOnboardingGreeting(false);
@@ -322,7 +386,9 @@
 
   const canContinue = $derived(
     !busy &&
-      (step !== "llm" || llmInputValid()) &&
+      (step !== "llm" ||
+        (llmInputValid() &&
+          (!activePreset?.requires_endpoint || endpointTest?.ok === true))) &&
       (step !== "models" || modelsReady) &&
       (step !== "models" || modelsValid),
   );
@@ -381,32 +447,38 @@
           <option value="en">English</option>
         </select>
       </div>
+      <div class="field">
+        <label for="wizard-name">Your name (optional)</label>
+        <input id="wizard-name" type="text" bind:value={draft.userName} placeholder="How should Seneschal address you?" />
+        <p class="muted small">Used to write a neutral SENESCHAL.md prompt; leave blank to stay anonymous.</p>
+      </div>
       <div class="nav">
         <button type="button" class="secondary" onclick={() => goTo("llm", true)} disabled={busy}>Skip</button>
         <button type="button" onclick={() => goTo("llm")} disabled={busy}>Continue</button>
       </div>
     {:else if step === "llm"}
       <fieldset class="mode">
-        <legend>Assistant endpoint</legend>
-        <label>
-          <input
-            type="radio"
-            name="llm-mode"
-            value="local"
-            bind:group={draft.llmMode}
-          />
-          Local server
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="llm-mode"
-            value="openai"
-            bind:group={draft.llmMode}
-          />
-          OpenAI-compatible API
-        </label>
+        <legend>Preset</legend>
+        {#each presets as preset (preset.id)}
+          <label>
+            <input
+              type="radio"
+              name="llm-preset"
+              value={preset.id}
+              checked={draft.preset === preset.id}
+              onchange={() => selectPreset(preset.id as WizardDraft["preset"])}
+            />
+            <span>{preset.title}</span>
+          </label>
+          <p class="muted small">{preset.description}</p>
+        {/each}
       </fieldset>
+      {#if activePreset?.requires_nemo_services}
+        <p class="hint">The Models step starts and verifies the NeMo services before you can continue.</p>
+      {/if}
+      {#if activePreset?.uses_local_models}
+        <p class="hint">The Models step downloads and verifies the selected local speech models.</p>
+      {/if}
       <div class="field">
         <label for="wizard-llm-url">URL</label>
         <input id="wizard-llm-url" type="text" bind:value={draft.llmUrl} placeholder="http://127.0.0.1:8000" />
@@ -424,6 +496,26 @@
           Remove saved key
         </label>
       </div>
+      <div class="actions">
+        <button
+          type="button"
+          class="secondary"
+          onclick={runEndpointTest}
+          disabled={testingEndpoint || busy || !llmInputValid()}
+        >
+          {testingEndpoint ? "Testing connection…" : "Test connection and tool call"}
+        </button>
+      </div>
+      {#if endpointTest}
+        <ul class="checks">
+          {#each endpointTest.checks as check (check.area)}
+            <li class:ok={check.ok} class:fail={!check.ok}>
+              <strong>{check.area}:</strong> {check.message}
+              {#if check.hint}<span class="muted small"> {check.hint}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
       <div class="nav">
         <button type="button" class="secondary" onclick={back} disabled={busy}>Back</button>
         <button type="button" onclick={() => goTo("backends")} disabled={!canContinue}>Continue</button>
@@ -579,6 +671,7 @@
       />
       <div class="summary">
         <p><strong>Language:</strong> {draft.language}</p>
+        <p><strong>Preset:</strong> {activePreset?.title ?? draft.preset}</p>
         <p><strong>Assistant:</strong> {draft.llmUrl} · {draft.llmModel}</p>
         <p><strong>Voice:</strong> {selection?.sttProvider} + {selection?.ttsProvider}</p>
         <p><strong>Skipped:</strong> {onboardingState.skipped_steps.join(", ") || "none"}</p>
@@ -774,6 +867,20 @@
   .hint {
     color: #d8c58a;
     font-size: 13px;
+  }
+
+  .checks {
+    margin: 12px 0 0;
+    padding-left: 18px;
+    font-size: 13px;
+  }
+
+  .checks li.ok {
+    color: #8fd3a8;
+  }
+
+  .checks li.fail {
+    color: #ff9c9c;
   }
 
   .error {

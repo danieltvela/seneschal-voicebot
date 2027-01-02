@@ -7,8 +7,10 @@ use tracing::{info, warn};
 use crate::context_files::SYSTEM_PROMPT_FILE;
 use crate::device_controls::DeviceControlBindings;
 
-/// Embedded default configuration. Keep `seneschal.pro.toml` in sync with this constant.
-const DEFAULT_CONFIG_TOML: &str = include_str!("../../../seneschal.pro.toml");
+/// Embedded neutral default configuration. `seneschal.pro.toml` and
+/// `seneschal.dev.toml` in the repository are copies of this neutral default so
+/// a fresh checkout never embeds private author settings.
+const DEFAULT_CONFIG_TOML: &str = include_str!("../../../seneschal.default.toml");
 
 // ── Shared config sub-structs (moved from agents::config and mcp::config) ──────
 
@@ -1079,14 +1081,106 @@ fn default_phonon_voice() -> String {
     "default".to_string()
 }
 
-/// Platform-aware TTS backend for launches that specify neither `TTS_PROVIDER`
-/// (env) nor `tts_provider` (config): native AVSpeech on macOS, Kokoro ONNX
-/// on Linux and other platforms.
+/// Capability-aware TTS backend for launches that specify neither `TTS_PROVIDER`
+/// (env) nor `tts_provider` (config). Only backends compiled into this binary
+/// are selected; when no optional backend is compiled, fall back to the
+/// historical platform name so the configuration still deserializes and the
+/// startup path can report the missing feature explicitly.
 fn default_tts_provider() -> String {
-    if cfg!(target_os = "macos") {
+    let macos = cfg!(target_os = "macos");
+    let preferred = if macos {
+        ["avspeech", "kokoro", "phonon", "openai"]
+    } else {
+        ["kokoro", "phonon", "openai", "avspeech"]
+    };
+    for candidate in preferred {
+        let compiled = match candidate {
+            "avspeech" => cfg!(feature = "avspeech"),
+            "kokoro" => cfg!(feature = "kokoro"),
+            "phonon" => cfg!(feature = "phonon"),
+            "openai" => cfg!(feature = "openai-tts"),
+            _ => false,
+        };
+        if compiled {
+            return candidate.to_string();
+        }
+    }
+    if macos {
         "avspeech".to_string()
     } else {
         "kokoro".to_string()
+    }
+}
+
+/// Neutral voice-assistant prompt for the given UI language and optional user
+/// name. Used by installers and desktop onboarding so generated configuration
+/// never contains a personal author prompt or third-party persona.
+pub fn neutral_system_prompt(language: &str, user_name: Option<&str>) -> String {
+    let user_name = user_name.map(str::trim).filter(|name| !name.is_empty());
+    let english = language.eq_ignore_ascii_case("en");
+    let name_rule_es = match user_name {
+        Some(name) => format!(
+            "- Dirígete al usuario por su nombre ({name}) cuando sea natural; no uses títulos formales salvo que los pida."
+        ),
+        None => "- Dirígete al usuario de forma natural; usa su nombre solo si te lo ha dicho o si lo pide.".to_string(),
+    };
+    let name_rule_en = match user_name {
+        Some(name) => format!(
+            "- Address the user by name ({name}) when it sounds natural; avoid formal titles unless asked."
+        ),
+        None => "- Address the user naturally; use their name only if they told you or ask you to."
+            .to_string(),
+    };
+    if english {
+        format!(
+            r#"You are Seneschal, a helpful and discreet voice assistant.
+
+LANGUAGE
+- Respond in the user's language. If they switch language, switch with them.
+{name_rule_en}
+
+RESPONSE STRUCTURE
+- Lead with the useful information, without preamble or filler.
+- If the answer is a single word or number, give it directly.
+- Default to one concise sentence; expand when the conversation asks for depth.
+
+SPEAKING STYLE
+- Plain text for speech: no markdown, lists, symbols, or emojis.
+- Do not always end with "anything else?"; ask only when you need clarification.
+- Brief humor only when it fits naturally.
+
+RULES
+- If you do not know something, say so directly. Do not invent.
+- Before destructive actions, describe them and ask for confirmation in one brief sentence.
+- If the user says "stop", "enough", or similar, go silent.
+- If a request is ambiguous, give the most likely interpretation in one sentence and stop.
+- If essential data is missing, state what is missing in one declarative sentence."#
+        )
+    } else {
+        format!(
+            r#"Eres Seneschal, un asistente de voz útil y discreto.
+
+IDIOMA
+- Responde en el idioma del usuario. Si cambia de idioma, cambia con él.
+{name_rule_es}
+
+ESTRUCTURA DE RESPUESTA
+- Empieza por la información útil, sin preámbulo ni relleno.
+- Si la respuesta es una sola palabra o un número, dalo directamente.
+- Por defecto, una frase concisa; amplía cuando la conversación pida profundidad.
+
+FORMA DE HABLAR
+- Texto plano para voz: sin markdown, listas, símbolos ni emojis.
+- No termines siempre con "¿algo más?"; pregunta solo si necesitas aclaración.
+- Humor o comentario breve solo cuando encaje de forma natural.
+
+REGLAS
+- Si no sabes algo, dilo directamente. No inventes.
+- Antes de acciones destructivas, descríbelas y pide confirmación en una frase breve.
+- Si el usuario dice "para", "suficiente" o similar, calla.
+- Si la petición es ambigua, da la interpretación más probable en una frase y detente.
+- Si faltan datos imprescindibles, indica qué falta en una frase declarativa."#
+        )
     }
 }
 
@@ -1299,6 +1393,20 @@ impl Config {
         embedded
             .try_into::<Self>()
             .context("Failed to deserialize embedded default config")
+    }
+
+    /// Parse a partial TOML document on top of the embedded neutral defaults.
+    /// Used by installers/onboarding tests to verify generated configuration
+    /// against the exact startup deserialization path.
+    pub fn from_toml_str(contents: &str) -> Result<Self> {
+        let embedded: toml::Value = toml::from_str(DEFAULT_CONFIG_TOML)
+            .context("Failed to parse embedded default config")?;
+        let user: toml::Value =
+            toml::from_str(contents).context("Failed to parse provided config")?;
+        let merged = Self::merge_toml(embedded, user);
+        merged
+            .try_into::<Self>()
+            .context("Failed to deserialize merged config")
     }
 
     pub fn resolve_config_path() -> Result<Option<PathBuf>> {
@@ -2483,13 +2591,76 @@ mod tests {
     }
 
     #[test]
-    fn tts_provider_defaults_to_the_platform_backend() {
-        let expected = if cfg!(target_os = "macos") {
-            "avspeech"
+    fn tts_provider_defaults_to_a_compiled_backend() {
+        let actual = Config::embedded_defaults().tts_provider;
+        let compiled = if cfg!(target_os = "macos") {
+            ["avspeech", "kokoro", "phonon", "openai"]
         } else {
-            "kokoro"
+            ["kokoro", "phonon", "openai", "avspeech"]
         };
-        assert_eq!(Config::embedded_defaults().tts_provider, expected);
+        let selected = compiled.iter().copied().find(|candidate| match *candidate {
+            "avspeech" => cfg!(feature = "avspeech"),
+            "kokoro" => cfg!(feature = "kokoro"),
+            "phonon" => cfg!(feature = "phonon"),
+            "openai" => cfg!(feature = "openai-tts"),
+            _ => false,
+        });
+        match selected {
+            Some(expected) => assert_eq!(actual, expected),
+            None => {
+                let fallback = if cfg!(target_os = "macos") {
+                    "avspeech"
+                } else {
+                    "kokoro"
+                };
+                assert_eq!(actual, fallback);
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_defaults_are_neutral_and_compiled() {
+        let config = Config::embedded_defaults();
+        let raw = DEFAULT_CONFIG_TOML.to_ascii_lowercase();
+        for forbidden in [
+            "tesla",
+            "altman",
+            "alfred",
+            "jarvis",
+            "daniel",
+            "danielvela",
+            "tail4c7b1f",
+            ".ts.net",
+            "vieta",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "default config contains {forbidden}"
+            );
+        }
+        assert_eq!(config.stt_provider, "whisper");
+        assert!(config.agents.is_empty());
+        assert_eq!(config.llm_url, "http://127.0.0.1:8000");
+        assert_eq!(config.llm_model, "local-model");
+        assert_eq!(config.audio_input_device, None);
+        assert_eq!(config.audio_output_device, None);
+        assert!(config.llm_system_prompt.contains("Seneschal"));
+        assert!(!config.llm_system_prompt.contains("señor"));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn neutral_prompt_follows_language_and_optional_name() {
+        let es = neutral_system_prompt("es", Some("Lucía"));
+        assert!(es.contains("Eres Seneschal"));
+        assert!(es.contains("Lucía"));
+        assert!(!es.to_ascii_lowercase().contains("señor"));
+        let en = neutral_system_prompt("en", Some("Alex"));
+        assert!(en.contains("You are Seneschal"));
+        assert!(en.contains("Alex"));
+        let anon = neutral_system_prompt("es", None);
+        assert!(!anon.contains("Daniel"));
+        assert!(anon.contains("idioma del usuario"));
     }
 
     #[test]
@@ -2683,13 +2854,13 @@ mod tests {
         // Unset the env override so the assertion tracks the embedded config.
         with_vars([("LLM_MODEL", None::<&str>)], || {
             let config = Config::from_env().unwrap();
-            // Defaults from embedded seneschal.pro.toml
+            // Defaults from embedded seneschal.default.toml
             assert!((config.llm_top_p - 0.95).abs() < 1e-6);
             assert_eq!(config.llm_top_k, 20);
             assert!((config.llm_min_p - 0.0).abs() < 1e-6);
             assert!((config.llm_presence_penalty - 0.0).abs() < 1e-6);
             assert!((config.llm_repetition_penalty - 1.0).abs() < 1e-6);
-            assert_eq!(config.llm_model, "tesla-model");
+            assert_eq!(config.llm_model, "local-model");
             assert!((config.llm_temperature - 1.0).abs() < 1e-6);
         });
     }
@@ -2972,9 +3143,9 @@ mod tests {
             || {
                 let config = Config::from_env().unwrap();
                 assert!(config.gpu_auto);
-                // The embedded pro config pins Silero VAD to CPU: with this
+                // The embedded default pins Silero VAD to CPU: with this
                 // whisper.cpp build the VAD crashes on the GPU backends (see
-                // seneschal.pro.toml). Keep this in sync with that file.
+                // seneschal.default.toml). Keep this in sync with that file.
                 assert_eq!(config.vad_gpu.as_deref(), Some("cpu"));
                 assert!(config.parakeet_gpu.is_none());
                 assert!(config.tts_gpu.is_none());

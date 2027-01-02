@@ -20,6 +20,7 @@ pub mod events;
 pub mod gpu;
 pub mod i18n;
 pub mod permission;
+pub mod presets;
 pub mod settings;
 pub mod stt_telemetry;
 pub mod tools;
@@ -37,6 +38,7 @@ pub use classifier::{
 };
 pub use config::Config;
 pub use config::SeneschalEnv;
+pub use config::neutral_system_prompt;
 pub use db::Database;
 pub use device_controls::{
     DeviceButton, DeviceControlAction, DeviceControlBindings, MAX_NOTIFY_MESSAGE_CHARS,
@@ -48,6 +50,7 @@ pub use permission::{
     find_deny_option_id, map_transcript_to_option_id, mint_authorization_id,
     permission_options_from_acp_json,
 };
+pub use presets::{OnboardingPreset, PresetChoice, PresetConfig};
 pub use tools::PromptBuildState;
 pub use tools::Tool;
 pub use tools::ToolRegistry;

@@ -36,12 +36,26 @@ export interface OnboardingStateWire {
   skipped_steps: string[];
 }
 
+export interface OnboardingPresetWire {
+  id: string;
+  title: string;
+  description: string;
+  recommended_stt: string;
+  recommended_tts: string;
+  requires_endpoint: boolean;
+  uses_local_models: boolean;
+  requires_nemo_services: boolean;
+}
+
 export interface OnboardingDefaultsWire {
   platform: string;
   gpu_available: boolean;
   recommended_stt: string;
   recommended_tts: string;
+  presets?: OnboardingPresetWire[];
 }
+
+export type LlmPresetId = "mac-local" | "byo-endpoint" | "linux-local" | "linux-nemo";
 
 export interface BackendSelection {
   sttProvider: string;
@@ -50,6 +64,8 @@ export interface BackendSelection {
 
 export interface WizardDraft {
   language: string;
+  userName: string;
+  preset: LlmPresetId;
   llmMode: "local" | "openai";
   llmUrl: string;
   llmModel: string;
@@ -57,6 +73,19 @@ export interface WizardDraft {
   clearApiKey: boolean;
   sttProvider: string;
   ttsProvider: string;
+}
+
+export interface EndpointCheckWire {
+  area: string;
+  ok: boolean;
+  message: string;
+  hint?: string;
+}
+
+export interface EndpointTestResultWire {
+  ok: boolean;
+  checks: EndpointCheckWire[];
+  models: string[];
 }
 
 export async function loadOnboardingState(): Promise<OnboardingStateWire> {
@@ -85,6 +114,26 @@ export async function completeOnboarding(): Promise<OnboardingStateWire> {
 /** Suppress or enable the daemon startup greeting for subsequent restarts. */
 export async function setOnboardingGreeting(active: boolean): Promise<void> {
   await invoke("set_onboarding_greeting", { active });
+}
+
+/** Probe a BYO endpoint with a real connection and tool-call test. */
+export async function testOnboardingLlm(request: {
+  url: string;
+  model: string;
+  api_key: string;
+}): Promise<EndpointTestResultWire> {
+  return invoke<EndpointTestResultWire>("test_onboarding_llm", { request });
+}
+
+/** Write the neutral SENESCHAL.md prompt for the selected language/name. */
+export async function writeOnboardingPrompt(
+  language: string,
+  userName: string,
+): Promise<void> {
+  await invoke("write_onboarding_prompt", {
+    language,
+    userName: userName.trim() || null,
+  });
 }
 
 /**
@@ -140,6 +189,45 @@ export function defaultBackends(
 export function defaultLanguage(snapshot: SettingsSnapshot): string {
   const current = text(field(snapshot, "language")?.value);
   return current === "en" ? "en" : "es";
+}
+
+/** Preset list for the wizard; falls back to BYO on older daemons. */
+export function onboardingPresets(
+  defaults: OnboardingDefaultsWire | null,
+): OnboardingPresetWire[] {
+  if (defaults?.presets?.length) return defaults.presets;
+  return [
+    {
+      id: "byo-endpoint",
+      title: "Bring your own endpoint",
+      description: "OpenAI-compatible URL and API key with a connection test.",
+      recommended_stt: defaults?.recommended_stt ?? "",
+      recommended_tts: defaults?.recommended_tts ?? "",
+      requires_endpoint: true,
+      uses_local_models: false,
+      requires_nemo_services: false,
+    },
+  ];
+}
+
+export function presetById(
+  defaults: OnboardingDefaultsWire | null,
+  id: string,
+): OnboardingPresetWire | null {
+  return onboardingPresets(defaults).find((preset) => preset.id === id) ?? null;
+}
+
+/** Provider selection for a preset (empty when the preset is unavailable). */
+export function presetBackends(
+  defaults: OnboardingDefaultsWire | null,
+  id: string,
+): BackendSelection | null {
+  const preset = presetById(defaults, id);
+  if (!preset) return null;
+  return {
+    sttProvider: preset.recommended_stt,
+    ttsProvider: preset.recommended_tts,
+  };
 }
 
 /** A provider is selectable only when this exact daemon build compiled it. */

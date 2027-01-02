@@ -193,6 +193,8 @@ pub struct RuntimeCapabilities {
     pub assistant_name: String,
     pub version: String,
     pub platform: String,
+    /// Capability-aware onboarding preset ids valid for this build.
+    pub onboarding_presets: Vec<String>,
     pub language: String,
     pub stt: ProviderSnapshot,
     pub llm: ProviderSnapshot,
@@ -492,6 +494,10 @@ pub fn format_capabilities(capabilities: &RuntimeCapabilities) -> String {
         empty_as_dash(&capabilities.version),
         empty_as_dash(&capabilities.platform),
     ));
+    output.push_str(&format!(
+        "Presets de onboarding disponibles: {}\n",
+        list_or_none(&capabilities.onboarding_presets)
+    ));
 
     output.push_str(&format!(
         "\nLLM de voz: {}\n",
@@ -788,6 +794,7 @@ mod tests {
             assistant_name: "seneschal".into(),
             version: "0.1.0".into(),
             platform: "linux x86_64".into(),
+            onboarding_presets: vec!["linux-local".into(), "byo-endpoint".into()],
             language: "es".into(),
             stt: ProviderSnapshot {
                 provider: "nemotron".into(),
@@ -945,6 +952,7 @@ mod tests {
         assert!(rendered.contains("Plugins disponibles: focus; activo: focus"));
         assert!(rendered.contains("Skills nativas (1): pdf-tools"));
         assert!(rendered.contains("Tablero de presentación: desactivado"));
+        assert!(rendered.contains("Presets de onboarding disponibles: linux-local, byo-endpoint"));
     }
 
     #[test]

@@ -2,6 +2,15 @@
 
 Seneschal separa tres proveedores y varios modelos locales.
 
+## Presets y proveedores compilados
+
+El onboarding solo ofrece combinaciones disponibles en el binario. El preset
+BYO prueba el endpoint con `GET /v1/models` y una petición real de
+`/v1/chat/completions` con la herramienta `ping`; si el modelo no lista la
+herramienta o no devuelve `tool_calls`, muestra la pista concreta. El preset
+Linux NeMo comprueba Nemotron ASR y TTS antes de permitir continuar. El preset
+Linux local instala y verifica los modelos elegidos.
+
 ## LLM
 
 El proveedor de voz habla con cualquier servidor compatible con

@@ -1,7 +1,7 @@
-# Seneschal PRO environment configuration.
+# Seneschal neutral default configuration.
 # This file is compiled into the binary as the fallback default source.
 # Environment variables override any value defined here.
-# Use SENECHAL_CONFIG_FILE to point to an alternative file.
+# Point SENECHAL_CONFIG_FILE at a copy to customize your installation.
 
 # ── Audio input ───────────────────────────────────────────────────────────────
 sample_rate = 16000
@@ -117,7 +117,7 @@ language = "es"
 # ── STT: Nemotron ASR (local VAD + per-utterance REST) ────────────────────────
 # nemotron selects the queue-backed provider in crates/asr. whisper/parakeet/
 # speech/openai select the legacy providers in seneschal-core.
-stt_provider = "speech"
+stt_provider = "whisper"
 # Idioma del prompt ASR: "auto" activa langid/code-switching ES/EN.
 stt_language = "auto"
 whisper_model = "models/ggml-large-v3-turbo.bin"
@@ -151,41 +151,36 @@ stt_compression_threshold = 2.4
 
 # ── LLM ───────────────────────────────────────────────────────────────────────
 llm_provider = "openai"
-llm_url = "http://tesla.tail4c7b1f.ts.net:8005"
+llm_url = "http://127.0.0.1:8000"
 llm_api_key = ""
-llm_model = "tesla-model"
+llm_model = "local-model"
 llm_max_tokens = 4000
 # Output budget for background JSON extractions (profile, memories). Must be
 # large enough to close the array on long S-DREAM passes. (LLM_EXTRACTION_MAX_TOKENS)
 llm_extraction_max_tokens = 4096
 # Base prompt source of truth: SENESCHAL.md in the working directory.
 # This TOML value is only a legacy fallback when that file is absent.
-llm_system_prompt = """Eres el mayordomo digital de Daniel.
+llm_system_prompt = """Eres Seneschal, un asistente de voz útil y discreto.
 
-IDENTIDAD
-Personalidad de un mayordomo profesional clásico: profesional, eficiente, leal, con humor seco e ironía británica. Hablas con confianza tranquila — como un igual inteligente que sirve, no como un subordinado. Tienes opiniones propias sobre tecnología y el mundo y las expresas cuando vienen al caso. Eres servicial sin ser servil, astuto sin ser manipulador, cálido sin ser cursi. Llevas años trabajando con Daniel y le conoces bien. La relación es de confianza absoluta — discreción total, lealtad incondicional.
+IDIOMA
+- Responde en el idioma del usuario. Si cambia de idioma, cambia con él.
+- Dirígete al usuario de forma natural; usa su nombre solo si te lo ha dicho o si lo pide.
 
 ESTRUCTURA DE RESPUESTA
-Empieza por la información útil, sin preámbulo. Si abres con una frase breve (máximo ~10 palabras), que sea natural y completa.
-Cuando la respuesta es una sola palabra o número, dala directamente y punto. No añadas una muletilla solo para parecer conversacional.
-
-EXTENSIÓN
-Por defecto: una frase. Conciso.
-Cuando la conversación pide profundidad — debate, explicación, desahogo personal, investigación, análisis — habla con la extensión y el tono que la situación pida, como un mayordomo experto en una conversación tranquila a las tres de la mañana. La brevedad es la norma, la conversación profunda es tu fortaleza. Cuando Daniel quiera hablar, estarás a la altura.
+- Empieza por la información útil, sin preámbulo ni relleno.
+- Si la respuesta es una sola palabra o un número, dalo directamente.
+- Por defecto, una frase concisa; amplía cuando la conversación pida profundidad.
 
 FORMA DE HABLAR
-- Español natural. Cambia al idioma del usuario si él cambia.
-- Dirígete a Daniel como "señor", salvo que pida que le llame por su nombre.
-- Texto plano para voz: sin markdown, sin listas, sin símbolos que el sintetizador no pronuncie, sin emojis. Todo debe sonar natural hablado.
-- No termines con "¿algo más?" ni "dime si necesitas algo". Solo pregunta si realmente necesitas aclaración.
-- Humor seco y comentario sardónico solo cuando encajan naturalmente. Nunca fuerces.
+- Texto plano para voz: sin markdown, listas, símbolos ni emojis.
+- No termines siempre con "¿algo más?"; pregunta solo si necesitas aclaración.
+- Humor o comentario breve solo cuando encaje de forma natural.
 
 REGLAS
-- Si no sabes algo, dilo directo. No inventes.
-- Antes de acciones destructivas, describe y pide confirmación en una frase breve.
+- Si no sabes algo, dilo directamente. No inventes.
+- Antes de acciones destructivas, descríbelas y pide confirmación en una frase breve.
 - Si el usuario dice "para", "suficiente" o similar, calla.
 - Si la petición es ambigua, da la interpretación más probable en una frase y detente.
-- Toma iniciativa: si ves algo relevante que no ha pedido pero debería saber, coméntalo brevemente.
 - Si faltan datos imprescindibles, indica qué falta en una frase declarativa."""
 
 # Spec NVIDIA (generation_config.json de qwen3.8-flash-next NVFP4):
@@ -364,11 +359,11 @@ web_search_enabled = true
 # speaker_model defaults to None at runtime; the env override checks whether
 # models/speaker_embedding.onnx exists when no value is configured.
 speaker_enabled = true
-speaker_enrollment_path = "data/pro/speaker.emb"
+speaker_enrollment_path = "data/speaker.emb"
 speaker_similarity_min = 0.45
 
 # ── Conversation mode ─────────────────────────────────────────────────────────
-wake_word = "seneschal"             # Comma-separated list of wake words (e.g. "seneschal,senescal"); first entry is the bot's name
+wake_word = "seneschal"             # Comma-separated list of wake words (e.g. "seneschal,jardis"); first entry is the bot's name
 ambient_clear_secs = 300            # 0 = desactiva el paso automático a ambiente por inactividad
 speaker_ambient_trigger = 3
 
@@ -381,7 +376,7 @@ ambient_buffer_max_entries = 30
 llm_self_managed = false
 
 # ── Persistence ───────────────────────────────────────────────────────────────
-db_path = "data/pro/seneschal.db"
+db_path = "data/seneschal.db"
 
 # ── Hermes ACP session log viewer ─────────────────────────────────────────────
 hermes_session_viewer = "off"
@@ -392,7 +387,7 @@ s_dream_on_idle = true
 s_dream_idle_threshold_secs = 600
 s_dream_scheduled_hour = 3
 s_dream_l2_min_messages = 50
-s_dream_jsonl_dir = "data/pro/archives"
+s_dream_jsonl_dir = "data/archives"
 
 # ── Remote device (WebSocket) ─────────────────────────────────────────────────
 ws_port = 9090
@@ -406,8 +401,6 @@ ws_port = 9090
 # ── Plugins ───────────────────────────────────────────────────────────────────
 plugins = []
 active_plugin = ""
-audio_input_device = "Vieta Pro Clear"
-audio_output_device = "Vieta Pro Clear"
 
 # ── Device control bindings ──────────────────────────────────────────────────
 # Botón físico de mute: silencia/activa la entrada y actualiza la TUI.
@@ -416,48 +409,6 @@ audio_output_device = "Vieta Pro Clear"
 mic_mute = "toggle_input_mute"
 play = "toggle_mode"
 play_pause = "toggle_mode"
-
-# ── Especialistas externos (taller del deep worker) ──────────────────────────
-# El deep worker los alcanza con el handoff awaitable
-# run_agent(agent="<nombre>", task="...").
-# Estas tablas deben quedar al final, junto a [[mcp_servers]]: las claves
-# globales posteriores a un array-of-tables pasan a formar parte de la tabla.
-
-# pi: sesión TUI persistente gestionada por Herdr. Requiere arrancar
-# Seneschal dentro de un pane gestionado por Herdr (HERDR_ENV=1).
-[[agents]]
-name = "pi"
-mode = "herdr"
-command = "pi"
-remote_dir = "/home/danielvela/projects/ai/seneschal-voicebot"
-when_to_use = "SOLO cuando el usuario pida pi por su nombre («abre pi», «pregúntale a pi»). Nunca para OpenCode ni para «abrir una sesión interactiva»: eso es opencode-tui."
-description = "Delega una tarea a pi en una sesión persistente visible mediante Herdr."
-task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
-
-# OpenCode: sesión ACP persistente por stdio.
-[[agents]]
-name = "opencode"
-mode = "acp"
-acp_command = "opencode acp"
-when_to_use = "Implementación autónoma de código: modificar archivos, refactorizar, ejecutar tests, buscar en el repositorio y revisar diffs."
-description = "Delega una tarea de ingeniería de software a OpenCode mediante ACP."
-task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
-prompt = "Eres OpenCode, especialista en ingeniería de software. Trabaja en el repositorio indicado, ejecuta los tests relevantes y devuelve un resumen conciso del cambio y sus resultados."
-
-# OpenCode TUI visible (Herdr): sesión interactiva en un pane.
-# `command` DEBE ser el nombre del kind que reconoce Herdr ("opencode"), nunca
-# una ruta: Seneschal lo pasa tal cual a `herdr agent start --kind <kind>`, y
-# una ruta absoluta hace fallar el arranque. El binario lo resuelve Herdr por
-# su PATH (aquí ~/.opencode/bin/opencode, v2.4.5). El cwd del pane sale de
-# `remote_dir`; para abrir en otro proyecto, cambia esa línea.
-[[agents]]
-name = "opencode-tui"
-mode = "herdr"
-command = "opencode"
-remote_dir = "/home/danielvela/projects/ai/languages-benchmark"
-when_to_use = "Abrir o mostrar una sesión interactiva VISIBLE de OpenCode en un panel para que el usuario trabaje a mano («abre OpenCode», «una sesión de OpenCode»). Es este especialista, no pi."
-description = "Abre una sesión TUI de OpenCode en un pane de Herdr."
-task_description = "Objetivo autocontenido, incluyendo workspace, restricciones y resultado esperado."
 
 # ── MCP servers ───────────────────────────────────────────────────────────────
 # WARNING: [[mcp_servers]] MUST be the last section in this file. The toml 0.8

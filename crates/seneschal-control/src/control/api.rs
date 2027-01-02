@@ -96,6 +96,10 @@ pub fn router(state: Arc<ControlState>) -> Router {
             post(post_management_rollback),
         )
         .route("/control/onboarding/defaults", get(get_onboarding_defaults))
+        .route(
+            "/control/onboarding/test-llm",
+            post(post_onboarding_test_llm),
+        )
         .route("/control/models", get(get_models))
         .route("/control/models/{id}", delete(delete_model))
         .route("/control/models/{id}/download", post(post_model_download))
@@ -356,6 +360,18 @@ async fn post_management_rollback(
 /// Per-OS recommendation for the first-run wizard (issue #36).
 async fn get_onboarding_defaults(State(state): State<Arc<ControlState>>) -> impl IntoResponse {
     Json(onboarding::defaults(state.gpu_available))
+}
+
+/// BYO endpoint connection + tool-call probe (issue #54).
+async fn post_onboarding_test_llm(
+    Json(request): Json<onboarding::EndpointTestRequest>,
+) -> impl IntoResponse {
+    let result = onboarding::test_llm_endpoint(&request).await;
+    if result.ok {
+        Json(result).into_response()
+    } else {
+        (StatusCode::UNPROCESSABLE_ENTITY, Json(result)).into_response()
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -1298,6 +1314,46 @@ mod tests {
         assert_eq!(json["gpu_available"], false);
         assert!(json["recommended_stt"].is_string());
         assert!(json["recommended_tts"].is_string());
+        let presets = json["presets"].as_array().unwrap();
+        assert!(!presets.is_empty());
+        assert!(presets.iter().any(|preset| preset["id"] == "byo-endpoint"));
+        for preset in presets {
+            assert!(json["recommended_stt"].is_string());
+            assert!(preset["recommended_stt"].is_string());
+            assert!(preset["recommended_tts"].is_string());
+        }
+    }
+
+    /// The BYO endpoint probe is exposed through Control and reports a failed
+    /// probe with HTTP 422 plus guided checks.
+    #[tokio::test]
+    async fn onboarding_test_llm_reports_unreachable_endpoint() {
+        let (state, _db_dir) = build_state(PipelineState::Idle).await;
+        let response = router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/control/onboarding/test-llm")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "url": "http://127.0.0.1:1",
+                            "model": "missing",
+                            "api_key": ""
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], false);
+        assert!(json["checks"][0]["hint"].is_string());
     }
 
     /// Invalid settings are rejected before applying, with a field name and a

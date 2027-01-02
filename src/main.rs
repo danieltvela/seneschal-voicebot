@@ -321,6 +321,8 @@ where
                 | "--approve-plugin"
                 | "--approve-mcp"
                 | "--approve-skill"
+                | "--doctor"
+                | "--doctor-no-probe"
                 | "--dream"
         )
     });
@@ -390,6 +392,15 @@ async fn async_main() -> Result<()> {
     // ── Trusted local approval for management changes ─────────────────────────
     // The agent can prepare a change but cannot approve it. This flag is the
     // CLI surface for that missing human step.
+    if std::env::args().any(|arg| arg == "--doctor" || arg == "--doctor-no-probe") {
+        let probe = !std::env::args().any(|arg| arg == "--doctor-no-probe");
+        println!(
+            "{}",
+            seneschal_extras::doctor::run_cli(&config, probe).await
+        );
+        return Ok(());
+    }
+
     if let Some(position) = std::env::args().position(|arg| arg == "--approve-management") {
         let id = std::env::args()
             .nth(position + 1)
@@ -4268,10 +4279,22 @@ fn build_runtime_capabilities(
         _ => None,
     };
 
+    let compiled_stt = seneschal_core::stt::supported_providers();
+    let compiled_tts = TtsEngine::supported_providers();
+    let onboarding_presets = seneschal_common::presets::available_presets(
+        std::env::consts::OS,
+        &compiled_stt,
+        &compiled_tts,
+    )
+    .into_iter()
+    .map(|preset| preset.id)
+    .collect();
+
     RuntimeCapabilities {
         assistant_name: config.primary_wake_word().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        onboarding_presets,
         language: config.language.clone(),
         stt: ProviderSnapshot {
             provider: config.stt_provider.clone(),
@@ -4499,6 +4522,12 @@ mod tests {
             false
         ));
         assert!(is_cli_only_args(["seneschal", "--dream"], false, false));
+        assert!(is_cli_only_args(["seneschal", "--doctor"], false, false));
+        assert!(is_cli_only_args(
+            ["seneschal", "--doctor-no-probe"],
+            false,
+            false
+        ));
         assert!(is_cli_only_args(["seneschal"], true, false));
         assert!(is_cli_only_args(["seneschal"], false, true));
         assert!(!is_cli_only_args(["seneschal"], false, false));

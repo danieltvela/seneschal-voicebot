@@ -8,6 +8,8 @@ import {
   localBackend,
   missingModels,
   nemoReady,
+  onboardingPresets,
+  presetBackends,
   relevantModels,
   remainingSteps,
   requiredModelClosure,
@@ -235,6 +237,8 @@ describe("onboarding helpers", () => {
     const patch = buildWizardPatch(
       {
         language: "en",
+        userName: "",
+        preset: "linux-local",
         llmMode: "local",
         llmUrl: "http://127.0.0.1:8000",
         llmModel: "new-model",
@@ -250,6 +254,8 @@ describe("onboarding helpers", () => {
     const clearPatch = buildWizardPatch(
       {
         language: "en",
+        userName: "",
+        preset: "byo-endpoint",
         llmMode: "openai",
         llmUrl: "https://api.openai.com/v1",
         llmModel: "gpt-test",
@@ -311,5 +317,50 @@ describe("onboarding helpers", () => {
     expect(
       shouldAutoOpenOnboarding({ ...base, completed: true, in_progress: true }),
     ).toBe(false);
+  });
+});
+
+describe("onboarding presets (issue #54)", () => {
+  it("falls back to BYO when the daemon does not expose presets", () => {
+    const presets = onboardingPresets(defaults);
+    expect(presets.map((preset) => preset.id)).toEqual(["byo-endpoint"]);
+    expect(presetBackends(defaults, "byo-endpoint")).toEqual({
+      sttProvider: "whisper",
+      ttsProvider: "kokoro",
+    });
+  });
+
+  it("selects the compiled provider pair for a preset", () => {
+    const withPresets: OnboardingDefaultsWire = {
+      ...defaults,
+      platform: "macos",
+      presets: [
+        {
+          id: "mac-local",
+          title: "Mac local",
+          description: "native",
+          recommended_stt: "speech",
+          recommended_tts: "avspeech",
+          requires_endpoint: false,
+          uses_local_models: false,
+          requires_nemo_services: false,
+        },
+        {
+          id: "byo-endpoint",
+          title: "BYO",
+          description: "endpoint",
+          recommended_stt: "speech",
+          recommended_tts: "avspeech",
+          requires_endpoint: true,
+          uses_local_models: false,
+          requires_nemo_services: false,
+        },
+      ],
+    };
+    expect(presetBackends(withPresets, "mac-local")).toEqual({
+      sttProvider: "speech",
+      ttsProvider: "avspeech",
+    });
+    expect(presetBackends(withPresets, "linux-nemo")).toBeNull();
   });
 });

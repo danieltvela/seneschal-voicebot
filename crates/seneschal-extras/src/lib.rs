@@ -40,7 +40,7 @@ pub use deep_worker_bridge::RunAgentToolDelegate;
 pub use device_controls::{
     DeviceControlDevice, DeviceControlEvent, DeviceControlsSnapshot, DeviceControlsStatus,
 };
-pub use doctor::{DiagnosticStatus, DoctorReport, DoctorTool};
+pub use doctor::{DiagnosticStatus, DoctorReport, DoctorTool, GuidedFix};
 pub use eyes::EyesDaemon;
 pub use management_tool::ManagementTool;
 pub use mcp_manage::{MCP_WORKER_GUIDANCE, McpManageTool, McpService};

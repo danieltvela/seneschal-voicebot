@@ -14,6 +14,10 @@ Endpoints principales:
 - `POST /control/mute`: silenciar o reactivar TTS.
 - `POST /control/barge_in`: interrumpir la reproducción.
 - `GET /control/config`, `/validate`, `/apply`: Settings.
+- `GET /control/onboarding/defaults`: recomendación por plataforma y presets
+  disponibles (`mac-local`, `linux-local`, `linux-nemo`, `byo-endpoint`).
+- `POST /control/onboarding/test-llm`: prueba real de conexión y llamada de
+  herramienta para el preset BYO; devuelve comprobaciones con pistas guiadas.
 - `GET /control/models` y acciones de descarga/activación.
 - `GET /control/audio/*`: dispositivos, pruebas y diagnóstico.
 
@@ -38,8 +42,13 @@ de confianza o un túnel privado HTTPS. Consulta el tema
 La app Tauri arranca el binario como sidecar y consume Control REST/SSE.
 Incluye:
 
-- Settings por categorías, con origen y tier.
-- Onboarding de primera ejecución.
+- Settings por categorías, con origen y tier; los controles experimentales se
+  agrupan en **Advanced**.
+- Onboarding de primera ejecución con presets que solo usan proveedores
+  compilados: Mac local, Linux local, Linux NeMo (servicios verificados) y BYO
+  endpoint (conexión + tool-call probados); escribe un `SENESCHAL.md` neutro
+  según idioma y nombre opcional.
+- Diagnóstico de solo lectura (`seneschal --doctor`) con correcciones guiadas.
 - Diagnóstico de audio (permisos, loopback, pruebas).
 - Gestor de modelos y servicios NeMo, incluidos los dos checkpoints Phonon y su
   paquete compartido de voces. Un checkpoint o catálogo nuevo requiere reinicio.

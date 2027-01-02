@@ -4,9 +4,10 @@
 
 - Rust y las dependencias del sistema del proyecto.
 - Un servidor LLM compatible con `/v1/chat/completions`.
-- Un backend STT: por defecto el servicio Nemotron configurado en `STT_URL`.
-- Un backend TTS: Phonon o Kokoro local, AVSpeech en macOS o un servicio
-  OpenAI-compatible.
+- Un backend STT compilado en el binario: por defecto `whisper` local; también
+  `parakeet`, `nemotron` o `speech` en macOS según la compilación.
+- Un backend TTS compilado: se elige por plataforma y features (`avspeech` en
+  macOS, `kokoro`/`phonon` en Linux u `openai` para un servicio compatible).
 - Micrófono y altavoz accesibles por CPAL.
 
 Los modelos locales (Silero VAD, Smart Turn, Kokoro, Phonon, Whisper o
@@ -65,10 +66,27 @@ La configuración se resuelve por capas:
 El escritorio escribe el mismo archivo activo y conserva comentarios y claves
 no relacionadas.
 
+## Presets de instalación y onboarding
+
+La configuración embebida es neutra: no contiene URLs privadas, nombres de
+autor ni personas de terceros. El instalador y el escritorio ofrecen presets
+que solo seleccionan proveedores compilados:
+
+- **Mac local (zero-config)**: reconocimiento en el dispositivo (`speech`),
+  `avspeech` y un servidor LLM local supervisado (`mlx_lm.server`).
+- **BYO endpoint**: URL y API key de un endpoint OpenAI-compatible; antes de
+  guardar se prueba la conexión real y una llamada de herramienta (`ping`).
+- **Linux local**: instala y verifica los motores locales seleccionados
+  (Parakeet/Whisper + Phonon/Kokoro) y sus modelos.
+- **Linux NeMo**: selecciona Nemotron ASR y TTS compatible con OpenAI y exige
+  que ambos servicios estén arrancados y respondan en `/v1/models` antes de
+  continuar; no asume `localhost:8025` sin comprobarlo.
+
 ## Primeras comprobaciones
 
-1. Confirma que el LLM responde en `LLM_URL`.
-2. Confirma que el STT responde en `STT_URL`.
+1. Ejecuta `seneschal --doctor` para un diagnóstico de solo lectura con
+   correcciones guiadas (usa `--doctor-no-probe` para omitir la red).
+2. Confirma que el LLM responde en `LLM_URL` o pasa la prueba BYO.
 3. Comprueba que el altavoz reproduce el saludo inicial.
 4. Habla sin palabra de activación si estás en modo activo.
 5. Si no responde, revisa `troubleshooting` y pide a Seneschal el estado de

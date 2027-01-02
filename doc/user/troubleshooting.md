@@ -1,10 +1,12 @@
 # Diagnóstico
 
 Seneschal puede ejecutar un diagnóstico de solo lectura. Pídelo en lenguaje
-natural («hazme un diagnóstico», «¿por qué no funciona el TTS?») o usa
-`seneschal_doctor` directamente. Comprueba el archivo de configuración,
-overrides de entorno, endpoints, modelos, audio, especialistas y MCP. Nunca
-modifica ajustes ni muestra credenciales.
+natural («hazme un diagnóstico», «¿por qué no funciona el TTS?»), usa
+`seneschal_doctor` directamente o ejecuta `seneschal --doctor` desde la
+terminal (`--doctor-no-probe` omite las pruebas HTTP). Comprueba el archivo de
+configuración, overrides de entorno, endpoints, modelos, audio, especialistas
+y MCP. El informe incluye **correcciones guiadas** con la acción concreta para
+cada aviso o error. Nunca modifica ajustes ni muestra credenciales.
 
 Con `probe_endpoints=false` se omite la comprobación HTTP. La acción `config`
 de `seneschal_help` muestra los ajustes permitidos, su origen y si están
@@ -19,6 +21,23 @@ Ciérralo con `Ctrl+C` y vuelve a lanzar. Si no encuentras la ventana, localíza
 con `pgrep -a seneschal` y termínalo. Dos instancias a la vez dejan la segunda
 sin audio y sin Control, y su TUI parece congelada: estado fijo en `IDLE` y sin
 mensajes nuevos.
+
+## El endpoint BYO no pasa la prueba
+
+- Verifica la URL base (con o sin `/v1`) y la API key; la prueba usa
+  `GET /v1/models` y `POST /v1/chat/completions`.
+- El modelo debe existir en la lista del servidor y devolver una llamada de
+  herramienta (`tool_calls`) compatible con OpenAI; un modelo sin function
+  calling falla con una pista guiada.
+- Si el endpoint no responde, revisa la red o el servicio y vuelve a probar
+  desde el onboarding.
+
+## El preset Linux NeMo no continúa
+
+El preset exige que Nemotron ASR y el TTS compatible con OpenAI respondan en
+`/v1/models`; no asume que `localhost:8025` esté arrancado. Levanta los
+servicios NeMo o usa el preset Linux local. `seneschal --doctor` muestra qué
+endpoint falla y la corrección recomendada.
 
 ## Seneschal no responde
 

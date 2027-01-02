@@ -90,7 +90,35 @@ pub struct DoctorReport {
     pub checks: Vec<Diagnostic>,
 }
 
+/// One actionable step derived from a non-OK doctor check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidedFix {
+    pub area: &'static str,
+    pub problem: String,
+    pub action: String,
+}
+
 impl DoctorReport {
+    /// Explicit guided-fix list for every warning/error that carries a hint.
+    pub fn guided_fixes(&self) -> Vec<GuidedFix> {
+        self.checks
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.status,
+                    DiagnosticStatus::Warning | DiagnosticStatus::Error
+                )
+            })
+            .filter_map(|check| {
+                check.hint.as_ref().map(|action| GuidedFix {
+                    area: check.area,
+                    problem: check.message.clone(),
+                    action: action.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub fn errors(&self) -> usize {
         self.checks
             .iter()
@@ -133,6 +161,19 @@ impl DoctorReport {
             ));
             if let Some(hint) = &check.hint {
                 output.push_str(&format!("  Pista: {hint}\n"));
+            }
+        }
+        let fixes = self.guided_fixes();
+        if !fixes.is_empty() {
+            output.push_str("\nCorrecciones guiadas:\n");
+            for (index, fix) in fixes.iter().enumerate() {
+                output.push_str(&format!(
+                    "{}. [{}] {} — {}\n",
+                    index + 1,
+                    fix.area,
+                    fix.problem,
+                    fix.action
+                ));
             }
         }
         output.push_str(
@@ -251,6 +292,55 @@ impl Tool for DoctorTool {
 
         DoctorReport { checks }.render()
     }
+}
+
+/// Full read-only diagnostic used by `seneschal --doctor` (issue #54).
+pub async fn run_cli(config: &Config, probe: bool) -> String {
+    let capabilities = RuntimeCapabilities::default();
+    let mut checks = static_checks(config, &capabilities);
+    checks.push(audio_check(config.audio_input_device.as_deref(), true));
+    checks.push(audio_check(config.audio_output_device.as_deref(), false));
+    if probe {
+        let (llm, stt, tts, worker) = tokio::join!(
+            probe_models("llm", &config.llm_url, &config.llm_api_key),
+            probe_models("stt", &config.stt_url, &config.stt_api_key),
+            async {
+                if config.tts_provider == "openai" {
+                    probe_models("tts", &config.openai_tts_url, "").await
+                } else {
+                    Diagnostic::skipped(
+                        "tts",
+                        format!(
+                            "El proveedor '{}' no expone /v1/models; no se comprueba por HTTP.",
+                            config.tts_provider
+                        ),
+                    )
+                }
+            },
+            async {
+                if config.deep_worker_enabled {
+                    probe_models(
+                        "concierge",
+                        &config.deep_worker_url,
+                        &config.deep_worker_api_key,
+                    )
+                    .await
+                } else {
+                    Diagnostic::skipped("concierge", "El concierge está desactivado.")
+                }
+            },
+        );
+        checks.push(llm);
+        checks.push(stt);
+        checks.push(tts);
+        checks.push(worker);
+    } else {
+        checks.push(Diagnostic::skipped(
+            "endpoints",
+            "Comprobación HTTP omitida por petición (--doctor-no-probe).",
+        ));
+    }
+    DoctorReport { checks }.render()
 }
 
 /// Static checks that never touch the network or audio devices.
@@ -872,6 +962,21 @@ mod tests {
                 .iter()
                 .any(|check| check.area == "mcp" && check.status == DiagnosticStatus::Warning)
         );
+    }
+
+    #[test]
+    fn report_renders_guided_fixes_for_warnings_and_errors() {
+        let mut config = config();
+        config.tts_provider = "unavailable".into();
+        let report = DoctorReport {
+            checks: static_checks(&config, &capabilities()),
+        };
+        let fixes = report.guided_fixes();
+        assert!(!fixes.is_empty());
+        assert!(fixes.iter().any(|fix| fix.area == "tts"));
+        let rendered = report.render();
+        assert!(rendered.contains("Correcciones guiadas:"));
+        assert!(rendered.contains("Proveedores compilados"));
     }
 
     #[test]

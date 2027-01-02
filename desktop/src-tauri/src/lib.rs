@@ -143,6 +143,26 @@ async fn get_onboarding_defaults(
 }
 
 #[tauri::command]
+async fn test_onboarding_llm(
+    runtime: State<'_, Arc<AppRuntime>>,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    settings::test_onboarding_llm(&runtime.base_url(), &request)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn write_onboarding_prompt(
+    runtime: State<'_, Arc<AppRuntime>>,
+    language: String,
+    user_name: Option<String>,
+) -> Result<(), String> {
+    let path = runtime.workdir().join("SENESCHAL.md");
+    onboarding::write_user_prompt(&path, &language, user_name.as_deref(), false)
+}
+
+#[tauri::command]
 fn set_onboarding_greeting(
     runtime: State<'_, Arc<AppRuntime>>,
     active: bool,
@@ -449,6 +469,8 @@ pub fn run() {
             abandon_onboarding,
             complete_onboarding,
             get_onboarding_defaults,
+            test_onboarding_llm,
+            write_onboarding_prompt,
             set_onboarding_greeting,
             get_settings,
             validate_settings,

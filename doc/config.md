@@ -1,6 +1,6 @@
 # Config File
 
-Default configuration values live in `seneschal.pro.toml` (PRO) or `seneschal.dev.toml` (DEV), selected by the `SENECHAL_ENV` environment variable. The file is also embedded into the binary, so a missing local file falls back to the compiled defaults.
+Neutral default configuration values live in `seneschal.default.toml`, which is embedded into the binary. `seneschal.pro.toml` and `seneschal.dev.toml` in the repository are neutral copies used as `SENECHAL_ENV` selects pro or dev; a missing local file falls back to the compiled neutral defaults. Generated installation/onboarding configuration only selects providers compiled into the running binary.
 
 The base LLM system prompt is different: it is loaded from `SENESCHAL.md`,
 searched first in the process working directory and then in the directory that

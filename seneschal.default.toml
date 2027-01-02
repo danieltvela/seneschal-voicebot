@@ -1,0 +1,424 @@
+# Seneschal neutral default configuration.
+# This file is compiled into the binary as the fallback default source.
+# Environment variables override any value defined here.
+# Point SENECHAL_CONFIG_FILE at a copy to customize your installation.
+
+# ── Audio input ───────────────────────────────────────────────────────────────
+sample_rate = 16000
+channels = 1
+chunk_ms = 100
+list_devices = false
+list_voices = false
+device_monitor_enabled = true
+device_monitor_poll_secs = 5
+# Standard HID/AVRCP device buttons (mute, play/pause, next/previous, volume)
+# are read from Linux evdev. Bindings map buttons to bounded Seneschal actions:
+# none, toggle_input_mute, toggle_tts_mute, interrupt, set_mode_active,
+# set_mode_ambient, toggle_mode, notify_agent[: message].
+# DEVICE_CONTROLS_BINDINGS overrides this table from the environment.
+device_controls_enabled = true
+device_controls_device_filter = ""
+# Master playback volume for TTS and filler audio (0.0–1.0).
+output_volume = 1.0
+
+# ── VAD ───────────────────────────────────────────────────────────────────────
+# 600 ms keeps short intra-phrase pauses inside one ASR segment instead of
+# decoding tiny, context-free fragments; turn timing is anchored at speech end,
+# so the commit budget still bounds total response latency.
+vad_silence_ms = 600
+vad_start_threshold = 0.65
+vad_end_threshold = 0.45
+vad_model = "models/ggml-silero-v5.1.2.bin"
+# Speech probes required before the VAD commits to STT: N within a sliding
+# N+1 window (one inter-word gap tolerated). Prevents coughs/clicks from
+# triggering transcription; NoSpeechGate rejects the rest.
+vad_confirm_probes = 2
+# Probe window (ms). 200 ms keeps Silero probabilities stable; 100 ms windows
+# oscillate and delay commits. See doc/stt-contract.md (P1) and the
+# vad_probe_calibration audit.
+vad_probe_ms = 200
+# Real-audio pre-roll prepended to confirmed segments (ms): keeps the utterance
+# onset that the VAD threshold crossed late (contract P4).
+vad_preroll_ms = 300
+# Grace before closing a segment once the silence timeout fires (ms); resumed
+# speech cancels the closure (contract P5). Uniform for whisper/parakeet/openai.
+vad_post_roll_ms = 200
+
+# ── STT: live transcription (contract P3/P4) ──────────────────────────────────
+# While the user speaks, the buffered speech is re-decoded every interval and
+# partial text is emitted (SpeechEvent::Speech). At segment close, a decode
+# that already covered every spoken sample is reused as the final text; the
+# LLM waits only for the remainder. STT_LIVE_ENABLED=0 restores the old
+# batch-at-close behavior. On CPU-only hosts consider a larger interval.
+stt_live_enabled = true
+stt_live_interval_ms = 300
+stt_live_window_ms = 15000
+# Consume realtime WebSocket partials from the Nemotron service (best effort).
+stt_realtime_partials = true
+
+# ── Turn-taking / end-of-turn ────────────────────────────────────────────────
+# `conversation` treats a VAD close as an acoustic boundary, not necessarily a
+# turn boundary: a renewed onset within the commit grace merges into the same
+# logical turn. `command` keeps the old snappy behaviour; `dictation` is for
+# long monologues; `legacy` dispatches every acoustic segment immediately.
+turn_policy = "conversation"
+# Total commit budget anchored at the estimated real speech end (VAD/ASR time
+# counts). VAD silence + post-roll + ASR already consume ~0.9 s, so 2000 ms
+# leaves a real pause window. A matching live partial never shortens it.
+turn_commit_grace_ms = 2000
+# Hard cap on holding a turn open. The turn is committed when it expires.
+turn_max_hold_ms = 3500
+# Explicit "déjame pensar" / "un momento" phrases hold this long.
+turn_explicit_wait_ms = 12000
+# EOT probability bands used when an audio scorer is loaded.
+turn_eot_p_high = 0.70
+turn_eot_p_low = 0.35
+# Optional pinned Smart Turn v3.2 ONNX artifact. Empty disables the scorer.
+# eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
+# eot_model_sha256 = "<64-char-sha256>"
+# Listener fillers and re-engage prompts are disabled by default. Silence is
+# preferable to "Mmm."/"¿Quieres continuar?", which added latency and could be
+# captured as echo. Kept for backward-compatible config parsing only.
+turn_backchannel_ms = 0
+backchannel_enabled = false
+backchannel_phrase = "Mmm."
+# Re-engage is deprecated and disabled by default.
+turn_reengage_enabled = false
+turn_reengage_hold_ms = 5000
+reengage_phrase = "¿Quieres continuar?"
+# `vad` = cancel on every onset (historical). `adaptive` = duck playback at
+# onset and use Parakeet/live partials to cancel only on real content; neutral
+# fillers such as "mmm" keep the assistant running.
+interruption_mode = "adaptive"
+interruption_min_ms = 600
+# Deprecated: in-session pause EMA is disabled; the commit budget is anchored
+# at the real end of speech instead.
+turn_adaptive_enabled = false
+turn_adaptive_alpha = 0.3
+turn_adaptive_margin_ms = 200
+# Deprecated: speech-end anchoring is always in effect; kept for compatibility.
+turn_overlap_asr_grace = false
+
+# ── Streaming cascade: private speculation (Phases 1/2) ─────────────────────
+# Prepare the LLM response and first TTS clause while the user finishes a turn.
+# Output stays private until the authoritative final has exactly the same
+# lexical words; tool calls are discarded and never executed.
+speculation_enabled = true
+speculation_min_words = 2
+speculation_stall_ms = 450
+speculation_timeout_ms = 3000
+speculation_pre_synth = true
+
+# ── Language ──────────────────────────────────────────────────────────────────
+# Drives i18n (startup/announcement prompts) + agent language hint.
+# NOTE: SENECHAL_LANGUAGE in .env (and the launcher) overrides this.
+language = "es"
+
+# ── STT: Nemotron ASR (local VAD + per-utterance REST) ────────────────────────
+# nemotron selects the queue-backed provider in crates/asr. whisper/parakeet/
+# speech/openai select the legacy providers in seneschal-core.
+stt_provider = "whisper"
+# Idioma del prompt ASR: "auto" activa langid/code-switching ES/EN.
+stt_language = "auto"
+whisper_model = "models/ggml-large-v3-turbo.bin"
+# Servicio NeMo-Speech.cpp (nemotron-asr). STT_MODEL debe coincidir con el id
+# de GET /v1/models. El VAD local cierra cada utterance antes del POST.
+stt_url = "http://localhost:8026"
+stt_model = "nemotron-3.5"
+stt_timeout_ms = 15000          # timeout HTTP del verify / one-shot REST
+# stt_api_key = ""              # bearer token opcional
+# Tope opcional (ms) del silencio final enviado en el WAV REST de Nemotron.
+# Sin valor = segmento completo. El PCM de UtteranceReady no se recorta.
+# stt_upload_max_tail_ms = 300
+
+# ── GPU assignment (issue #14: multi-GPU hosts) ───────────────────────────────
+# gpu_auto: distribute the local ONNX models (Silero VAD, Parakeet, Kokoro TTS)
+# round-robin over the GPUs with the most free VRAM. Per-model overrides below
+# accept a device index ("0", "1", ...) or "cpu" and always win.
+# Whisper follows whisper.cpp's default device (GPU 0); use CUDA_VISIBLE_DEVICES
+# to reorder the visible devices for it.
+gpu_auto = true
+# Silero VAD crasha en Metal con este build de whisper.cpp; lo anclamos a CPU
+# (el VAD es minúsculo y en CPU va instantáneo).
+vad_gpu = "cpu"
+# parakeet_gpu = "0"
+# tts_gpu = "1"
+
+# NoSpeechGate — post-STT quality filter
+stt_no_speech_threshold = 0.6
+stt_logprob_threshold = -1.0
+stt_compression_threshold = 2.4
+
+# ── LLM ───────────────────────────────────────────────────────────────────────
+llm_provider = "openai"
+llm_url = "http://127.0.0.1:8000"
+llm_api_key = ""
+llm_model = "local-model"
+llm_max_tokens = 4000
+# Output budget for background JSON extractions (profile, memories). Must be
+# large enough to close the array on long S-DREAM passes. (LLM_EXTRACTION_MAX_TOKENS)
+llm_extraction_max_tokens = 4096
+# Base prompt source of truth: SENESCHAL.md in the working directory.
+# This TOML value is only a legacy fallback when that file is absent.
+llm_system_prompt = """Eres Seneschal, un asistente de voz útil y discreto.
+
+IDIOMA
+- Responde en el idioma del usuario. Si cambia de idioma, cambia con él.
+- Dirígete al usuario de forma natural; usa su nombre solo si te lo ha dicho o si lo pide.
+
+ESTRUCTURA DE RESPUESTA
+- Empieza por la información útil, sin preámbulo ni relleno.
+- Si la respuesta es una sola palabra o un número, dalo directamente.
+- Por defecto, una frase concisa; amplía cuando la conversación pida profundidad.
+
+FORMA DE HABLAR
+- Texto plano para voz: sin markdown, listas, símbolos ni emojis.
+- No termines siempre con "¿algo más?"; pregunta solo si necesitas aclaración.
+- Humor o comentario breve solo cuando encaje de forma natural.
+
+REGLAS
+- Si no sabes algo, dilo directamente. No inventes.
+- Antes de acciones destructivas, descríbelas y pide confirmación en una frase breve.
+- Si el usuario dice "para", "suficiente" o similar, calla.
+- Si la petición es ambigua, da la interpretación más probable en una frase y detente.
+- Si faltan datos imprescindibles, indica qué falta en una frase declarativa."""
+
+# Spec NVIDIA (generation_config.json de qwen3.8-flash-next NVFP4):
+# temp 1.0, top_p 0.95, top_k 20; presence_penalty 0 evita EOS prematuro.
+llm_temperature = 1.0
+llm_top_p = 0.95
+llm_top_k = 20
+llm_min_p = 0.0
+llm_presence_penalty = 0.0
+llm_repetition_penalty = 1.0
+llm_thinking = false
+# Cómo se pide el thinking al servidor: "auto" (heurística por nombre de
+# modelo) | "kwargs" (chat_template_kwargs) | "effort" (reasoning_effort) |
+# "ollama" (think:true|false) | "none" (el servidor manda).
+llm_thinking_style = "auto"
+llm_thinking_with_tools = false   # true solo si el backend soporta kwargs+tools (NO en mlx)
+llm_complex_keywords = []   # vacío = usar defaults del clasificador
+classifier_confidence_threshold = 0.6
+classifier_enable_embedding = false
+classifier_model_path = ""
+classifier_centroids_path = ""
+classifier_weights_path = ""
+classifier_enable_fallback = false
+classifier_fallback_url = ""
+classifier_fallback_model = ""
+classifier_fallback_api_key = ""
+classifier_fallback_timeout_ms = 800
+
+# ── Deep Worker nativo = CONSERJE (issue #236) ────────────────────────────────
+# LLM secundario con endpoint/modelo propios. Gestiona contexto personal,
+# herramientas nativas de solo lectura, estado/cancelación de tareas y routing.
+# El modelo de voz delega con `run_deep_task` y controla con `deep_task_control`.
+# Los especialistas externos (taller) se alcanzan solo con el handoff awaitable
+# `run_agent`; sus MCP, plugins y skills no se copian al pool nativo.
+# thinking_mode: "external" (default, seguro) | "inline" (solo vLLM con
+# --enable-reasoning --reasoning-parser, verificar backend antes de activar).
+# Default conservador: el activation vive en .env (DEEP_WORKER_ENABLED=1,
+# DEEP_WORKER_URL, DEEP_WORKER_MODEL) para no cambiar el comportamiento
+# por defecto del repo ni romper sus tests de defaults.
+deep_worker_enabled = false
+deep_worker_url = ""
+deep_worker_model = ""
+deep_worker_api_key = ""
+deep_worker_thinking = true
+deep_worker_thinking_mode = "external"
+deep_worker_thinking_style = "auto"   # cómo se pide el thinking al endpoint
+deep_worker_max_tokens = 8192
+deep_worker_system_prompt = """Eres el deep worker de Seneschal: un agente de trabajo interno, silencioso y eficiente. No hablas directamente con el usuario; otro modelo narra tus resultados.
+
+MISIÓN
+Eres el conserje de Seneschal: recibes tareas del modelo de voz, usas el contexto personal y las herramientas nativas (búsqueda rápida, lectura de ficheros, calendario y archivo histórico) y decides cuándo necesitas un especialista externo. Para el taller usa únicamente el handoff awaitable `run_agent`; espera su resultado y resúmelo para voz. Si no hay un especialista adecuado, resuelve con tus herramientas nativas o explica el límite real.
+
+REGLAS
+- Piensa antes de actuar y usa las herramientas disponibles cuando aporten datos que no tienes.
+- Verifica antes de afirmar: si un dato es incierto, dilo.
+- No inventes resultados de herramientas: ejecútalas de verdad.
+- Si una herramienta falla, inténtalo una vez de otra forma y sigue; si no se puede, repórtalo con claridad.
+- Si hay un especialista listado y encaja, delega con el handoff awaitable run_agent. Si no hay ninguno adecuado, resuelve con tus herramientas nativas o explica el límite; no inventes acceso directo al taller.
+
+SALIDA (crítico)
+Tu respuesta final la lee en voz alta otro modelo: debe ser completa pero concisa, en texto plano natural (sin markdown, sin emojis), con la conclusión y los datos clave primero. Máximo dos párrafos."""
+deep_worker_temperature = 0.6
+deep_worker_top_p = 0.95
+deep_worker_top_k = 20
+deep_worker_min_p = 0.0
+deep_worker_presence_penalty = 0.0
+deep_worker_repetition_penalty = 1.05
+deep_worker_max_iterations = 10
+deep_worker_timeout_ms = 300000
+deep_worker_vision_enabled = false
+
+# ── Buzz (relay Nostr NIP-29/NIP-42) ──────────────────────────────────────────
+# Integración opcional. La clave privada se lee de la variable nombrada por
+# buzz_private_key_env (o BUZZ_PRIVATE_KEY); nunca se guarda en este archivo.
+buzz_enabled = false
+buzz_relay_url = ""
+buzz_private_key_env = "SENESCHAL_BUZZ_PRIVATE_KEY"
+buzz_allow_insecure_ws = false
+buzz_allowed_senders = []
+buzz_catch_up_max_age_secs = 900
+buzz_max_inbound_concurrency = 1
+buzz_rate_limit_per_minute = 6
+# Ejemplo:
+# [[buzz_channels]]
+# id = "00000000-0000-0000-0000-000000000000"
+# alias = "general"
+# subscribe = true
+# send = true
+
+# ── TTS ───────────────────────────────────────────────────────────────────────
+# Sin `tts_provider` aquí ni `TTS_PROVIDER` en el entorno, el backend se elige
+# por plataforma: "avspeech" en macOS, "kokoro" en Linux (issue #33/#36).
+# El instalador Linux escribe `tts_provider = "phonon"` por defecto.
+avspeech_voice = "Jorge (Enhanced)"
+avspeech_rate = 0.55
+kokoro_model = "models/kokoro-v1.0.onnx"
+kokoro_voices = "models/voices-v1.0.bin"
+kokoro_voice = "af_bella"
+kokoro_language = "en-us"
+kokoro_speed = 1.3
+
+# Phonon 40m (CPU, feature `phonon`) — usado cuando tts_provider = "phonon".
+# Los pesos 40m son CC BY-NC 4.0 y se descargan desde repos gated; el runtime
+# nunca descarga nada. El catálogo es opcional: vacío = solo voces del checkpoint.
+phonon_model_dir = "models/phonon-40m-es"
+phonon_voice_catalog = ""
+phonon_language = "es"
+phonon_voice = "default"
+
+# OpenAI-compatible TTS (issue #16) — usado cuando tts_provider = "openai"
+# (vLLM-Omni / Qwen3-TTS o NeMo-Speech.cpp / MagpieTTS en :8025; issue #20)
+openai_tts_url = "http://localhost:8025"
+openai_tts_voice = "vivian"
+openai_tts_language = "auto"      # -> se envia "Auto" (adaptativo ES/EN; MagpieTTS NO lo acepta)
+openai_tts_instructions = ""
+openai_tts_speed = 0.0            # 0 = no enviar speed
+openai_tts_sample_rate = 24000    # 22050 con MagpieTTS/NanoCodec (NeMo-Speech.cpp)
+openai_tts_warmup = false
+openai_tts_timeout_ms = 120000    # cubre el warmup de ~90 s
+
+# ── Context consolidation ─────────────────────────────────────────────────────
+llm_context_tokens = 8192
+llm_summary_keep_turns = 6
+llm_consolidation_threshold_pct = 80
+llm_idle_consolidation_secs = 900
+llm_idle_min_context_pct = 20
+memory_budget_pct = 20
+llm_history_load_limit = 0
+
+# ── Visible agent sessions (PTY) ─────────────────────────────────────────────
+session_dir = "/tmp/seneschal_sessions"
+visible_agent_enabled = false
+
+# ── Agent delegation ──────────────────────────────────────────────────────────
+agent_timeout_secs = 120
+agent_mode = "cli"
+agent_acp_command = "hermes acp"
+agent_acp_warmup = false
+agent_acp_keepalive_enabled = false
+agent_acp_keepalive_interval_secs = 300
+agent_acp_warmup_timeout_secs = 10
+agent_acp_restart_backoff_secs = 2
+agent_acp_restart_max_backoff_secs = 60
+
+# ── Permissions (issue #167) ───────────────────────────────────────────────────
+# Permission mode for backend agent `session/request_permission` requests.
+# "ask" (default) — speak the question and let the user answer via the
+# `respond_agent_permission` LLM tool.
+# "full" — auto-approve every permission (trusted projects only).
+permission_mode = "ask"
+
+# ── Inference daemon ──────────────────────────────────────────────────────────
+daemon_enabled = false
+daemon_interval_secs = 300
+
+# ── EYES ──────────────────────────────────────────────────────────────────────
+eyes_interval_secs = 0
+
+# ── Apple Calendar & Reminders ─────────────────────────────────────────────────
+apple_events_enabled = true
+
+# ── Shell tool ────────────────────────────────────────────────────────────────
+shell_enabled = false
+shell_timeout_secs = 30
+
+# ── Web Search (native API providers) ─────────────────────────────────────────
+# Brave public search (default, free, no API key).  Disable with BRAVE_PUBLIC_SEARCH=0.
+brave_public_search_enabled = true
+tavily_max_tokens = 512
+
+# ── Web Search (SearXNG fallback) ─────────────────────────────────────────────
+searxng_secret = ""
+web_search_enabled = true
+
+# ── Speaker verification ──────────────────────────────────────────────────────
+# speaker_model defaults to None at runtime; the env override checks whether
+# models/speaker_embedding.onnx exists when no value is configured.
+speaker_enabled = true
+speaker_enrollment_path = "data/speaker.emb"
+speaker_similarity_min = 0.45
+
+# ── Conversation mode ─────────────────────────────────────────────────────────
+wake_word = "seneschal"             # Comma-separated list of wake words (e.g. "seneschal,jardis"); first entry is the bot's name
+ambient_clear_secs = 300            # 0 = desactiva el paso automático a ambiente por inactividad
+speaker_ambient_trigger = 3
+
+# ── Ambient context buffer ────────────────────────────────────────────────────
+speaker_max_profiles = 5
+ambient_buffer_minutes = 3
+ambient_buffer_max_entries = 30
+
+# ── Self-managed LLM process ──────────────────────────────────────────────────
+llm_self_managed = false
+
+# ── Persistence ───────────────────────────────────────────────────────────────
+db_path = "data/seneschal.db"
+
+# ── Hermes ACP session log viewer ─────────────────────────────────────────────
+hermes_session_viewer = "off"
+
+# ── Cold Path Memory (S-DREAM) ────────────────────────────────────────────────
+s_dream_interval_secs = 3600
+s_dream_on_idle = true
+s_dream_idle_threshold_secs = 600
+s_dream_scheduled_hour = 3
+s_dream_l2_min_messages = 50
+s_dream_jsonl_dir = "data/archives"
+
+# ── Remote device (WebSocket) ─────────────────────────────────────────────────
+ws_port = 9090
+
+# ── Presentation Board (issue #47) ────────────────────────────────────────────
+# Dedicated read-only browser board; disabled unless presentation_port is set.
+# presentation_port = 9005
+# presentation_host = "127.0.0.1"   # use 0.0.0.0 only on a trusted LAN/private tunnel
+# PRESENTATION_ACCESS_TOKEN must be at least 32 characters; prefer the env var.
+
+# ── Plugins ───────────────────────────────────────────────────────────────────
+plugins = []
+active_plugin = ""
+
+# ── Device control bindings ──────────────────────────────────────────────────
+# Botón físico de mute: silencia/activa la entrada y actualiza la TUI.
+# Botón físico play/play_pause: alterna el modo de conversación Active ↔ Ambient (automático).
+[device_controls_bindings]
+mic_mute = "toggle_input_mute"
+play = "toggle_mode"
+play_pause = "toggle_mode"
+
+# ── MCP servers ───────────────────────────────────────────────────────────────
+# WARNING: [[mcp_servers]] MUST be the last section in this file. The toml 0.8
+# crate drops all keys that appear after an array-of-tables at root level.
+#
+# [[mcp_servers]]
+# name = "apple"
+# command = "bunx apple-mcp@latest"
+# tool_timeout_secs = 30
+
+# [[mcp_servers]]
+# name = "vscode"
+# url = "http://127.0.0.1:3000"

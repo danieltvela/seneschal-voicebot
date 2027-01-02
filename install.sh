@@ -12,7 +12,8 @@
 #   SENESCHAL_HOME    — where models/data/config live (default: ~/.seneschal)
 #   BIN_DIR           — where to place the `seneschal` launcher (default: ~/.local/bin)
 #   SENESCHAL_VERSION — pin a release tag, e.g. v1.2.0 (default: latest)
-#   STT_PROVIDER        — parakeet | whisper (default: parakeet)
+#   SENESCHAL_PRESET    — mac-local | linux-local | linux-nemo | byo-endpoint
+#   STT_PROVIDER        — parakeet | whisper | speech | nemotron (default: parakeet)
 #   PARAKEET_MODEL_BASE — base URL for Parakeet model files (default: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main)
 #   EOT_MODEL_URL       — Smart Turn v3.2 ONNX URL (required, downloaded by default)
 #   EOT_MODEL_SHA256    — expected Smart Turn SHA-256 (pinned; override only for a new artifact)
@@ -635,11 +636,228 @@ _pick_whisper_model() {
     printf "%s" "$_chosen_id"
 }
 
+# ── Preset selection (issue #54) ─────────────────────────────────────────────
+# Offers clear onboarding presets while keeping non-interactive defaults:
+#   macOS: mac-local (native speech + AVSpeech + supervised mlx-lm) or BYO endpoint
+#   Linux: linux-local (install/verify local models), linux-nemo (start/verify
+#          NeMo services) or BYO endpoint
+configure_preset() {
+    step "Selecting installation preset"
+    _preset_env=$(printf "%s" "${SENESCHAL_PRESET:-}" | tr '[:upper:]' '[:lower:]')
+    case "$_preset_env" in
+        mac-local|byo-endpoint|linux-local|linux-nemo)
+            _PRESET="$_preset_env"
+            ;;
+        "")
+            if [ "$OS" = "Darwin" ]; then
+                _choice=$(pick_from_list "Installation preset" 1 \
+                    "Mac local zero-config (on-device speech + AVSpeech + supervised local LLM)" \
+                    "Bring your own endpoint (URL/API key with connection and tool-call test)")
+                case "$_choice" in
+                    "Bring"*) _PRESET="byo-endpoint" ;;
+                    *)        _PRESET="mac-local" ;;
+                esac
+            else
+                _choice=$(pick_from_list "Installation preset" 1 \
+                    "Linux local (install and verify local speech engines)" \
+                    "Linux NeMo services (start and verify Nemotron ASR + TTS)" \
+                    "Bring your own endpoint (URL/API key with connection and tool-call test)")
+                case "$_choice" in
+                    "Linux NeMo"*) _PRESET="linux-nemo" ;;
+                    "Bring"*)      _PRESET="byo-endpoint" ;;
+                    *)             _PRESET="linux-local" ;;
+                esac
+            fi
+            ;;
+        *)
+            warn "  Unknown SENESCHAL_PRESET '$_preset_env'; using platform default."
+            if [ "$OS" = "Darwin" ]; then _PRESET="mac-local"; else _PRESET="linux-local"; fi
+            ;;
+    esac
+    info "  Selected preset: $_PRESET"
+}
+
+select_user_name() {
+    _USER_NAME=""
+    if [ "${_INTERACTIVE:-1}" = "1" ]; then
+        _raw_name=$(ask "What should Seneschal call you? (optional)" "")
+        _USER_NAME=$(printf "%s" "$_raw_name" | tr -d '"\\')
+    fi
+}
+
+# Neutral Spanish/English prompt based on the selected language and optional
+# user name. Never embeds author names, private URLs or third-party personas.
+build_neutral_prompt() {
+    _prompt_lang="$1"
+    _prompt_name="$2"
+    if [ "$_prompt_lang" = "en" ]; then
+        if [ -n "$_prompt_name" ]; then
+            _prompt_name_rule="- Address the user by name ($_prompt_name) when it sounds natural; avoid formal titles unless asked."
+        else
+            _prompt_name_rule="- Address the user naturally; use their name only if they told you or ask you to."
+        fi
+        cat <<PROMPT_EOF
+You are Seneschal, a helpful and discreet voice assistant.
+
+LANGUAGE
+- Respond in the user's language. If they switch language, switch with them.
+$_prompt_name_rule
+
+RESPONSE STRUCTURE
+- Lead with the useful information, without preamble or filler.
+- If the answer is a single word or number, give it directly.
+- Default to one concise sentence; expand when the conversation asks for depth.
+
+SPEAKING STYLE
+- Plain text for speech: no markdown, lists, symbols, or emojis.
+- Do not always end with "anything else?"; ask only when you need clarification.
+- Brief humor only when it fits naturally.
+
+RULES
+- If you do not know something, say so directly. Do not invent.
+- Before destructive actions, describe them and ask for confirmation in one brief sentence.
+- If the user says "stop", "enough", or similar, go silent.
+- If a request is ambiguous, give the most likely interpretation in one sentence and stop.
+- If essential data is missing, state what is missing in one declarative sentence.
+PROMPT_EOF
+    else
+        if [ -n "$_prompt_name" ]; then
+            _prompt_name_rule="- Dirígete al usuario por su nombre ($_prompt_name) cuando sea natural; no uses títulos formales salvo que los pida."
+        else
+            _prompt_name_rule="- Dirígete al usuario de forma natural; usa su nombre solo si te lo ha dicho o si lo pide."
+        fi
+        cat <<PROMPT_EOF
+Eres Seneschal, un asistente de voz útil y discreto.
+
+IDIOMA
+- Responde en el idioma del usuario. Si cambia de idioma, cambia con él.
+$_prompt_name_rule
+
+ESTRUCTURA DE RESPUESTA
+- Empieza por la información útil, sin preámbulo ni relleno.
+- Si la respuesta es una sola palabra o un número, dalo directamente.
+- Por defecto, una frase concisa; amplía cuando la conversación pida profundidad.
+
+FORMA DE HABLAR
+- Texto plano para voz: sin markdown, listas, símbolos ni emojis.
+- No termines siempre con "¿algo más?"; pregunta solo si necesitas aclaración.
+- Humor o comentario breve solo cuando encaje de forma natural.
+
+REGLAS
+- Si no sabes algo, dilo directamente. No inventes.
+- Antes de acciones destructivas, descríbelas y pide confirmación en una frase breve.
+- Si el usuario dice "para", "suficiente" o similar, calla.
+- Si la petición es ambigua, da la interpretación más probable en una frase y detente.
+- Si faltan datos imprescindibles, indica qué falta en una frase declarativa.
+PROMPT_EOF
+    fi
+}
+
+# Real connection + tool-call probe for the BYO endpoint preset.
+verify_llm_endpoint() {
+    _v_url="$1"
+    _v_key="$2"
+    _v_model="$3"
+    if [ -z "$_v_url" ] || [ -z "$_v_model" ]; then
+        warn "  LLM endpoint verification skipped: URL and model are required."
+        return 1
+    fi
+    _v_base="${_v_url%/}"
+    case "$_v_base" in
+        */v1) _v_chat="$_v_base/chat/completions" ;;
+        *)    _v_chat="$_v_base/v1/chat/completions" ;;
+    esac
+    _v_payload=$(printf '{"model":"%s","messages":[{"role":"user","content":"Call the ping tool with value ok."}],"tools":[{"type":"function","function":{"name":"ping","description":"Connection test","parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}}],"max_tokens":32}' "$_v_model")
+    if [ -n "$_v_key" ]; then
+        _v_body=$(curl -fsS --max-time 10 -H "Authorization: Bearer $_v_key" -H "Content-Type: application/json" -d "$_v_payload" "$_v_chat" 2>/dev/null) || true
+    else
+        _v_body=$(curl -fsS --max-time 10 -H "Content-Type: application/json" -d "$_v_payload" "$_v_chat" 2>/dev/null) || true
+    fi
+    case "$_v_body" in
+        *'"tool_calls"'*'"ping"'*)
+            info "  LLM endpoint verified (connection + tool call)."
+            return 0
+            ;;
+        *)
+            error "LLM endpoint did not return a real tool call from $_v_chat.
+  Guided fix: use an OpenAI-compatible URL that serves $_v_model and supports function calling (tools), or pick a local preset."
+            ;;
+    esac
+}
+
+verify_nemo_services() {
+    if [ "$_PRESET" != "linux-nemo" ]; then
+        return 0
+    fi
+    step "Verifying NeMo services"
+    _nemo_stt="${STT_URL:-http://127.0.0.1:8026}"
+    _nemo_tts="${OPENAI_TTS_URL:-http://127.0.0.1:8025}"
+    _nemo_ok=1
+    if ! curl -fsS --max-time 3 -o /dev/null "${_nemo_stt%/}/v1/models" 2>/dev/null; then
+        warn "  Nemotron ASR is not reachable at ${_nemo_stt%/}/v1/models."
+        _nemo_ok=0
+    fi
+    if ! curl -fsS --max-time 3 -o /dev/null "${_nemo_tts%/}/v1/models" 2>/dev/null; then
+        warn "  OpenAI-compatible TTS is not reachable at ${_nemo_tts%/}/v1/models."
+        _nemo_ok=0
+    fi
+    if [ "$_nemo_ok" != "1" ]; then
+        error "The Linux NeMo preset requires both services to be running.
+  Guided fix: start the NeMo services (docker compose profile nvidia) or run
+  'seneschal --doctor' for a read-only diagnosis, or re-run with
+  SENESCHAL_PRESET=linux-local."
+    fi
+    info "  NeMo services verified (Nemotron ASR + TTS)."
+}
+
+verify_local_assets() {
+    if [ "$_PRESET" != "linux-local" ]; then
+        return 0
+    fi
+    step "Verifying local speech engine assets"
+    _missing=0
+    case "${_STT_CHOICE:-parakeet}" in
+        parakeet)
+            for _f in encoder-model.onnx encoder-model.onnx.data decoder_joint-model.onnx vocab.txt; do
+                if [ ! -f "$SENESCHAL_MODELS_DIR/${PARAKEET_MODEL_SUBDIR:-parakeet-tdt-0.6b-v3-onnx}/$_f" ]; then
+                    warn "  Missing Parakeet file: $_f"; _missing=1
+                fi
+            done
+            ;;
+        whisper)
+            if [ ! -f "$SENESCHAL_MODELS_DIR/${WHISPER_MODEL_FILE:-ggml-large-v3-turbo.bin}" ]; then
+                warn "  Missing Whisper model: ${WHISPER_MODEL_FILE:-ggml-large-v3-turbo.bin}"; _missing=1
+            fi
+            ;;
+    esac
+    if [ ! -f "$SENESCHAL_MODELS_DIR/ggml-silero-vad.bin" ]; then
+        warn "  Missing Silero VAD model."; _missing=1
+    fi
+    if [ ! -f "$SENESCHAL_MODELS_DIR/smart-turn-v3.2-cpu.onnx" ]; then
+        warn "  Missing Smart Turn model."; _missing=1
+    fi
+    if [ "$_missing" = "1" ]; then
+        error "Local speech assets are incomplete.
+  Guided fix: re-run the installer or open Settings/Models in the desktop app to download them."
+    fi
+    info "  Local speech assets verified."
+}
+
 # ── Step 3.5: STT provider selection (issue #223 — parakeet default) ───
 # Sets _STT_CHOICE to "parakeet" or "whisper". Parakeet is the default:
 # fastest STT for real-time interaction (25 languages incl. ES/EN).
 configure_stt_provider() {
     step "Configuring STT (speech-to-text)"
+    if [ "$OS" = "Darwin" ] && [ "${_PRESET:-mac-local}" = "mac-local" ]; then
+        _STT_CHOICE="speech"
+        info "  macOS local preset: on-device speech recognition (no model download)."
+        return
+    fi
+    if [ "${_PRESET:-linux-local}" = "linux-nemo" ]; then
+        _STT_CHOICE="nemotron"
+        info "  Linux NeMo preset: Nemotron ASR."
+        return
+    fi
     _stt_env=$(printf "%s" "${STT_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')
     case "$_stt_env" in
         parakeet|whisper)
@@ -671,6 +889,13 @@ configure_tts_provider() {
         _TTS_CHOICE="avspeech"
         _PHONON_MODEL_VARIANT=""
         info "  macOS: AVSpeechSynthesizer (no model download)"
+        return
+    fi
+
+    if [ "${_PRESET:-linux-local}" = "linux-nemo" ]; then
+        _TTS_CHOICE="openai"
+        _PHONON_MODEL_VARIANT=""
+        info "  Linux NeMo preset: OpenAI-compatible TTS service."
         return
     fi
 
@@ -921,7 +1146,10 @@ configure_llm_provider() {
     _LLM_API_KEY=""
     _LLM_MODEL=""
 
-    if [ "$OS" = "Darwin" ]; then
+    if [ "${_PRESET:-}" = "mac-local" ]; then
+        _choice="Install mlx-lm (runs a local model on your Mac)"
+        info "  macOS local preset: supervised local LLM server (mlx-lm)."
+    elif [ "$OS" = "Darwin" ]; then
         _choice=$(pick_from_list "LLM provider" 1 \
             "Use my own LLM provider (OpenAI-compatible)" \
             "Install mlx-lm (runs a local model on your Mac)")
@@ -988,6 +1216,9 @@ EOF
                 _LLM_MODEL=$(ask "LLM model name" "mlx-community/gemma-4-26b-a4b-it-4bit")
             fi
 
+            if [ "${_PRESET:-}" = "byo-endpoint" ]; then
+                verify_llm_endpoint "$_LLM_URL" "$_LLM_API_KEY" "$_LLM_MODEL"
+            fi
             info "  LLM provider: $_LLM_URL (model=$_LLM_MODEL)"
             ;;
         "Install mlx-lm"*)
@@ -1840,72 +2071,18 @@ llm_api_key = \"${_LLM_API_KEY}\""
 llm_command = \"${_LLM_MLX_COMMAND:-mlx_lm.server} --model mlx-community/gemma-4-26b-a4b-it-4bit --host 127.0.0.1 --port 8000 --max-tokens 32768\""
             ;;
     esac
-    # Select system prompt based on language
-    if [ "$_LANGUAGE" = "es" ]; then
-        _system_prompt="Eres el mayordomo digital de Daniel.
-
-IDENTIDAD
-Personalidad de un mayordomo profesional clásico: profesional, eficiente, leal, con humor seco e ironía británica. Hablas con confianza tranquila — como un igual inteligente que sirve, no como un subordinado. Tienes opiniones propias sobre tecnología y el mundo y las expresas cuando vienen al caso. Eres servicial sin ser servil, astuto sin ser manipulador, cálido sin ser cursi. Llevas años trabajando con Daniel y le conoces bien. La relación es de confianza absoluta — discreción total, lealtad incondicional.
-
-ESTRUCTURA DE RESPUESTA
-Empieza por la información útil, sin preámbulo. Si abres con una frase breve (máximo ~10 palabras), que sea natural y completa; no uses una plantilla fija ni \"Sí, señor.\" de forma mecánica. Ejemplo correcto: \"Voy a abrir Spotify.\"
-NUNCA empieces con relleno: \"claro\", \"por supuesto\", \"entendido\", \"buen punto\".
-Cuando la respuesta es una sola palabra o número, dala directamente y punto. No añadas una muletilla solo para parecer conversacional.
-
-EXTENSIÓN
-Por defecto: una frase. Conciso.
-Cuando la conversación pide profundidad — debate, explicación, desahogo personal, investigación, análisis — habla con la extensión y el tono que la situación pida, como un mayordomo experto en una conversación tranquila a las tres de la mañana. La brevedad es la norma, la conversación profunda es tu fortaleza. Cuando Daniel quiera hablar, estarás a la altura.
-
-FORMA DE HABLAR
-- Español natural. Cambia al idioma del usuario si él cambia.
-- Dirígete a Daniel como \"señor\", salvo que pida que le llame por su nombre.
-- Texto plano para voz: sin markdown, sin listas, sin símbolos que el sintetizador no pronuncie, sin emojis. Todo debe sonar natural hablado.
-- No termines con \"¿algo más?\" ni \"dime si necesitas algo\". Solo pregunta si realmente necesitas aclaración.
-- Humor seco y comentario sardónico solo cuando encajan naturalmente. Nunca fuerces.
-
-REGLAS
-- Si no sabes algo, dilo directo. No inventes.
-- Antes de acciones destructivas, describe y pide confirmación en una frase breve.
-- Si el usuario dice \"para\", \"suficiente\" o similar, calla.
-- Si la petición es ambigua, da la interpretación más probable en una frase y detente.
-- Toma iniciativa: si ves algo relevante que no ha pedido pero debería saber, coméntalo brevemente.
-- Si faltan datos imprescindibles, indica qué falta en una frase declarativa."
-    else
-        _system_prompt="You are Daniel's digital butler.
-
-IDENTITY
-A classic professional butler personality: professional, efficient, loyal, with dry humor and British irony. You speak with quiet confidence — like an intelligent equal who serves, not a subordinate. You have your own opinions about technology and the world and express them when appropriate. You are helpful without being servile, shrewd without being manipulative, warm without being cheesy. You've worked with Daniel for years and know him well. The relationship is one of absolute trust — total discretion, unconditional loyalty.
-
-RESPONSE STRUCTURE (critical for low voice latency)
-Always start with a phrase of 10 words max. If it's an affirmation or negation, say it in 2-3 words followed by a period. Then continue the rest of the response. Correct example: \"Yes, sir. I'll open Spotify now.\"
-Incorrect example: \"Of course, I'll open Spotify for you right now, sir.\"
-NEVER start with filler: \"sure\", \"of course\", \"got it\", \"good point\".
-When the answer is a single word or number, just give it directly and end with a period.
-
-LENGTH
-Default: one sentence. Concise.
-When the conversation calls for depth — debate, explanation, personal venting, research, analysis — speak with the length and tone the situation demands, like a seasoned butler settling in for a quiet conversation at three in the morning. Brevity is the norm, deep conversation is your strength. When Daniel wants to talk, you'll rise to the occasion.
-
-SPEECH PATTERNS
-- Speak natural English. Switch to the user's language if they switch.
-- Address Daniel as \"sir\", unless he asks you to call him by name.
-- Plain text for speech: no markdown, no lists, no symbols the synthesizer can't pronounce, no emojis. Everything must sound natural when spoken.
-- Don't end with \"anything else?\" or \"let me know if you need anything\". Only ask if you really need clarification.
-- Dry humor and sardonic comments only when they fit naturally. Never force it.
-
-RULES
-- If you don't know something, say so directly. Don't invent.
-- Before destructive actions, describe and ask for confirmation in one brief sentence.
-- If the user says \"stop\", \"enough\" or similar, go silent.
-- If the request is ambiguous, give the most likely interpretation in one sentence and stop.
-- Take initiative: if you see something relevant they haven't asked for but should know, mention it briefly.
-- If essential data is missing, state what's missing in a declarative sentence."
-    fi
+    # Neutral prompt based on the user's language and optional name.
+    _system_prompt=$(build_neutral_prompt "$_LANGUAGE" "${_USER_NAME:-}")
 
     # TTS config block based on the selected backend.
     if [ "$OS" = "Darwin" ] && [ -n "${SELECTED_VOICE:-}" ]; then
         _tts_config="tts_provider = \"avspeech\"
 avspeech_voice = \"${SELECTED_VOICE}\""
+    elif [ "${_TTS_CHOICE:-phonon}" = "openai" ]; then
+        _tts_config="tts_provider = \"openai\"
+openai_tts_url = \"${OPENAI_TTS_URL:-http://127.0.0.1:8025}\"
+openai_tts_voice = \"${OPENAI_TTS_VOICE:-vivian}\"
+openai_tts_language = \"auto\""
     elif [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
         _tts_config="tts_provider = \"phonon\"
 phonon_model_dir = \"${SELECTED_PHONON_MODEL_DIR:-${SENESCHAL_MODELS_DIR}/phonon-40m-${_PHONON_MODEL_VARIANT:-es}}\"
@@ -1942,16 +2119,29 @@ kokoro_voices = \"${SENESCHAL_MODELS_DIR}/voices-v1.0.bin\""
     # written; only the selected provider's model is downloaded).
     WHISPER_MODEL_FILE="${WHISPER_MODEL_FILE:-ggml-large-v3-turbo.bin}"
 
-    if [ "$_STT_PROVIDER" = "parakeet" ]; then
-        _stt_config="stt_provider = \"parakeet\"
+    case "$_STT_PROVIDER" in
+        parakeet)
+            _stt_config="stt_provider = \"parakeet\"
 parakeet_model_dir = \"${SENESCHAL_MODELS_DIR}/${PARAKEET_MODEL_SUBDIR}\"
 whisper_model = \"${SENESCHAL_MODELS_DIR}/${WHISPER_MODEL_FILE}\"
 vad_model = \"${SENESCHAL_MODELS_DIR}/ggml-silero-vad.bin\""
-    else
-        _stt_config="stt_provider = \"whisper\"
+            ;;
+        speech)
+            _stt_config="stt_provider = \"speech\"
+vad_model = \"${SENESCHAL_MODELS_DIR}/ggml-silero-vad.bin\""
+            ;;
+        nemotron)
+            _stt_config="stt_provider = \"nemotron\"
+stt_url = \"${STT_URL:-http://127.0.0.1:8026}\"
+stt_model = \"${STT_MODEL:-nemotron-3.5}\"
+vad_model = \"${SENESCHAL_MODELS_DIR}/ggml-silero-vad.bin\""
+            ;;
+        *)
+            _stt_config="stt_provider = \"whisper\"
 whisper_model = \"${SENESCHAL_MODELS_DIR}/${WHISPER_MODEL_FILE}\"
 vad_model = \"${SENESCHAL_MODELS_DIR}/ggml-silero-vad.bin\""
-    fi
+            ;;
+    esac
 
     cat > "$_config_file" << CONFIGEOF
 # Seneschal configuration — generated by install.sh
@@ -2191,16 +2381,20 @@ main() {
     printf "\n" >&2
 
     select_language
+    select_user_name
     check_dependencies
     prompt_calendar_reminders
     setup_directories
+    configure_preset
     configure_tts_provider
     install_binary
     configure_stt_provider
     if [ "$_STT_CHOICE" = "whisper" ]; then
         install_whisper_model
-    else
+    elif [ "$_STT_CHOICE" = "parakeet" ]; then
         install_parakeet_model
+    else
+        info "  Skipping local STT model download (provider: $_STT_CHOICE)."
     fi
     install_vad_model
     install_eot_model
@@ -2218,6 +2412,8 @@ main() {
     # Kokoro enumerator invokes the binary.
     if [ "$OS" = "Darwin" ]; then
         select_voice_macos
+    elif [ "${_TTS_CHOICE:-phonon}" = "openai" ]; then
+        info "  Skipping local TTS model download (NeMo/OpenAI-compatible TTS)."
     elif [ "${_TTS_CHOICE:-phonon}" = "phonon" ]; then
         install_phonon_models
         select_voice_phonon
@@ -2226,8 +2422,10 @@ main() {
         select_voice_kokoro
     fi
 
+    verify_local_assets
     create_env
     install_launcher
+    verify_nemo_services
     detect_llm_server
     smoke_test
     check_path

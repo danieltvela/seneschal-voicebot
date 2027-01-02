@@ -1,8 +1,8 @@
 # Environment Variables
 
-> **Single source of truth**: the canonical defaults are defined in `seneschal.pro.toml`
+> **Single source of truth**: the canonical defaults are defined in `seneschal.default.toml`
 > (embedded into the binary at compile time) and in `src/config.rs::SeneschalConfig` (serde `Default` trait).
-> Where this document or `readme.md` disagrees, trust `seneschal.pro.toml`.
+> Where this document or `readme.md` disagrees, trust `seneschal.default.toml`.
 
 Read from `.env` (dotenvy loads automatically):
 
@@ -21,7 +21,7 @@ Read from `.env` (dotenvy loads automatically):
 | `DEVICE_CONTROLS_DEVICE_FILTER` | _(empty)_ | Comma-separated substrings matched against evdev name/phys/vendor:product to replace the automatic audio HID/AVRCP detection. ≤512 chars, no control characters. Restart-tier, non-secret. |
 | `DEVICE_CONTROLS_BINDINGS` | _(empty)_ | Semicolon-separated `button=action` map overriding `device_controls_bindings` (e.g. `mic_mute=toggle_input_mute; play_pause=interrupt`). Actions are a closed bounded set (`none`, `toggle_input_mute`, `toggle_tts_mute`, `interrupt`, `set_mode_active`, `set_mode_ambient`, `toggle_mode`, `notify_agent[: message]`). Restart-tier, non-secret; not editable from Settings in this phase. |
 | `SENECHAL_LANGUAGE` | `en` | Language (`en` or `es`) |
-| `STT_PROVIDER` | `nemotron` | Runtime backend: `nemotron` (queue-backed Nemotron REST in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). Unknown names are a startup error. |
+| `STT_PROVIDER` | `whisper` | Runtime backend: `nemotron` (queue-backed Nemotron REST in `crates/asr`) or a legacy `seneschal-core` provider (`whisper`, `parakeet`, `speech`, `openai`). Unknown names are a startup error. |
 | `WHISPER_MODEL` | `models/ggml-large-v3-turbo.bin` | Whisper GGML model path |
 | `VAD_SILENCE_MS` | `600` | Trailing silence that closes a segment. Keeps short intra-phrase pauses inside one ASR segment; for Nemotron the effective local close is `max(800, VAD_SILENCE_MS + 300)`; there is no server endpointing or commit. |
 | `VAD_START_THRESHOLD` | `0.65` | Speech probability to start a segment (silence → speech), including the local `SpeechStart`/barge-in onset. |

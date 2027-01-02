@@ -2,6 +2,11 @@
 
 ## Archivo activo
 
+Los valores embebidos son neutros y solo usan proveedores compilados. El
+escritorio muestra los ajustes habituales primero y agrupa los controles
+experimentales o de bajo nivel (temperatura, presupuesto de memoria, rutas de
+modelos, puertos,thinking y opciones de presentación) en **Advanced**.
+
 El archivo efectivo se elige en este orden:
 
 1. `SENECHAL_CONFIG_FILE`, si está definida.
@@ -104,7 +109,9 @@ Un parche inválido no escribe el archivo. Los errores son por campo.
 
 ## Prompt y archivos personales
 
-`SENESCHAL.md` es el prompt base. `USER_PROFILE.md`,
+`SENESCHAL.md` es el prompt base. El instalador y el asistente de escritorio
+generan un prompt neutro en español o inglés según el idioma elegido y el
+nombre opcional del usuario, sin personas de terceros ni nombres de autor. `USER_PROFILE.md`,
 `INMUTABLE_RULES.md` y `MEMORIES.md` se inyectan en el prompt y se describen
 en `memory-and-personalization`.
 

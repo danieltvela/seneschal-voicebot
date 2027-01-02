@@ -65,6 +65,27 @@ pub async fn get_onboarding_defaults(base_url: &str) -> anyhow::Result<Value> {
     Ok(response.json().await?)
 }
 
+/// Probe a BYO LLM endpoint through the daemon. A failed probe returns HTTP
+/// 422 with the structured checks body, which is still useful to the wizard.
+pub async fn test_onboarding_llm(base_url: &str, request: &Value) -> anyhow::Result<Value> {
+    let response = client()
+        .post(format!("{base_url}/control/onboarding/test-llm"))
+        .json(request)
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    if status.is_success() || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        Ok(body)
+    } else {
+        Err(anyhow::anyhow!(
+            "LLM endpoint test failed (HTTP {}): {}",
+            status.as_u16(),
+            body
+        ))
+    }
+}
+
 fn settings_error_message(body: &Value) -> String {
     let errors = body
         .get("errors")

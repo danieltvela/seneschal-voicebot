@@ -128,12 +128,16 @@ pub fn should_open_wizard(state: &OnboardingState, config_exists: bool) -> bool 
     !state.completed() && (state.in_progress() || !config_exists)
 }
 
-/// Write the smallest config that lets Control start before models exist.
-///
-/// On Linux the local defaults (`whisper` + `phonon`, or `kokoro` fallback) are
-/// the eventual target, but they require downloads; `nemotron` + `openai` start
-/// without local artifacts. On macOS the native pair is genuinely zero-download.
+/// Write the smallest neutral config that lets Control start before models
+/// exist. Only providers compiled into the desktop sidecar are selected:
+/// macOS uses the native zero-download pair, Linux uses the local speech pair
+/// installed by the wizard. No service URL is assumed here; a NeMo preset is
+/// verified by the wizard before it can continue.
 pub fn write_bootstrap_config(path: &Path) -> Result<(), String> {
+    write_bootstrap_config_for(path, std::env::consts::OS)
+}
+
+pub fn write_bootstrap_config_for(path: &Path, platform: &str) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
@@ -141,11 +145,62 @@ pub fn write_bootstrap_config(path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
-    let contents = if std::env::consts::OS == "macos" {
-        "# Created by desktop onboarding (issue #36)\nstt_provider = \"speech\"\ntts_provider = \"avspeech\"\n"
+    let contents = if platform == "macos" {
+        "# Created by desktop onboarding (issue #36)\n# Native macOS speech; no private defaults.\nstt_provider = \"speech\"\ntts_provider = \"avspeech\"\n"
     } else {
-        "# Created by desktop onboarding (issue #36)\nstt_provider = \"nemotron\"\ntts_provider = \"openai\"\n"
+        "# Created by desktop onboarding (issue #36)\n# Local Linux speech; download models in the wizard or pick a NeMo preset.\nstt_provider = \"whisper\"\ntts_provider = \"kokoro\"\n"
     };
+    write_private_atomic(path, contents)
+}
+
+/// Neutral voice-assistant prompt for the desktop onboarding wizard. Keep the
+/// wording aligned with `seneschal_common::config::neutral_system_prompt`.
+pub fn onboarding_prompt(language: &str, user_name: Option<&str>) -> String {
+    let user_name = user_name.map(str::trim).filter(|name| !name.is_empty());
+    let english = language.eq_ignore_ascii_case("en");
+    let name_rule_es = match user_name {
+        Some(name) => format!(
+            "- Dirígete al usuario por su nombre ({name}) cuando sea natural; no uses títulos formales salvo que los pida."
+        ),
+        None => "- Dirígete al usuario de forma natural; usa su nombre solo si te lo ha dicho o si lo pide.".to_string(),
+    };
+    let name_rule_en = match user_name {
+        Some(name) => format!(
+            "- Address the user by name ({name}) when it sounds natural; avoid formal titles unless asked."
+        ),
+        None => "- Address the user naturally; use their name only if they told you or ask you to.".to_string(),
+    };
+    if english {
+        format!(
+            "You are Seneschal, a helpful and discreet voice assistant.\n\nLANGUAGE\n- Respond in the user's language. If they switch language, switch with them.\n{name_rule_en}\n\nRESPONSE STRUCTURE\n- Lead with the useful information, without preamble or filler.\n- If the answer is a single word or number, give it directly.\n- Default to one concise sentence; expand when the conversation asks for depth.\n\nSPEAKING STYLE\n- Plain text for speech: no markdown, lists, symbols, or emojis.\n- Do not always end with \"anything else?\"; ask only when you need clarification.\n- Brief humor only when it fits naturally.\n\nRULES\n- If you do not know something, say so directly. Do not invent.\n- Before destructive actions, describe them and ask for confirmation in one brief sentence.\n- If the user says \"stop\", \"enough\", or similar, go silent.\n- If a request is ambiguous, give the most likely interpretation in one sentence and stop.\n- If essential data is missing, state what is missing in one declarative sentence."
+        )
+    } else {
+        format!(
+            "Eres Seneschal, un asistente de voz útil y discreto.\n\nIDIOMA\n- Responde en el idioma del usuario. Si cambia de idioma, cambia con él.\n{name_rule_es}\n\nESTRUCTURA DE RESPUESTA\n- Empieza por la información útil, sin preámbulo ni relleno.\n- Si la respuesta es una sola palabra o un número, dalo directamente.\n- Por defecto, una frase concisa; amplía cuando la conversación pida profundidad.\n\nFORMA DE HABLAR\n- Texto plano para voz: sin markdown, listas, símbolos ni emojis.\n- No termines siempre con \"¿algo más?\"; pregunta solo si necesitas aclaración.\n- Humor o comentario breve solo cuando encaje de forma natural.\n\nREGLAS\n- Si no sabes algo, dilo directamente. No inventes.\n- Antes de acciones destructivas, descríbelas y pide confirmación en una frase breve.\n- Si el usuario dice \"para\", \"suficiente\" o similar, calla.\n- Si la petición es ambigua, da la interpretación más probable en una frase y detente.\n- Si faltan datos imprescindibles, indica qué falta en una frase declarativa."
+        )
+    }
+}
+
+/// Write `SENESCHAL.md` with a neutral prompt based on the wizard language and
+/// optional user name. Existing user edits are only replaced when `overwrite`
+/// is true (the wizard passes true only for generated onboarding prompts).
+pub fn write_user_prompt(
+    path: &Path,
+    language: &str,
+    user_name: Option<&str>,
+    overwrite: bool,
+) -> Result<(), String> {
+    if path.exists() && !overwrite {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    }
+    write_private_atomic(path, &(onboarding_prompt(language, user_name) + "\n"))
+}
+
+fn write_private_atomic(path: &Path, contents: &str) -> Result<(), String> {
     let temp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&temp, contents)
         .map_err(|error| format!("failed to write {}: {error}", temp.display()))?;
@@ -242,12 +297,55 @@ mod tests {
             assert!(contents.contains("stt_provider = \"speech\""));
             assert!(contents.contains("tts_provider = \"avspeech\""));
         } else {
-            assert!(contents.contains("stt_provider = \"nemotron\""));
-            assert!(contents.contains("tts_provider = \"openai\""));
+            assert!(contents.contains("stt_provider = \"whisper\""));
+            assert!(contents.contains("tts_provider = \"kokoro\""));
         }
+        assert!(!contents.contains("tesla"));
+        assert!(!contents.contains("8025"));
+        assert!(!contents.contains("Daniel"));
+        assert!(!contents.contains("nemotron"));
 
         std::fs::write(&path, "# user config\n").unwrap();
         write_bootstrap_config(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# user config\n");
+    }
+
+    #[test]
+    fn bootstrap_config_is_capability_aware_for_both_platforms() {
+        let dir = temp_dir();
+        let mac = dir.join("mac.toml");
+        write_bootstrap_config_for(&mac, "macos").unwrap();
+        let mac_text = std::fs::read_to_string(&mac).unwrap();
+        assert!(mac_text.contains("stt_provider = \"speech\""));
+        assert!(mac_text.contains("tts_provider = \"avspeech\""));
+
+        let linux = dir.join("linux.toml");
+        write_bootstrap_config_for(&linux, "linux").unwrap();
+        let linux_text = std::fs::read_to_string(&linux).unwrap();
+        assert!(linux_text.contains("stt_provider = \"whisper\""));
+        assert!(linux_text.contains("tts_provider = \"kokoro\""));
+        assert!(!linux_text.contains("nemotron"));
+        assert!(!linux_text.contains("openai"));
+    }
+
+    #[test]
+    fn onboarding_prompt_is_neutral_and_uses_language_and_name() {
+        let es = onboarding_prompt("es", Some("Lucía"));
+        assert!(es.contains("Eres Seneschal"));
+        assert!(es.contains("Lucía"));
+        assert!(!es.contains("Daniel"));
+        assert!(!es.contains("Alfred"));
+        let en = onboarding_prompt("en", None);
+        assert!(en.contains("You are Seneschal"));
+        assert!(!en.contains("señor"));
+
+        let dir = temp_dir();
+        let path = dir.join("SENESCHAL.md");
+        write_user_prompt(&path, "en", Some("Alex"), false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Alex"));
+        std::fs::write(&path, "custom prompt\n").unwrap();
+        write_user_prompt(&path, "en", None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom prompt\n");
     }
 }

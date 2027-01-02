@@ -67,6 +67,10 @@ impl AppRuntime {
         format!("http://127.0.0.1:{}", self.control_port)
     }
 
+    pub(crate) fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
     pub async fn start(&self) -> Result<(), String> {
         self.next_generation();
         self.spawn_daemon().await

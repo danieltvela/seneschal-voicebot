@@ -47,6 +47,27 @@
   const PORT_FIELDS = new Set(["control_port", "ws_port"]);
   const DEVICE_FIELDS = new Set(["audio_input_device", "audio_output_device"]);
   const BOOL_FIELDS = new Set(["llm_thinking"]);
+  /** Experimental/rarely-touched knobs live under Advanced (issue #54). */
+  const ADVANCED_FIELDS = new Set([
+    "llm_thinking",
+    "memory_budget_pct",
+    "llm_temperature",
+    "llm_max_tokens",
+    "whisper_model",
+    "parakeet_model_dir",
+    "vad_model",
+    "eot_model_path",
+    "eot_model_sha256",
+    "phonon_voice_catalog",
+    "openai_tts_url",
+    "openai_tts_voice",
+    "openai_tts_speed",
+    "device_controls_device_filter",
+    "presentation_port",
+    "presentation_host",
+    "ws_port",
+    "control_port",
+  ]);
   /** Fields backed by the model catalog (issue #35). */
   const MODEL_SELECT_FIELDS = new Set([
     "whisper_model",
@@ -140,10 +161,15 @@
     }
   }
 
-  function fieldsIn(category: string): SettingsField[] {
+  function fieldsIn(category: string, advanced = false): SettingsField[] {
     return ($settings?.fields ?? [])
       .filter((field) => field.category === category)
-      .filter(isVisible);
+      .filter(isVisible)
+      .filter((field) => ADVANCED_FIELDS.has(field.key) === advanced);
+  }
+
+  function hasAnyBasicField(): boolean {
+    return CATEGORY_ORDER.some((category) => fieldsIn(category, false).length > 0);
   }
 
   function isVisible(field: SettingsField): boolean {
@@ -285,80 +311,101 @@
       wakeWord={wakeWordFromSettings($settings)}
       mode={$status?.pipeline?.conversationMode ?? null}
     />
-    {#each CATEGORY_ORDER as category}
-      {#if fieldsIn(category).length > 0}
-        <h2>{CATEGORY_LABELS[category] ?? category}</h2>
-        <div class="fields">
-          {#each fieldsIn(category) as field (field.key)}
-            <div class="field">
-              <div class="label-row">
-                <label for={field.key}>{field.label}</label>
-                <span class="badges">
-                  <span class="badge origin {field.origin}">
-                    {originLabel(field.origin)}
-                  </span>
-                  <span class="badge tier">{tierLabel(field.tier)}</span>
+    {#snippet fieldRow(field: SettingsField)}
+          <div class="field">
+            <div class="label-row">
+              <label for={field.key}>{field.label}</label>
+              <span class="badges">
+                <span class="badge origin {field.origin}">
+                  {originLabel(field.origin)}
                 </span>
-              </div>
-
-              {#if BOOL_FIELDS.has(field.key)}
-                <input
-                  id={field.key}
-                  type="checkbox"
-                  checked={form[field.key] === true}
-                  disabled={!field.editable || saving}
-                  onchange={(event) =>
-                    setForm(field.key, event.currentTarget.checked)}
-                />
-              {:else if MODEL_SELECT_FIELDS.has(field.key) && isModelField(field.key)}
-                <select
-                  id={field.key}
-                  value={settingInputValue(field.value)}
-                  disabled={!field.editable || saving}
-                  oninput={(event) => onModelFieldInput(field, event)}
-                >
-                  {#if !modelOptionsFor(field.key).some(
-                      (option) => option.value === settingInputValue(field.value),
-                    )}
-                    <option value={settingInputValue(field.value)}>
-                      {settingInputValue(field.value) === "" ? "—" : settingInputValue(field.value)}
-                    </option>
-                  {/if}
-                  {#each modelOptionsFor(field.key) as option (option.value)}
-                    <option value={option.value}>{option.label}</option>
-                  {/each}
-                </select>
-              {:else if field.options?.length}
-                <select
-                  id={field.key}
-                  value={settingInputValue(field.value)}
-                  disabled={!field.editable || saving}
-                  oninput={(event) => setForm(field.key, event.currentTarget.value)}
-                >
-                  {#each field.options as option (option)}
-                    <option value={option}>{option}</option>
-                  {/each}
-                </select>
-              {:else}
-                <input
-                  id={field.key}
-                  type={NUMBER_FIELDS.has(field.key) || PORT_FIELDS.has(field.key)
-                    ? "number"
-                    : "text"}
-                  value={settingInputValue(field.value)}
-                  disabled={!field.editable || saving}
-                  oninput={(event) => setForm(field.key, event.currentTarget.value)}
-                />
-              {/if}
-
-              {#if fieldErrors[field.key]}
-                <p class="field-error" role="alert">{fieldErrors[field.key]}</p>
-              {/if}
+                <span class="badge tier">{tierLabel(field.tier)}</span>
+              </span>
             </div>
-          {/each}
-        </div>
-      {/if}
-    {/each}
+
+            {#if BOOL_FIELDS.has(field.key)}
+              <input
+                id={field.key}
+                type="checkbox"
+                checked={form[field.key] === true}
+                disabled={!field.editable || saving}
+                onchange={(event) =>
+                  setForm(field.key, event.currentTarget.checked)}
+              />
+            {:else if MODEL_SELECT_FIELDS.has(field.key) && isModelField(field.key)}
+              <select
+                id={field.key}
+                value={settingInputValue(field.value)}
+                disabled={!field.editable || saving}
+                oninput={(event) => onModelFieldInput(field, event)}
+              >
+                {#if !modelOptionsFor(field.key).some(
+                    (option) => option.value === settingInputValue(field.value),
+                  )}
+                  <option value={settingInputValue(field.value)}>
+                    {settingInputValue(field.value) === "" ? "—" : settingInputValue(field.value)}
+                  </option>
+                {/if}
+                {#each modelOptionsFor(field.key) as option (option.value)}
+                  <option value={option.value}>{option.label}</option>
+                {/each}
+              </select>
+            {:else if field.options?.length}
+              <select
+                id={field.key}
+                value={settingInputValue(field.value)}
+                disabled={!field.editable || saving}
+                oninput={(event) => setForm(field.key, event.currentTarget.value)}
+              >
+                {#each field.options as option (option)}
+                  <option value={option}>{option}</option>
+                {/each}
+              </select>
+            {:else}
+              <input
+                id={field.key}
+                type={NUMBER_FIELDS.has(field.key) || PORT_FIELDS.has(field.key)
+                  ? "number"
+                  : "text"}
+                value={settingInputValue(field.value)}
+                disabled={!field.editable || saving}
+                oninput={(event) => setForm(field.key, event.currentTarget.value)}
+              />
+            {/if}
+
+            {#if fieldErrors[field.key]}
+              <p class="field-error" role="alert">{fieldErrors[field.key]}</p>
+            {/if}
+          </div>
+    {/snippet}
+
+    {#if hasAnyBasicField()}
+      {#each CATEGORY_ORDER as category}
+        {#if fieldsIn(category, false).length > 0}
+          <h2>{CATEGORY_LABELS[category] ?? category}</h2>
+          <div class="fields">
+            {#each fieldsIn(category, false) as field (field.key)}
+              {@render fieldRow(field)}
+            {/each}
+          </div>
+        {/if}
+      {/each}
+    {/if}
+
+    <details class="advanced">
+      <summary>Advanced</summary>
+      <p class="muted small">Experimental and low-level knobs. These require restart unless marked otherwise.</p>
+      {#each CATEGORY_ORDER as category}
+        {#if fieldsIn(category, true).length > 0}
+          <h3>{CATEGORY_LABELS[category] ?? category}</h3>
+          <div class="fields">
+            {#each fieldsIn(category, true) as field (field.key)}
+              {@render fieldRow(field)}
+            {/each}
+          </div>
+        {/if}
+      {/each}
+    </details>
 
     {#if actionError}
       <p class="error" role="alert">{actionError}</p>
@@ -406,6 +453,27 @@
 
   h2:first-of-type {
     margin-top: 0;
+  }
+
+  h3 {
+    margin: 16px 0 8px;
+    font-size: 14px;
+    color: #d8e2ee;
+  }
+
+  .advanced {
+    margin-top: 20px;
+    padding: 12px;
+    border: 1px solid #263141;
+    border-radius: 10px;
+    background: #101317;
+  }
+
+  .advanced summary {
+    cursor: pointer;
+    color: #d8e2ee;
+    font-size: 14px;
+    font-weight: 600;
   }
 
   .fields {
