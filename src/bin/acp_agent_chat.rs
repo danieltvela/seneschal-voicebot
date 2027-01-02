@@ -1,7 +1,7 @@
 //! Debug/test TUI chat with an ACP agent via JSON-RPC 2.0 over stdio.
 //!
 //! Supports slash commands for testing the full ACP protocol surface.
-//! Uses the same configuration as the main voicebot binary (`.env` / env vars).
+//! Uses the same configuration as the main seneschal binary (`.env` / env vars).
 //! Relevant config: `AGENT_ACP_COMMAND` (default "hermes acp").
 //!
 //! Run: `cargo run --bin acp_agent_chat`
@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
 
-// Re-use library modules from the voicebot crate.
+// Re-use library modules from the seneschal crate.
 use seneschal::config::Config;
 use seneschal_common::acp_writer::{AcpWriter, JsonRpcMessage};
 

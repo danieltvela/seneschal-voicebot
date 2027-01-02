@@ -49,11 +49,11 @@ describe("listening mode presentation", () => {
   });
 
   it("parses, trims and de-duplicates every wake-word alias", () => {
-    expect(parseWakeWords(" seneschal, jardis , SENESCHAL,")).toEqual([
+    expect(parseWakeWords(" seneschal, senescal , SENESCHAL,")).toEqual([
       "seneschal",
-      "jardis",
+      "senescal",
     ]);
-    expect(effectiveWakeWords("jarvis")).toEqual(["jarvis"]);
+    expect(effectiveWakeWords("seneschal")).toEqual(["seneschal"]);
     expect(effectiveWakeWords("  ")).toEqual(["seneschal"]);
     expect(effectiveWakeWords(null)).toEqual(["seneschal"]);
   });
@@ -64,23 +64,23 @@ describe("listening mode presentation", () => {
       "the configured wake word",
     );
     expect(modeHint("ambient", "en", null)).not.toContain("seneschal");
-    expect(modeHint("ambient", "en", "seneschal,jardis")).toContain(
-      '"seneschal" or "jardis"',
+    expect(modeHint("ambient", "en", "seneschal,senescal")).toContain(
+      '"seneschal" or "senescal"',
     );
   });
 
   it("renders aliases as a disjunction instead of one comma phrase", () => {
-    expect(wakeWordPhrase("seneschal,jardis", "es")).toBe(
-      "«seneschal» o «jardis»",
+    expect(wakeWordPhrase("seneschal,senescal", "es")).toBe(
+      "«seneschal» o «senescal»",
     );
-    expect(wakeWordPhrase("seneschal,jardis", "en")).toBe(
-      '"seneschal" or "jardis"',
+    expect(wakeWordPhrase("seneschal,senescal", "en")).toBe(
+      '"seneschal" or "senescal"',
     );
-    expect(wakeWordPhrase("seneschal,jardis,jarvis", "es")).toBe(
-      "«seneschal», «jardis» o «jarvis»",
+    expect(wakeWordPhrase("seneschal,senescal,mayordomo", "es")).toBe(
+      "«seneschal», «senescal» o «mayordomo»",
     );
-    expect(wakeWordPhrase("seneschal,jardis,jarvis", "en")).toBe(
-      '"seneschal", "jardis", or "jarvis"',
+    expect(wakeWordPhrase("seneschal,senescal,mayordomo", "en")).toBe(
+      '"seneschal", "senescal", or "mayordomo"',
     );
     expect(wakeWordPhrase("seneschal", "es")).toBe("«seneschal»");
     expect(wakeWordPhrase("", "en")).toBe('"seneschal"');
@@ -90,26 +90,26 @@ describe("listening mode presentation", () => {
     const snapshot = {
       fields: [
         { key: "language", value: "en" },
-        { key: "wake_word", value: "seneschal,jardis" },
+        { key: "wake_word", value: "seneschal,senescal" },
       ],
     };
     expect(languageFromSettings(snapshot)).toBe("en");
-    expect(wakeWordFromSettings(snapshot)).toBe("seneschal,jardis");
+    expect(wakeWordFromSettings(snapshot)).toBe("seneschal,senescal");
     expect(languageFromSettings(null)).toBe("es");
   });
 
   it("explains the configured re-entry phrase and secondary-voice behavior", () => {
-    const english = modeGuide("en", "seneschal,jardis");
+    const english = modeGuide("en", "seneschal,senescal");
     expect(english.title).toBe("Listening modes");
     const englishText = english.bullets.map((bullet) => bullet.text).join(" ");
-    expect(englishText).toContain('Say "seneschal" or "jardis".');
+    expect(englishText).toContain('Say "seneschal" or "senescal".');
     expect(englishText).toContain("secondary voice");
     expect(englishText).toContain("without switching your session to Active");
 
-    const spanish = modeGuide("es", "seneschal,jardis");
+    const spanish = modeGuide("es", "seneschal,senescal");
     expect(spanish.title).toBe("Modos de escucha");
     const spanishText = spanish.bullets.map((bullet) => bullet.text).join(" ");
-    expect(spanishText).toContain("Di «seneschal» o «jardis».");
+    expect(spanishText).toContain("Di «seneschal» o «senescal».");
     expect(spanishText).toContain("voz secundaria");
     expect(spanishText).toContain("modo activo");
   });
@@ -125,8 +125,8 @@ describe("listening mode presentation", () => {
     expect(modeStatus("active", "en", "seneschal")).toBe(
       "Active — no wake word needed",
     );
-    expect(modeStatus("ambient", "en", "seneschal,jardis")).toContain(
-      'Ambient — wake word required: "seneschal" or "jardis"',
+    expect(modeStatus("ambient", "en", "seneschal,senescal")).toContain(
+      'Ambient — wake word required: "seneschal" or "senescal"',
     );
     expect(modeStatus("ambient_locked", "es", "seneschal")).toContain(
       "Ambiente bloqueado",

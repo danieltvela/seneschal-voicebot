@@ -9,7 +9,7 @@
 
 ## 1. Resumen ejecutivo
 
-Seneschal evoluciona de **voicebot con TUI embebido** a **orquestador de voz puro** que delega
+Seneschal evoluciona de **Seneschal con TUI embebido** a **orquestador de voz puro** que delega
 toda UI compleja a aplicaciones externas vía **MCP (Model Context Protocol)**. El núcleo de
 Seneschal (pipeline STT→LLM→TTS, FSM, barge-in, memoria, agentes) se mantiene sin cambios
 estructurales. Las nuevas funcionalidades que motivan este rediseño — editor de prompts

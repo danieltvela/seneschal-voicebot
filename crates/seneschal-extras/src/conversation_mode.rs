@@ -144,9 +144,9 @@ pub fn conversation_mode_status(mode: ConversationMode, hot: &HotSettings) -> St
 /// Render the configured aliases as a localized disjunction.
 ///
 /// The wake-word gate accepts **any** alias, so instructions must not read as a
-/// single comma-separated phrase ("say «seneschal, jardis»"), which implies the
-/// user has to say both. Examples: `«seneschal» o «jardis»`,
-/// `"seneschal" or "jardis"`, `"seneschal", "jardis", or "jarvis"`.
+/// single comma-separated phrase ("say «seneschal, senescal»"), which implies the
+/// user has to say both. Examples: `«seneschal» o «senescal»`,
+/// `"seneschal" or "senescal"`, `"seneschal", "senescal", or "mayordomo"`.
 fn wake_words_disjunction(hot: &HotSettings, spanish: bool) -> String {
     let words = parse_wake_words(&hot.wake_word);
     let words = if words.is_empty() {
@@ -210,25 +210,26 @@ mod tests {
     #[tokio::test]
     async fn get_explains_aliases_as_a_disjunction() {
         let shared = handle(ConversationMode::Ambient);
-        let tool = GetConversationModeTool::new(Arc::clone(&shared), hot("es", "seneschal,jardis"));
+        let tool =
+            GetConversationModeTool::new(Arc::clone(&shared), hot("es", "seneschal,senescal"));
         let reply = tool.run("{}").await;
-        assert!(reply.contains("di «seneschal» o «jardis»."), "{reply}");
+        assert!(reply.contains("di «seneschal» o «senescal»."), "{reply}");
         assert!(
-            !reply.contains("«seneschal, jardis»"),
+            !reply.contains("«seneschal, senescal»"),
             "the alias list must not read as one phrase: {reply}"
         );
 
         let tool = GetConversationModeTool::new(
             handle(ConversationMode::AmbientLocked),
-            hot("en", "seneschal,jardis"),
+            hot("en", "seneschal,senescal"),
         );
         let reply = tool.run("{}").await;
         assert!(
-            reply.contains("say \"seneschal\" or \"jardis\"."),
+            reply.contains("say \"seneschal\" or \"senescal\"."),
             "{reply}"
         );
         assert!(
-            !reply.contains("\"seneschal, jardis\""),
+            !reply.contains("\"seneschal, senescal\""),
             "the alias list must not read as one phrase: {reply}"
         );
     }
@@ -237,11 +238,11 @@ mod tests {
     async fn get_disjunction_handles_three_aliases() {
         let tool = GetConversationModeTool::new(
             handle(ConversationMode::Ambient),
-            hot("en", "seneschal,jardis,jarvis"),
+            hot("en", "seneschal,senescal,mayordomo"),
         );
         let reply = tool.run("{}").await;
         assert!(
-            reply.contains("say \"seneschal\", \"jardis\", or \"jarvis\"."),
+            reply.contains("say \"seneschal\", \"senescal\", or \"mayordomo\"."),
             "{reply}"
         );
     }
@@ -249,10 +250,10 @@ mod tests {
     #[tokio::test]
     async fn active_status_does_not_demand_a_wake_word() {
         let tool =
-            GetConversationModeTool::new(handle(ConversationMode::Active), hot("en", "jarvis"));
+            GetConversationModeTool::new(handle(ConversationMode::Active), hot("en", "mayordomo"));
         let reply = tool.run("{}").await;
         assert!(reply.contains("without a wake word"), "{reply}");
-        assert!(!reply.contains("say \"jarvis\""), "{reply}");
+        assert!(!reply.contains("say \"mayordomo\""), "{reply}");
     }
 
     #[tokio::test]

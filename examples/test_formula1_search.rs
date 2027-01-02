@@ -5,7 +5,7 @@ use std::time::Duration;
 async fn main() -> anyhow::Result<()> {
     let client = ControlClient::new("http://127.0.0.1:9001").await?;
 
-    println!("Connected to voicebot control API");
+    println!("Connected to seneschal control API");
 
     let health = client.health_check().await?;
     println!("Health check: {:?}", health);

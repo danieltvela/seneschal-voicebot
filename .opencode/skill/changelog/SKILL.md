@@ -63,7 +63,7 @@ Generate a section in this format:
 - **[#100](ISSUE_URL)**: Change the name of this project to Seneschal
 
 ### Bug Fixes
-- **[#96](ISSUE_URL)**: Voicebot says it delegates task to Hermes, but ideas nothing
+- **[#96](ISSUE_URL)**: Seneschal says it delegates task to Hermes, but ideas nothing
 - **[#97](ISSUE_URL)**: Device monitor enabled is not working
 
 ### Other

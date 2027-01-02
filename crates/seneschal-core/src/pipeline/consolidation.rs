@@ -1027,7 +1027,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(seneschal_common::settings::HotSettings {
                 language: "es".to_string(),
-                wake_word: "seneschal,jardis".to_string(),
+                wake_word: "seneschal,senescal".to_string(),
             })),
         ));
 
@@ -1055,7 +1055,7 @@ mod tests {
             "primary alias must survive consolidation: {prompt}"
         );
         assert!(
-            !prompt.contains("seneschal,jardis"),
+            !prompt.contains("seneschal,senescal"),
             "the raw alias list must never become the assistant identity: {prompt}"
         );
 

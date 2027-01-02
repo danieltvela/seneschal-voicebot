@@ -4,13 +4,13 @@
 
 **An open-source voice-first AI butler built in Rust for macOS.**
 
+> Seneschal is an independent open-source project. See [LICENSE-SENESCHAL.md](LICENSE-SENESCHAL.md) for license details.
+
 Real-time voice interaction with natural conversation flow, proactive assistance, and computer automation.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-macOS-red.svg)](https://www.apple.com/macos)
-
-> *Formerly "Jarvis Voicebot". Now Seneschal. Jarvis is a trademark of Marvel Studios/Disney. This is an independent fan project with no commercial intent. See [LICENSE-SENESCHAL.md](LICENSE-SENESCHAL.md) for full details.*
 
 </div>
 
@@ -818,7 +818,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 This project is released under the **MIT License** with **commercialization restrictions**.
 
-Jarvis is a trademark of Marvel Studios/Disney. This is an independent fan project.
+Seneschal is an independent open-source project.
 
 See [LICENSE-SENESCHAL.md](LICENSE-SENESCHAL.md) for full legal details and license terms.
 

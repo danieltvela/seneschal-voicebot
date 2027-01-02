@@ -34,7 +34,7 @@ pub const CHUNK: usize = SR / 10;
 
 // -- Model paths ------------------------------------------------------------
 
-/// Workspace root (.../voicebot) as seen from crates/seneschal-core.
+/// Workspace root (repository root) as seen from crates/seneschal-core.
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

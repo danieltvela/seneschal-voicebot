@@ -150,7 +150,7 @@ El system prompt se ensambla en orden estricto en `src/pipeline/consolidation.rs
 
 ```
 [plugin_sections.prepend]      <- plugins externos (prepend)
-[base_prompt]                  <- llm_system_prompt de config (persona Jarvis)
+[base_prompt]                  <- llm_system_prompt de config (persona de Seneschal)
 [plugin_sections.append]       <- plugins externos (append)
 [tool_section]                 <- ToolRegistry::system_prompt_section()
 [IMMUTABLE RULES]              <- profile::build_corrections_context()
@@ -163,7 +163,7 @@ El system prompt se ensambla en orden estricto en `src/pipeline/consolidation.rs
 
 **Fuente:** `SENESCHAL.md` en el directorio de trabajo (o, si no existe, en el directorio del fichero de configuración; el local tiene prioridad). Si no existe en ninguno de los dos, fallback legacy: `LLM_SYSTEM_PROMPT` y luego `llm_system_prompt` del TOML. El fichero se relee del disco en cada reconstrucción del prompt vivo (arranque, recarga de ajustes/sesión, cambio de plugin y consolidación); no se guarda en la base de datos ni en una instantánea de arranque.
 
-Persona: mayordomo digital "Jarvis" — mezcla de Jarvis (Iron Man) y Alfred (Batman). Profesional, eficiente, leal, humor seco e ironia britanica. Nunca servil.
+Persona: mayordomo digital "Seneschal". Profesional, eficiente, leal, humor seco e ironia britanica. Nunca servil.
 
 Reglas clave del prompt base:
 - **Estructura de respuesta:** empezar con frase <=10 palabras, sin relleno ("claro", "por supuesto").
@@ -465,7 +465,7 @@ El base prompt, tool section y agent section son en **espanol**. El LLM debe:
 | 12 | Language switching | EN/ES dinamico segun usuario |
 | 13 | Concision | 1-3 frases por defecto; expandir si se pide |
 | 14 | Texto "speakable" | Sin markdown, listas, simbolos, URLs, code blocks |
-| 15 | Persona consistente | "Jarvis" — "senor", humor seco, no servil |
+| 15 | Persona consistente | "Seneschal" — "señor", humor seco, no servil |
 | 16 | Memoria multi-turno | Recordar nombre, hechos, decisiones, correcciones |
 | 17 | Honestidad | No fabricar datos; declinar tareas imposibles |
 | 18 | Seguridad | Confirmar antes de acciones destructivas |

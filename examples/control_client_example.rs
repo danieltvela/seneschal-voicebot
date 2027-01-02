@@ -6,7 +6,7 @@ async fn main() -> anyhow::Result<()> {
     let client = ControlClient::new("http://127.0.0.1:8080").await?;
 
     client.health_check().await?;
-    println!("Connected to voicebot control API");
+    println!("Connected to Seneschal control API");
 
     let state = client.get_state().await?;
     println!("Current state: {}", state.state);

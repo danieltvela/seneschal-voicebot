@@ -46,9 +46,9 @@ export function effectiveWakeWords(value: unknown): string[] {
 /**
  * Render the configured aliases as a spoken disjunction.
  *
- * The wake-word gate accepts **any** alias, so `«seneschal, jardis»` (which
- * reads as one phrase) is wrong. Examples: `«seneschal» o «jardis»`,
- * `"seneschal" or "jardis"`, `"seneschal", "jardis", or "jarvis"`.
+ * The wake-word gate accepts **any** alias, so `«seneschal, senescal»` (which
+ * reads as one phrase) is wrong. Examples: `«seneschal» o «senescal»`,
+ * `"seneschal" or "senescal"`, `"seneschal", "senescal", or "mayordomo"`.
  */
 export function wakeWordPhrase(
   value: unknown,

@@ -13,7 +13,7 @@ const CUBE_H = 46;          // block height in px (original default: h:46)
 const SLAB_H = 12;          // device/db slab height
 const NS = 'http://www.w3.org/2000/svg';
 
-/* Gradient pairs — Cormallen palette: silver structure, old-gold accent.
+/* Gradient pairs — night-silver palette: silver structure, old-gold accent.
    Sides are darker than the tops so the faces read as 3D on the dark theme. */
 const GRADS = {
   orange: { top: ['#f1e3c4', '#e4cf9d'], side: ['#cba96a', '#b3904f'] },

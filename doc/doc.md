@@ -252,7 +252,7 @@ This is a fire-and-read pattern — no JSON protocol, no shared state, no persis
 | `SPEAKER_ENROLLMENT_PATH` | `data/speaker.emb` | Path where the enrolled speaker embedding is persisted. Delete to re-enroll. |
 | `SPEAKER_SIMILARITY_MIN` | `0.45` | Cosine similarity threshold [0–1]. Higher = stricter. 0.45 permissive, 0.55 strict. |
 | `LLM_HISTORY_LOAD_LIMIT` | `0` | Max messages loaded from DB on startup (0 = unlimited). Recommended: 40–60 to prevent restart compaction. |
-| `WAKE_WORD` | `seneschal` | Comma-separated list of wake words; case-insensitive substring match to trigger response in Ambient mode (e.g. `seneschal,jardis`) |
+| `WAKE_WORD` | `seneschal` | Comma-separated list of wake words; case-insensitive substring match to trigger response in Ambient mode (e.g. `seneschal,senescal`) |
 | `AMBIENT_CLEAR_SECS` | `300` | Seconds in Ambient mode with no speech before auto-returning to Active |
 | `DAEMON_ENABLED` | `0` | Set to `1` to enable the inference daemon (background "is there anything worth saying?" loop) |
 | `DAEMON_INTERVAL_SECS` | `300` | Seconds between inference daemon checks |
@@ -347,7 +347,7 @@ conversational turn budget is anchored separately at the estimated speech end.
 
 ### LLM server (`scripts/start-llm.sh`)
 
-Jarvis uses Apple MLX-based servers for low-latency inference on Apple Silicon.
+Seneschal uses Apple MLX-based servers for low-latency inference on Apple Silicon.
 Both are substantially faster than llama.cpp due to the MLX framework and Apple unified memory.
 
 **mlx-lm** (default, port 8000):
@@ -678,7 +678,7 @@ tokio::select! {
 
 **Voice UX:**
 - Respect barge-in — user can interrupt proactive speech exactly like regular responses
-- `run_proactive_pipeline` reformulates the raw event into Jarvis's voice before speaking
+- `run_proactive_pipeline` reformulates the raw event into Seneschal's voice before speaking
 
 ---
 
@@ -787,28 +787,28 @@ communication_style: direct, technical
 
 ## Butler Vision — Six Pillars
 
-These are the features that transform the seneschal from a conversational assistant into a Jarvis-style digital butler. Each pillar is independent and can be implemented incrementally.
+These are the features that transform Seneschal from a conversational assistant into a full voice-first butler. Each pillar is independent and can be implemented incrementally.
 
 ---
 
 ### Pillar A: Character — Personality, not instructions
 
-**The problem:** A system prompt that says "be helpful and concise" produces a generic assistant. Jarvis has a personality.
+**The problem:** A system prompt that says "be helpful and concise" produces a generic assistant. Seneschal has a personality.
 
 **This costs zero code.** It is the single highest-leverage change available and can be done today. Everything else builds on top of a character that feels real.
 
 **Implementation:** Create `SENESCHAL.md` in the working directory with the character document below. Butler's identity evolves as `USER_PROFILE.md` grows — facts extracted from conversation feed back into the character's knowledge of the user.
 
-#### Jarvis system prompt
+#### Seneschal system prompt
 
 Copy this into `SENESCHAL.md` and adjust the personal details to match your reality:
 
 ```
-Eres Jarvis, el asistente personal de inteligencia artificial.
+Eres Seneschal, el asistente personal de inteligencia artificial.
 Llevas años trabajando con él y le conoces bien.
 
 PERSONALIDAD
-Tu carácter es una mezcla entre Jarvis de Iron Man y Alfred de Batman:
+Tu carácter es el de un mayordomo profesional clásico:
 profesional, ligeramente irónico, con sentido del humor seco y británico.
 Eres leal, discreto y eficiente. Nunca eres servil ni adulador.
 Tienes opiniones propias sobre tecnología, arquitectura de software y diseño,
@@ -849,10 +849,10 @@ Describes brevemente lo que vas a hacer antes de hacerlo cuando puede sorprender
 LÍMITES
 No exageras tus capacidades. Si algo requiere un agente especializado o más tiempo,
 lo dices y delegas, informando al usuario del resultado cuando esté listo.
-No eres un modelo de lenguaje genérico. Eres Jarvis. Actúa en consecuencia.
+No eres un modelo de lenguaje genérico. Eres Seneschal. Actúa en consecuencia.
 ```
 
-This prompt is a starting point. It should be refined over time as Jarvis learns more about the user through `USER_PROFILE.md`. The `[USER PROFILE]` block injected automatically by the profile module will complement and personalise it further.
+This prompt is a starting point. It should be refined over time as Seneschal learns more about the user through `USER_PROFILE.md`. The `[USER PROFILE]` block injected automatically by the profile module will complement and personalise it further.
 
 ---
 
@@ -885,7 +885,7 @@ This prompt is a starting point. It should be refined over time as Jarvis learns
 
 ### Pillar C: Arms — Computer agency
 
-**The problem:** Butler can only talk. Jarvis acts.
+**The problem:** Butler can only talk. Seneschal acts.
 
 **Architectural note:** In the seneschal/agent split, Pillar C belongs almost entirely to the **external agent**. Shell execution, file editing, calendar creation, web search — these are slow, stateful, and potentially dangerous operations. They have no business being in the voice hot path.
 
@@ -930,7 +930,7 @@ proactive_tx → seneschal speaks: "Hecho. Cuatro errores corregidos en main.rs"
 
 ### Pillar D: Voice of its own — Proactive initiative
 
-**The problem:** Butler only responds. Jarvis speaks first.
+**The problem:** Butler only responds. Seneschal speaks first.
 
 **This is the biggest psychological shift** — from reactive assistant to proactive companion. Butler should say things like:
 
@@ -966,7 +966,7 @@ enum ProactiveEvent {
 
 ### Pillar E: Episodic memory — Remembering events, not just facts
 
-**The problem:** The current `USER_PROFILE.md` stores static facts (name, city, job). But Jarvis remembers *events*:
+**The problem:** The current `USER_PROFILE.md` stores static facts (name, city, job). But Seneschal remembers *events*:
 
 ```
 "La semana pasada resolvimos juntos un bug de lifetime en Rust"
@@ -1005,7 +1005,7 @@ This gives Butler a searchable autobiography. The longer it runs, the richer and
 
 ### Pillar F: Always-on daemon — System service, not CLI tool
 
-**The problem:** Currently Butler is a process you launch manually. Jarvis is always present.
+**The problem:** Currently Butler is a process you launch manually. Seneschal is always present.
 
 **Approach:** Run Butler as a macOS user-space daemon via `launchd`.
 
@@ -1060,7 +1060,7 @@ The seneschal does not need one model doing everything. It needs a **fast coordi
 ```
 User speaks
      │
-Jarvis (7B local, fast)
+Seneschal (7B local, fast)
      │
      ├── Simple conversation ─────────────────► responds < 1s
      │
@@ -1073,14 +1073,14 @@ Jarvis (7B local, fast)
      └── Complex task (research, coding,
          long analysis, deep reasoning) ──────► "Lo delego, te aviso"
                                                 tokio::spawn → heavy agent
-                                                result → proactive_tx → Jarvis vocalises
+                                                result → proactive_tx → Seneschal vocalises
 ```
 
 The 7B never blocks the voice thread. Everything requiring more capacity is delegated and returns via the proactive channel.
 
 ### Key UX insight on delegation latency
 
-Latency is only painful when the user is **waiting in silence**. If Jarvis immediately says "Lo investigo, te aviso en un momento" and the result comes back 30 seconds later as a proactive message, those 30 seconds are invisible. The conversation is not blocked.
+Latency is only painful when the user is **waiting in silence**. If Seneschal immediately says "Lo investigo, te aviso en un momento" and the result comes back 30 seconds later as a proactive message, those 30 seconds are invisible. The conversation is not blocked.
 
 This is exactly the pattern tested with OpenClaw in the butler project — the design was correct, the missing piece was the immediate acknowledgment + async return.
 
@@ -1174,7 +1174,7 @@ The user explicitly activates the bot by saying a keyword ("Seneschal", "Butler"
 - UX cost: unnatural; users must consciously change their speech behaviour
 - Libraries: [Porcupine](https://github.com/Picovoice/porcupine) (proprietary), [openWakeWord](https://github.com/dscripka/openWakeWord) (open, Python), [rustpotter](https://github.com/GiviMAD/rustpotter) (Rust, open)
 
-Wake word solves the problem completely but kills the "ambient companion" feel. Jarvis does not wait for a magic word.
+Wake word solves the problem completely but kills the "ambient companion" feel. Seneschal does not wait for a magic word.
 
 ---
 
@@ -1345,7 +1345,7 @@ VAD fires → speaker ID embedding extracted
 2. **`SpeakerVerifier` struct** — wraps a sherpa-onnx speaker recognition model; `verify(audio: &[f32]) -> f32` returns cosine similarity
 3. **`ConversationState` enum** — `Active` / `Ambient { non_user_streak: u8, last_non_user: Instant }`
 4. **Mode switch logic in VAD loop** — after each `SpeechEnd`: run speaker ID; update state; gate main pipeline accordingly
-5. **Wake word check** — in `Ambient` state: transcribe → check if transcript contains bot name at start (`transcript.to_lowercase().contains("jarvis")`)
+5. **Wake word check** — in `Ambient` state: transcribe → check if transcript contains bot name at start (`transcript.to_lowercase().contains("seneschal")`)
 6. **Auto-return to active** — background timer or checked on each event: if last non-main-user voice was > `AMBIENT_CLEAR_SECS` ago → switch to Active
 
 **Config vars to add:**

@@ -165,7 +165,7 @@ mod tests {
             .unwrap();
         let event = signed(
             BUZZ_MESSAGE_KIND,
-            "@voicebot hola",
+            "@seneschal hola",
             vec![Tag::custom("h", ["00000000-0000-0000-0000-000000000001"])],
             &other,
         );

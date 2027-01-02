@@ -1,5 +1,5 @@
 -- Fixture database for db-inspect integration tests.
--- Creates a minimal Voicebot schema plus representative rows.
+-- Creates a minimal Seneschal schema plus representative rows.
 
 PRAGMA foreign_keys = ON;
 
@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
 
 INSERT INTO messages (session_id, role, content, timestamp)
 VALUES
-    ('550e8400-e29b-41d4-a716-446655440000', 'System', 'You are Voicebot, a helpful assistant.', '2024-01-15 09:00:01'),
+    ('550e8400-e29b-41d4-a716-446655440000', 'System', 'You are Seneschal, a helpful assistant.', '2024-01-15 09:00:01'),
     ('550e8400-e29b-41d4-a716-446655440000', 'User', 'Hello, can you help me with Rust?', '2024-01-15 09:00:05'),
     ('550e8400-e29b-41d4-a716-446655440000', 'Assistant', 'Of course! What would you like to know about Rust?', '2024-01-15 09:00:06'),
     ('550e8400-e29b-41d4-a716-446655440000', 'ToolExchanges', '{"tool":"current_time","result":"2024-01-15T09:00:10Z"}', '2024-01-15 09:00:10'),
@@ -115,7 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_system_prompts_session_id ON system_prompts(sessi
 
 INSERT INTO system_prompts (session_id, content, is_active, created_at)
 VALUES
-    ('550e8400-e29b-41d4-a716-446655440001', 'You are Voicebot, a helpful assistant.', 1, '2024-01-16 10:25:00');
+    ('550e8400-e29b-41d4-a716-446655440001', 'You are Seneschal, a helpful assistant.', 1, '2024-01-16 10:25:00');
 
 -- ── FTS5 search index ──────────────────────────────────────────────────
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(

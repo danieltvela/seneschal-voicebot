@@ -62,3 +62,7 @@ nunca guarda secretos.
 Con la feature `remote`, `WS_PORT` abre el servidor WebSocket para audio
 remoto. Requiere `control` para los eventos compartidos. Consulta
 `doc/IOS_COMPANION.md` para el protocolo y las limitaciones de red.
+
+La app companion de iOS y watchOS se muestra con el nombre **Seneschal**. Sus
+identificadores de bundle, targets, nombres de permisos y metadatos usan el
+espacio de nombres `seneschal` (`org.veladan.seneschal-ios-companion*`).

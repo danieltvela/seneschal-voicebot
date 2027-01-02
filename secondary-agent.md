@@ -39,7 +39,7 @@ O baja a Qwen3.5-14B-A3B / 8B quantizado para el orquestador (más rápido aún,
 
 Usa structured output (JSON mode) obligatorio en ambos para minimizar parsing y alucinaciones.
 
-Prompts recomendados (versión lista para copiar)System prompt LLM Principal (Voicebot)
+Prompts recomendados (versión lista para copiar)System prompt LLM Principal (Seneschal)
 
 Eres Seneschal: asistente de voz ligero, natural y ultra-rápido.
 - Mantén siempre un tono conversacional y respuestas cortas para voz.

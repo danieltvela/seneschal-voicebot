@@ -15,8 +15,8 @@ Each release contains:
 
 | File | Description |
 |------|-------------|
-| `voicebot-aarch64-apple-darwin.tar.gz` | CLI, macOS Apple Silicon (M1/M2/M3/M4) |
-| `voicebot-x86_64-unknown-linux-gnu.tar.gz` | CLI, Linux x86\_64 |
+| `seneschal-aarch64-apple-darwin.tar.gz` | CLI, macOS Apple Silicon (M1/M2/M3/M4) |
+| `seneschal-x86_64-unknown-linux-gnu.tar.gz` | CLI, Linux x86\_64 |
 | `Seneschal_*.dmg` | Desktop app, macOS (per architecture) |
 | `Seneschal_*.deb` + `.sig` | Desktop app, Debian/Ubuntu (+ updater signature) |
 | `Seneschal_*.AppImage` + `.sig` | Desktop app, Linux (primary/updatable desktop package) |
@@ -160,7 +160,7 @@ GitHub Actions.
 # Requires: Xcode Command Line Tools (xcode-select --install)
 cargo build --release --bin seneschal --features speech,avspeech,tui,parakeet,eot-smart-turn
 strip target/release/seneschal
-tar -czf voicebot-aarch64-apple-darwin.tar.gz -C target/release seneschal
+tar -czf seneschal-aarch64-apple-darwin.tar.gz -C target/release seneschal
 ```
 
 ### macOS — Intel (source builds only)
@@ -182,7 +182,7 @@ sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmak
 
 cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
 strip target/release/seneschal
-tar -czf voicebot-x86_64-unknown-linux-gnu.tar.gz -C target/release seneschal
+tar -czf seneschal-x86_64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
 
 ### Linux ARM64
@@ -194,7 +194,7 @@ AWS Graviton, or an OrbStack/QEMU VM):
 sudo apt-get install -y libasound2-dev espeak-ng pkg-config build-essential cmake
 cargo build --release --bin seneschal --features kokoro,phonon,eot-smart-turn
 strip target/release/seneschal
-tar -czf voicebot-aarch64-unknown-linux-gnu.tar.gz -C target/release seneschal
+tar -czf seneschal-aarch64-unknown-linux-gnu.tar.gz -C target/release seneschal
 ```
 
 ### Desktop bundles
@@ -293,7 +293,7 @@ cargo build --release --bin seneschal --features avspeech   # macOS
 
 # 2. Package it
 strip target/release/seneschal
-tar -czf voicebot-$(rustc -vV | grep host | cut -d' ' -f2).tar.gz \
+tar -czf seneschal-$(rustc -vV | grep host | cut -d' ' -f2).tar.gz \
     -C target/release seneschal
 
 # 3. Serve locally

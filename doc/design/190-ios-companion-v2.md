@@ -14,7 +14,7 @@
 
 ## Overview
 
-Seneschal’s iOS companion (`clients/voicebot-ios-companion`) is today a thin remote mic + chat pipe: PCM over WebSocket `/ws`, partial transcript/response text, TTS playback, and a one-shot history fetch. It does not surface pipeline state, tools, system notifications, agent task lifecycle, or permission approvals—surfaces the TUI already has via `TuiEvent` (`crates/seneschal-common/src/tui_events.rs`) and that the Control API partially exposes via `ControlEvent` (`crates/seneschal-control/src/control/broadcast.rs`).
+Seneschal’s iOS companion (`clients/seneschal-ios-companion`) is today a thin remote mic + chat pipe: PCM over WebSocket `/ws`, partial transcript/response text, TTS playback, and a one-shot history fetch. It does not surface pipeline state, tools, system notifications, agent task lifecycle, or permission approvals—surfaces the TUI already has via `TuiEvent` (`crates/seneschal-common/src/tui_events.rs`) and that the Control API partially exposes via `ControlEvent` (`crates/seneschal-control/src/control/broadcast.rs`).
 
 This design turns the companion into a **mobile body of the same host agent**: dual-channel connectivity (WS audio plane + Control HTTP/SSE command/event plane), a ViewModel that mirrors pipeline + timeline semantics, and adaptive iPhone/iPad UI with accessibility. Host remains sole owner of STT→LLM→TTS, memory, tools, and agents. No pure-iOS rebuild, no cloud agent, no WAN/tunnel.
 
@@ -44,7 +44,7 @@ This design turns the companion into a **mobile body of the same host agent**: d
 | Transport | `WebSocketManager` — reconnect (5 attempts), 409 → “already connected” UX |
 | History | `HistoryClient` → `GET /control/sessions` + `.../messages`; `MessageStore` local JSON cache |
 | ViewModel | `CompanionViewModel` — chat bubbles, barge-in via WS, always-on mic stream after `session.ready` |
-| UI | `ContentView` + `ConnectionView`/`ConversationView` — title **“Voicebot”**, no status bar of pipeline state, no text composer, no mute, no timeline |
+| UI | `ContentView` + `ConnectionView`/`ConversationView` — title **“Seneschal”**, no status bar of pipeline state, no text composer, no mute, no timeline |
 | Defaults | `selectedPort` / `selectedControlPort` both **`"9090"`** — Control should default **`9001`** (see Ports) |
 | Watch | `WatchViewModel` + `WatchRelayService` (WCSession relay via iPhone); PTT-ish record/stop; no pipeline state |
 | Info.plist | `NSLocalNetworkUsageDescription`, mic, background audio; **no** explicit `NSAllowsLocalNetworking` / ATS arbitrary loads |
@@ -55,7 +55,7 @@ This design turns the companion into a **mobile body of the same host agent**: d
 2. **Permission answers are voice-FIFO only**, and the string sent back to ACP is treated as **`optionId`** (`run_agent.rs` → `{"outcome":"selected","optionId": …}`). Voice path maps STT to literal `"allow_once"` / `"reject_once"` via `map_answer_to_outcome`, while ACP options use ids like `allow` / `deny` / `always_allow` and store **display labels** (e.g. `"Allow once (allow)"`) in `PendingInteractionEntry.options` — labels are **not** optionIds.
 3. **Companion cannot mute, inject text, or show tools** despite host endpoints for mute/input/barge_in and `ToolCall` / `SystemNotification` events.
 4. **Dual ports in UX** but Control is used only for history; wrong default Control port.
-5. **Branding** still user-facing “Voicebot”.
+5. **Branding** uses the **Seneschal** product name.
 6. **`POST /control/input` ignores permission FIFO** — can start a concurrent LLM turn while an agent waits for approval.
 
 ### Why now
@@ -103,7 +103,7 @@ Alpha.8 mobile presence completes remote audio + Control API into one companion 
 | K6 | **P0–P2 = alpha.8; P3–P5 follow-up** | Visible companion without blocking on PermissionSheet / iPad / watch. |
 | K7 | **Structured ACP `option_id` contract** | Emit `options: [{id, label, kind}]`; POST `{task_id, option_id}`; voice maps yes/no → first allow-kind / first deny-kind id (like `find_allow_option`). **Never** treat display labels as ACP outcomes. 60s oneshot timeout → `cancelled` (existing `collect_acp_response`). |
 | K8 | **Structured pipeline state wire format in P0** | `state`: `idle` \| `listening` \| `thinking` \| `speaking` \| `paused` + optional `pause_reason` + `utterance_id`. Do not ship Debug-string parsing for the companion. No host “Transcribing” FSM state. |
-| K9 | **User-facing rename Voicebot → Seneschal** | Brand compliance. |
+| K9 | **User-facing product name Seneschal** | Brand consistency; bundle IDs and targets use `seneschal`. |
 | K10 | **Single remote audio client (HTTP 409); Control-only observe+text on conflict** | Keep exclusive TTS routing; alpha.8 ships Control-only mode when WS conflicts. |
 | K11 | **Host rejects text input while any permission is Pending/Resolving** | `POST /control/input` → 409 + `ControlEvent::Error`; does not answer permission and does not start a concurrent turn. Permission only via `POST /control/permission` or voice path. |
 | K12 | **Permission ownership: shared `PermissionGate` (`Arc`) in main; types in `seneschal-common`** | `PermissionOptionWire`, `PermissionPhase`, and gate/slot types live in **`seneschal-common`** (shared by extras + control without cross-deps). Main always constructs `Arc<PermissionGate>`; under `feature = "control"`, clone into `ControlState`. Gate works with control **off** (voice path). Explicit Pending → Resolving → Resolved \| TimedOut; oneshot send-failure cleans slot. |
@@ -735,7 +735,7 @@ Do **not** assume ATS exceptions already exist. Current project has local-networ
 
 1. Device QA: cleartext `http://` Control + `ws://` on LAN.
 2. If fails: add minimal `NSAppTransportSecurity` / local networking exception.
-3. Rename any “Voicebot” local-network usage string → Seneschal with branding pass.
+3. Keep local-network usage strings under the **Seneschal** product name.
 
 ### Barge-in / mute / input / permission
 
@@ -811,7 +811,7 @@ Layouts unchanged from prior revision (iPhone stack / iPad split).
 
 ### Naming
 
-Replace user-visible “Voicebot” → **“Seneschal”** (title, 409 copy, local network strings).
+All user-visible strings use **Seneschal** (title, 409 copy, local network strings).
 
 ---
 
@@ -1003,7 +1003,7 @@ Threat model: **trusted LAN, single user**.
 - `crates/seneschal-extras/src/run_agent.rs` — permission options, 60s timeout, optionId result  
 - `src/bin/acp_agent_chat.rs` — `find_allow_option`  
 - `src/main.rs` — bridges, AgentResult, AgentMilestone, permission FIFO, control/remote spawn  
-- `clients/voicebot-ios-companion/...`  
+- `clients/seneschal-ios-companion/...`
 - `doc/APPLE_WATCH_CLIENT.md`, `doc/ARCHITECTURE.md`, `ROADMAP.md`, `tasks/control-ui.md`  
 - `Agents.md`
 

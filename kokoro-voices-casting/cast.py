@@ -287,7 +287,7 @@ BEST = ["af_heart", "af_bella", "af_nicole", "af_aoede", "af_kore", "af_sarah",
 
 
 def cmd_best(args):
-    print("Las 16 mejor valoradas en VOICES.md (las que importan para un voicebot).")
+    print("Las 16 mejor valoradas en VOICES.md (las que importan para un asistente de voz).")
     run_say(BEST, args.text, args.speed, args.device, args.no_play)
 
 

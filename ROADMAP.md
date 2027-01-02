@@ -13,7 +13,7 @@ Milestones are ordered by dependency; earlier milestones unlock later ones.
 **Goal:** Stable, reliable voice pipeline. Solid architecture. Developer tooling.
 
 ### M0.1: Project Constitution & Structure ✅
-- [x] Rename binary from `voicebot` to `seneschal`
+- [x] Rename binary to `seneschal`
 - [x] Environment separation (PRO/DEV) via `SENESCHAL_ENV`
 - [x] TOML config file + env var override (+ `SENESCHAL_CONFIG_FILE`)
 - [x] QA harness: `make qa` (fmt, lint, test, e2e, build)

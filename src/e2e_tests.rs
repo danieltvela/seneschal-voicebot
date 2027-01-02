@@ -1273,7 +1273,7 @@ async fn ambient_mode_responds_when_wake_word_present() {
 async fn ambient_mode_responds_to_any_of_multiple_wake_words() {
     let h = E2eHarness::new().await;
     h.mock_llm_response("Claro, son las once.").await;
-    h.run_ambient("jardis, ¿qué hora es?", "seneschal,jardis")
+    h.run_ambient("senescal, ¿qué hora es?", "seneschal,senescal")
         .await;
 
     let sentences = h.tts_sentences();
@@ -1294,8 +1294,11 @@ async fn ambient_mode_responds_to_any_of_multiple_wake_words() {
 #[ignore]
 async fn ambient_mode_discards_utterance_matching_no_wake_word() {
     let h = E2eHarness::new().await;
-    h.run_ambient("Cuéntame algo interesante, por favor.", "seneschal,jardis")
-        .await;
+    h.run_ambient(
+        "Cuéntame algo interesante, por favor.",
+        "seneschal,senescal",
+    )
+    .await;
     assert!(
         h.tts_sentences().is_empty(),
         "expected bot to stay silent when no configured wake word matches, got: {:?}",
@@ -2191,7 +2194,7 @@ async fn e2e_conversation_mode_tools_are_authoritative_and_silent() {
     let h = E2eHarness::new().await;
     let hot = Arc::new(Mutex::new(HotSettings {
         language: "es".to_string(),
-        wake_word: "seneschal,jardis".to_string(),
+        wake_word: "seneschal,senescal".to_string(),
     }));
     {
         let mut tools = h.tools.lock().unwrap();
@@ -2217,7 +2220,7 @@ async fn e2e_conversation_mode_tools_are_authoritative_and_silent() {
 
     let reply = get("get_conversation_mode").run("{}").await;
     assert!(reply.contains("ambiente bloqueado"), "{reply}");
-    assert!(reply.contains("«seneschal» o «jardis»"), "{reply}");
+    assert!(reply.contains("«seneschal» o «senescal»"), "{reply}");
 
     let reply = get("set_conversation_mode")
         .run(r#"{"mode":"active"}"#)
@@ -2300,7 +2303,8 @@ async fn e2e_deep_worker_delegation_flow() {
     // task (> 120 chars) so the anti-#221 abbreviation is observable.
     let long_task = format!(
         "Analiza a fondo {} y dime la conclusión",
-        "el estado del repositorio voicebot incluyendo ficheros, memoria y configuración".repeat(3)
+        "el estado del repositorio seneschal incluyendo ficheros, memoria y configuración"
+            .repeat(3)
     );
     h.mock_llm_response_raw(make_sse_tool_call(
         "run_deep_task",

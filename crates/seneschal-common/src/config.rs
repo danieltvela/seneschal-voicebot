@@ -755,7 +755,7 @@ pub struct Config {
     // ── Conversation mode (ambient state machine) ─────────────────────────────
     /// Wake word(s) that trigger a response in Ambient mode (WAKE_WORD,
     /// default "seneschal"). May hold a comma-separated list (issue #228),
-    /// e.g. "seneschal,jardis". Every entry is matched as a case-insensitive
+    /// e.g. "seneschal,senescal". Every entry is matched as a case-insensitive
     /// substring against the STT transcript; the first entry is the bot's
     /// primary name, used in the LLM system prompt.
     pub wake_word: String,
@@ -2893,16 +2893,16 @@ mod tests {
     #[test]
     fn parse_wake_words_splits_and_trims() {
         assert_eq!(
-            parse_wake_words("Jarvis, Yardis"),
-            vec!["Jarvis".to_string(), "Yardis".to_string()]
+            parse_wake_words("Seneschal, Senescal"),
+            vec!["Seneschal".to_string(), "Senescal".to_string()]
         );
     }
 
     #[test]
     fn parse_wake_words_drops_empty_entries() {
         assert_eq!(
-            parse_wake_words("seneschal,, ,jardis,"),
-            vec!["seneschal".to_string(), "jardis".to_string()]
+            parse_wake_words("seneschal,, ,senescal,"),
+            vec!["seneschal".to_string(), "senescal".to_string()]
         );
     }
 
@@ -2922,14 +2922,14 @@ mod tests {
     #[test]
     fn wake_word_multiple_via_env() {
         use temp_env::with_vars;
-        with_vars([("WAKE_WORD", Some("seneschal,jardis"))], || {
+        with_vars([("WAKE_WORD", Some("seneschal,senescal"))], || {
             let config = Config::from_env().unwrap();
             assert_eq!(
                 config.wake_words(),
-                vec!["seneschal".to_string(), "jardis".to_string()]
+                vec!["seneschal".to_string(), "senescal".to_string()]
             );
             assert_eq!(config.primary_wake_word(), "seneschal");
-            assert!(config.has_wake_word("JARDIS, dime la hora"));
+            assert!(config.has_wake_word("SENESCAL, dime la hora"));
             assert!(config.has_wake_word("Seneschal, ¿qué hora es?"));
             assert!(!config.has_wake_word("hola, ¿cómo estás?"));
         });
@@ -2938,11 +2938,11 @@ mod tests {
     #[test]
     fn wake_word_single_via_env_still_works() {
         use temp_env::with_vars;
-        with_vars([("WAKE_WORD", Some("jarvis"))], || {
+        with_vars([("WAKE_WORD", Some("seneschal"))], || {
             let config = Config::from_env().unwrap();
-            assert_eq!(config.wake_words(), vec!["jarvis".to_string()]);
-            assert_eq!(config.primary_wake_word(), "jarvis");
-            assert!(config.has_wake_word("Hey JARVIS"));
+            assert_eq!(config.wake_words(), vec!["seneschal".to_string()]);
+            assert_eq!(config.primary_wake_word(), "seneschal");
+            assert!(config.has_wake_word("Hey SENESCHAL"));
             assert!(!config.has_wake_word("good morning"));
         });
     }

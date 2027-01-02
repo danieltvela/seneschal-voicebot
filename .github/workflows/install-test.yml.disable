@@ -32,13 +32,13 @@
 #         with:
 #           context: .
 #           file: .gitea/install-test/Dockerfile
-#           tags: voicebot-install-test:latest
+#           tags: seneschal-install-test:latest
 #           load: true
 #           cache-from: type=gha
 #           cache-to: type=gha,mode=max
 
 #       - name: Run the smoke test
-#         run: docker run --rm voicebot-install-test:latest
+#         run: docker run --rm seneschal-install-test:latest
 
 #       - name: Re-run with host audio (best-effort)
 #         run: |
@@ -46,7 +46,7 @@
 #               echo "Host /dev/snd available — re-running with audio passthrough"
 #               docker run --rm \
 #                   --device /dev/snd:/dev/snd \
-#                   voicebot-install-test:latest
+#                   seneschal-install-test:latest
 #           else
 #               echo "No /dev/snd on host (headless runner) — single run only"
 #           fi

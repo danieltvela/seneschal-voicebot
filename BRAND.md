@@ -1,14 +1,15 @@
 # Seneschal — Brand & Logo Guide
 
 Visual identity for **Seneschal**, a mono-user voice AI assistant.
-The name and mark are inspired by the **Steward of Gondor** (Tolkien's
-*Lord of the Rings*): the seneschal serves the king — and in this project,
-**the user is the king**. The Steward's banner is a **plain white standard
-with no house shield or emblem**, which is exactly the restraint this mark
-embodies.
+The name **Seneschal** comes from the historic office of steward: a trusted
+administrator who manages a household on behalf of its owner. In this project,
+**the user is the sovereign** and the assistant serves. The mark is a **plain
+white standard with no shield or emblem**, expressing that restraint.
 
-> Trademark note: "Jarvis®" is a trademark of Marvel Studios/Disney. This is
-> an independent fan project and is referred to only as **Seneschal**.
+Seneschal is an independent open-source project. It is not affiliated with or
+endorsed by any entertainment franchise. Brand provenance and legal-notice
+details live in [`LICENSE-SENESCHAL.md`](LICENSE-SENESCHAL.md) and the brand
+research record in [`doc/BRANDING.md`](doc/BRANDING.md).
 
 ## Logo files
 
@@ -22,9 +23,8 @@ embodies.
 ## The mark
 
 The icon is a **plain white banner** hung from a bar, with a swallowtail lower
-edge and **no emblem** — faithful to the Steward of Gondor's sigil. It
-deliberately avoids crowns, shields, or crests: the steward bears no kingly
-device.
+edge and **no emblem**. It deliberately avoids crowns, shields, or crests: the
+mark represents service and stewardship, not sovereignty.
 
 ## Color
 
@@ -71,11 +71,26 @@ Keep to **one** foreground color plus the background; no extra palette.
 - Rotate, skew, or outline the banner.
 - Reorder icon/wordmark or change the gap arbitrarily.
 
-## Licensing
+## Licensing and brand decisions
 
-- Logo artwork: released under **CC BY 4.0** (attribution: Seneschal project).
-- Typeface: Inter is licensed under the **SIL Open Font License (OFL)**.
-- The project code retains its own separate license.
+Decisions recorded under issue #61 (see [`doc/BRANDING.md`](doc/BRANDING.md)):
+
+- **Logo artwork:** released under **CC BY 4.0** (attribution: Seneschal
+  project). Because CC BY 4.0 permits commercial reuse with attribution, the
+  existing SVG artwork is **not** treated as an exclusive commercial brand
+  asset. We will not claim exclusive rights in the published artwork.
+- **Name and wordmark:** the Seneschal name/wordmark is the project identity;
+  third parties should not use it as the name of a competing product. No
+  trademark registration or legal clearance is claimed by this repository.
+- **Future commercial packaging:** if a commercial product needs an exclusive
+  visual identity, commission a distinct app-store icon/wordmark and obtain
+  formal trademark clearance before release. Do not rely on the CC BY 4.0 mark
+  as a reserved commercial logo.
+- **Typeface:** Inter is licensed under the **SIL Open Font License (OFL)**.
+- The project code retains its own separate license in
+  [`LICENSE-SENESCHAL.md`](LICENSE-SENESCHAL.md).
+- **App Store / iOS metadata:** no upload should occur before the `seneschal`
+  bundle-ID, target, permission-string and metadata review is complete.
 
 ## Generating raster exports
 

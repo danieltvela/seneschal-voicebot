@@ -3,7 +3,7 @@ LFM2.5-Audio — OpenAI-compatible audio chat completions server (mlx-audio back
 
 Implements POST /v1/chat/completions accepting audio input_audio parts and
 returning base64-encoded WAV audio in the response, matching the format expected
-by the Rust voicebot's LFMModel client.
+by the Rust Seneschal LFMModel client.
 
 Usage:
     python provider/server.py

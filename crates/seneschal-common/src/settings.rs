@@ -17,7 +17,7 @@ use crate::config::{Config, SeneschalEnv};
 pub struct HotSettings {
     pub language: String,
     /// Raw effective `WAKE_WORD` value, not just the first alias: it may be a
-    /// comma-separated list such as `seneschal,jardis`.
+    /// comma-separated list such as `seneschal,senescal`.
     pub wake_word: String,
 }
 

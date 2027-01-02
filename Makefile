@@ -17,6 +17,7 @@
 #   make test-phonon  — ignored Phonon live tests (needs models/phonon-40m-es)
 #   make test-stt-openai — ignored OpenAI-compatible STT tests + #217 audit (needs service on :8024)
 #   make build      — cargo build --features full (+ speech,avspeech on macOS)
+#   make brand-check — check public surfaces for residual third-party/legacy names
 #   make audit      — cargo audit (needs cargo-audit)
 #   make coverage   — cargo llvm-cov summary (needs cargo-llvm-cov)
 #   make help       — print this list
@@ -27,7 +28,7 @@
 SHELL := /usr/bin/env bash
 QA    := bash scripts/qa.sh
 
-.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build audit coverage
+.PHONY: help qa qa-fast qa-full fmt lint test test-ci test-e2e test-barge-in test-stt test-stt-nemotron test-llm test-openai test-phonon test-stt-openai build brand-check audit coverage
 
 help:
 	@printf 'Seneschal QA targets:\n'
@@ -47,6 +48,7 @@ help:
 	@printf '  make test-phonon  ignored Phonon live tests (needs local Phonon checkpoints)\n'
 	@printf '  make test-stt-openai  ignored OpenAI-compatible STT tests + #217 audit (needs :8024)\n'
 	@printf '  make build      cargo build --features full (+ speech,avspeech on macOS)\n'
+	@printf '  make brand-check  check public surfaces for residual third-party/legacy names\n'
 	@printf '  make audit      cargo audit (needs cargo-audit)\n'
 	@printf '  make coverage   cargo llvm-cov summary (needs cargo-llvm-cov)\n'
 	@printf '  make help       this list\n'
@@ -73,5 +75,6 @@ test-phonon:
 	@cargo test -p seneschal-core --features phonon --test phonon_live -- --ignored --nocapture
 test-stt-openai: ; @$(QA) test-stt-openai
 build:      ; @$(QA) build
+brand-check: ; @bash scripts/check-branding.sh
 audit:      ; @$(QA) audit
 coverage:   ; @$(QA) coverage

@@ -2,7 +2,7 @@
 
 **Fecha:** 5 de Abril de 2026  
 **Proyecto:** Seneschal (Rust)  
-**Referencia:** [Voicebot Article](https://x.com/danieltvela/status/2033972678197997743)
+**Referencia:** [Seneschal Article](https://x.com/danieltvela/status/2033972678197997743)
 
 ---
 

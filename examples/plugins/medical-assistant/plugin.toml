@@ -1,4 +1,4 @@
-# Medical Assistant Plugin for Voicebot
+# Medical Assistant Plugin for Seneschal
 # A reference example showing all plugin system capabilities.
 
 name = "medical_assistant"

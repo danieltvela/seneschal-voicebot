@@ -345,9 +345,9 @@ mod tests {
     use std::path::PathBuf;
 
     async fn fixture_state() -> AppState {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/voicebot.db");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/seneschal.db");
         let temp_dir = tempfile::tempdir().unwrap();
-        let db_path = temp_dir.path().join("voicebot.db");
+        let db_path = temp_dir.path().join("seneschal.db");
         std::fs::copy(&fixture, &db_path).unwrap();
         // Leak the temp dir so the database file remains accessible for the
         // lifetime of the test. This is acceptable in test code.

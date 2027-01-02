@@ -34,9 +34,9 @@
      inkscape:window-maximized="0"
      inkscape:current-layer="svg1" />
   <title
-     id="title1">Seneschal icon — the white banner of the Steward of Gondor</title>
+     id="title1">Seneschal icon — plain white standard banner</title>
   <desc
-     id="desc1">A plain white standard on a hanging bar, swallowtail lower edge, no house emblem — the sigil of the Steward of Gondor. Designed for an AI voice assistant that serves the user as its king.</desc>
+     id="desc1">A plain white standard on a hanging bar, swallowtail lower edge, no emblem — a restrained mark for an AI voice assistant that serves its user.</desc>
   <!--
     Icon only. The banner is drawn as `currentColor` so it adapts to any
     background (light or dark). For a faithful "white banner" on dark UIs,

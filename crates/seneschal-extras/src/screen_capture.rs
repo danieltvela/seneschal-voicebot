@@ -71,13 +71,13 @@ fn diagnose(err_msg: &str, stderr: &str) -> String {
              3. Disconnect and reconnect your SSH session so the new\n\
                 permissions take effect\n\
              4. Try the screenshot again\n\n\
-             Alternatively, run Voicebot directly from a local terminal on\n\
+             Alternatively, run Seneschal directly from a local terminal on\n\
              the machine where the display is attached.",
         );
     } else {
         msg.push_str(
             "Open System Settings → Privacy & Security → Screen Recording\n\
-             and enable it for your terminal app.  Restart Voicebot afterwards.",
+             and enable it for your terminal app.  Restart Seneschal afterwards.",
         );
     }
 

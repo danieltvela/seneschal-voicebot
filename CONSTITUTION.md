@@ -10,17 +10,20 @@ contributor may override them implicitly.
 ## I. Identity
 
 ### 1. Name
-The project is **Seneschal**. The name is inspired by the Steward of Gondor:
-the seneschal serves the king, and **the user is the king**.
+The project is **Seneschal**. The name comes from the historic office of
+seneschal — a trusted steward who manages a household — and **the user is the
+sovereign** the assistant serves.
 
-- **Never** refer to the project as "Jarvis" or "Hive." Jarvis(R) is a trademark of
-  Marvel Studios/Disney. This is an independent fan project.
+- Refer to the project only as **Seneschal** (the legacy repository slug is
+  `seneschal-voicebot`). It is an independent
+  project, not affiliated with or endorsed by any third-party franchise; see
+  `LICENSE-SENESCHAL.md` for legal notices.
 - The binary is `seneschal`. The repository is `seneschal-voicebot`. The config
   prefix in env vars is `SENESCHAL_`.
 
 ### 2. Brand
-- Banner mark: plain white standard, swallowtail, no emblem — faithful to
-  the Steward's sigil (see `BRAND.md`).
+- Banner mark: plain white standard, swallowtail, no emblem — a restrained
+  stewardship symbol (see `BRAND.md`).
 - Logo files: `assets/logo.svg` (lockup), `assets/logo-icon.svg` (icon),
   `assets/logo-wordmark.svg` (wordmark).
 - Colors: `currentColor` theming; `#FFFFFF` on dark, `#0B1220` on light.

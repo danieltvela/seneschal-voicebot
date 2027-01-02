@@ -276,11 +276,11 @@ import requests
 URL = sys.argv[1]
 MODEL = sys.argv[2]
 
-SYSTEM_PROMPT = """You are Jarvis, a digital butler..."""  # Copy from seneschal.pro.toml
+SYSTEM_PROMPT = """You are Seneschal, a digital butler..."""  # Copy from seneschal.pro.toml
 
 HISTORY = [
     {"role": "system", "content": SYSTEM_PROMPT},
-    {"role": "user", "content": "Hello Jarvis"},
+    {"role": "user", "content": "Hello Seneschal"},
     {"role": "assistant", "content": "Good morning, sir. How can I help you?"},
     {"role": "user", "content": "What's the weather like today?"},
     {"role": "assistant", "content": "I don't have access to weather data right now, sir."},

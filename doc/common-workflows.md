@@ -17,7 +17,7 @@ export WS_PORT=9090
 export CONTROL_PORT=9001
 cargo run --features "remote,control,tui" --release
 
-# Client: open clients/voicebot-ios-companion in Xcode
+# Client: open clients/seneschal-ios-companion in Xcode
 # Connect with host IP, WS 9090, Control 9001
 ```
 

@@ -21,7 +21,7 @@ const ES: &str = "models/phonon-40m-es";
 const MULTILINGUAL: &str = "models/phonon-40m-multilingual";
 const CATALOG: &str = "models/phonon-voices-es/voices.jsonl";
 
-/// Workspace root (.../voicebot) as seen from crates/seneschal-core.
+/// Workspace root (repository root) as seen from crates/seneschal-core.
 ///
 /// Cargo runs each integration test with the crate directory as cwd, so plain
 /// `models/...` paths would look under `crates/seneschal-core/models` and every

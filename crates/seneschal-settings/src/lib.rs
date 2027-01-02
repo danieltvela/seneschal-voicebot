@@ -1160,17 +1160,17 @@ pub(crate) mod tests {
             runtime.block_on(async {
                 let (service, _tts, _output, hot, mut hot_rx) = service_with_file(&path);
                 let patch: SettingsPatch = serde_json::from_value(json!({
-                    "wake_word": "seneschal,jardis"
+                    "wake_word": "seneschal,senescal"
                 }))
                 .unwrap();
 
                 service.apply(&patch).await.unwrap();
 
-                assert_eq!(hot.lock().unwrap().wake_word, "seneschal,jardis");
-                assert_eq!(hot_rx.recv().await.unwrap().wake_word, "seneschal,jardis");
+                assert_eq!(hot.lock().unwrap().wake_word, "seneschal,senescal");
+                assert_eq!(hot_rx.recv().await.unwrap().wake_word, "seneschal,senescal");
                 let config = service.config.read().await;
                 assert!(config.has_wake_word("seneschal, ¿qué hora es?"));
-                assert!(config.has_wake_word("jardis, despierta"));
+                assert!(config.has_wake_word("senescal, despierta"));
                 assert_eq!(config.primary_wake_word(), "seneschal");
             });
         });
@@ -1308,7 +1308,7 @@ pub(crate) mod tests {
                     "kokoro_voice": "ef_dora",
                     "kokoro_speed": 1.4,
                     "language": "en",
-                    "wake_word": "jardis",
+                    "wake_word": "senescal",
                     "output_volume": 0.25
                 }))
                 .unwrap();
@@ -1320,14 +1320,14 @@ pub(crate) mod tests {
                 assert_eq!(config.kokoro_voice, "ef_dora");
                 assert_eq!(config.kokoro_speed, 1.4);
                 assert_eq!(config.language, "en");
-                assert_eq!(config.wake_word, "jardis");
+                assert_eq!(config.wake_word, "senescal");
                 drop(config);
 
                 assert_eq!(output.volume(), 0.25);
                 let applied = hot.lock().unwrap().clone();
                 assert_eq!(applied.language, "en");
-                assert_eq!(applied.wake_word, "jardis");
-                assert_eq!(hot_rx.recv().await.unwrap().wake_word, "jardis");
+                assert_eq!(applied.wake_word, "senescal");
+                assert_eq!(hot_rx.recv().await.unwrap().wake_word, "senescal");
 
                 let persisted = std::fs::read_to_string(&path).unwrap();
                 assert!(persisted.contains("# user comment"));

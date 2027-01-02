@@ -1,6 +1,6 @@
 # iOS Companion (Seneschal)
 
-Guide for the **iOS / watchOS companion** in `clients/voicebot-ios-companion/`: a mobile presence of the same Seneschal agent that runs on the host (Mac). The host remains the brain (STT → LLM → TTS, memory, tools, agents). The phone is I/O, observability, and light control on the **LAN**.
+Guide for the **iOS / watchOS companion** in `clients/seneschal-ios-companion/`: a mobile presence of the same Seneschal agent that runs on the host (Mac). The host remains the brain (STT → LLM → TTS, memory, tools, agents). The phone is I/O, observability, and light control on the **LAN**.
 
 > **Design source:** issue [#190](http://tesla.local:3000/danielvela/seneschal-voicebot/issues/190) and `doc/design/190-ios-companion-v2.md`.  
 > **Watch constraints:** [APPLE_WATCH_CLIENT.md](APPLE_WATCH_CLIENT.md) (TN3135, PTT, iPhone relay).
@@ -116,7 +116,7 @@ POST must send **`option_id`** (`allow`), never the label string.
 
 ## iOS app map
 
-Path: `clients/voicebot-ios-companion/`
+Path: `clients/seneschal-ios-companion/`
 
 | Module | Role |
 |--------|------|
@@ -140,7 +140,7 @@ Path: `clients/voicebot-ios-companion/`
 - **Regular** (iPad width): conversation + live timeline column; max readable widths.
 - **Token de-dupe:** when Control is up, prefer `llm_token` / `llm_done`; buffer WS `response.text` briefly.
 - **Background:** stop mic capture; TTS playback may continue (`UIBackgroundModes` audio).
-- **Branding:** user-facing name **Seneschal** (not Jarvis/Voicebot product strings).
+- **Branding:** user-facing name **Seneschal**; bundle IDs, targets and permission strings all use the `seneschal` namespace.
 
 ---
 
@@ -184,10 +184,10 @@ Path: `clients/voicebot-ios-companion/`
 ### Automated tests (client)
 
 ```bash
-cd clients/voicebot-ios-companion
-xcodebuild test -scheme voicebot-ios-companion \
+cd clients/seneschal-ios-companion
+xcodebuild test -scheme seneschal-ios-companion \
   -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.3.1' \
-  -only-testing:voicebot-ios-companionTests
+  -only-testing:seneschal-ios-companionTests
 ```
 
 Covers: `RemoteMessage`, ControlEvent fixtures, TimelineItem mapping, AdaptiveLayout, permission option_id contract.

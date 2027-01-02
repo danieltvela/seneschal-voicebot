@@ -121,13 +121,13 @@ jobs:
         run: |
           BIN="target/${{ matrix.target }}/release/seneschal"
           strip "$BIN"
-          tar -czf "voicebot-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" seneschal
-          shasum -a 256 "voicebot-${{ matrix.target }}.tar.gz" > "voicebot-${{ matrix.target }}.tar.gz.sha256"
+          tar -czf "seneschal-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" seneschal
+          shasum -a 256 "seneschal-${{ matrix.target }}.tar.gz" > "seneschal-${{ matrix.target }}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: voicebot-${{ matrix.target }}
-          path: voicebot-${{ matrix.target }}.tar.gz*
+          name: seneschal-${{ matrix.target }}
+          path: seneschal-${{ matrix.target }}.tar.gz*
           if-no-files-found: error
           retention-days: 1
 
@@ -166,13 +166,13 @@ jobs:
         run: |
           BIN="${CARGO_TARGET_DIR}/release/seneschal"
           strip "$BIN"
-          tar -czf "voicebot-x86_64-unknown-linux-gnu.tar.gz" -C "${CARGO_TARGET_DIR}/release" seneschal
-          sha256sum "voicebot-x86_64-unknown-linux-gnu.tar.gz" > "voicebot-x86_64-unknown-linux-gnu.tar.gz.sha256"
+          tar -czf "seneschal-x86_64-unknown-linux-gnu.tar.gz" -C "${CARGO_TARGET_DIR}/release" seneschal
+          sha256sum "seneschal-x86_64-unknown-linux-gnu.tar.gz" > "seneschal-x86_64-unknown-linux-gnu.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: voicebot-x86_64-unknown-linux-gnu
-          path: voicebot-x86_64-unknown-linux-gnu.tar.gz*
+          name: seneschal-x86_64-unknown-linux-gnu
+          path: seneschal-x86_64-unknown-linux-gnu.tar.gz*
           if-no-files-found: error
           retention-days: 1
 
@@ -303,8 +303,8 @@ jobs:
         run: |
           TAG="${{ github.ref_name }}"
           gh release upload "${TAG}" \
-            artifacts/voicebot-*.tar.gz \
-            artifacts/voicebot-*.tar.gz.sha256 \
+            artifacts/seneschal-*.tar.gz \
+            artifacts/seneschal-*.tar.gz.sha256 \
             install.sh --clobber
 
       - name: Verify desktop release assets

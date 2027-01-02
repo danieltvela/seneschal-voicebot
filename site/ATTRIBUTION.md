@@ -38,5 +38,5 @@ his implementation is). Do not publish his code or lessons without consent.
 
 Decision: rewrite the engine instead of publishing his code. The public-facing
 course lives in `site/learn/` — a from-scratch viewer (own isometric SVG renderer
-+ UI, Cormallen theme) rendering our seven lessons from `site/learn/js/lessons-data.js`.
++ UI, night-silver theme) rendering our seven lessons from `site/learn/js/lessons-data.js`.
 Served by `seneschal-site.service` (:8124).

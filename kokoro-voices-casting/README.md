@@ -20,7 +20,7 @@ Seneschal del padre.
 ## Instalación (una vez)
 
 ```bash
-cd ~/projects/ai/voicebot/kokoro-voices-casting
+cd ~/projects/ai/seneschal/kokoro-voices-casting
 ./setup.sh
 ```
 
@@ -81,7 +81,7 @@ Tres formas de conseguir voz propia, de barata a definitiva:
    nombradas a partir de 8,6 h de audio en una GPU. Para castellano: grabarte
    a ti mismo en sala tranquila, o corpora con licencia (Mozilla Common Voice
    `es-ES` es CC0; CVC/IULML son no comerciales). Salida: un `.pth` + `.pt`
-   cien por cien compatibles con este casting y con el voicebot.
+   cien por cien compatibles con este casting y con Seneschal.
 
 Detalles:
 
@@ -117,7 +117,7 @@ uv pip install 'misaki[ja,zh]'
 Una vez elijas, la selección vive en una sola línea: el `.pt` elegido
 (`voices/af_heart.pt`, 500 KB) + `kokoro-v1_0.pth` es exactamente lo que
 cualquier backend Kokoro (incluido el `KModel` de Python y su homónimo
-Rust/ONNX del voicebot) necesita para hablar con esa voz.
+Rust/ONNX de Seneschal) necesita para hablar con esa voz.
 
 ## Grados (VOICES.md oficial, resumen)
 

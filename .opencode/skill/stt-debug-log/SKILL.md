@@ -1,6 +1,6 @@
 ---
 name: stt-debug-log
-description: Quick grep for STT pipeline events from voicebot.pro.log. Use when debugging STT provider issues, VAD state, speech detection, transcription timing, or end_audio behavior.
+description: Quick grep for STT pipeline events from seneschal.pro.log. Use when debugging STT provider issues, VAD state, speech detection, transcription timing, or end_audio behavior.
 ---
 
 ## Use This Skill
@@ -14,7 +14,7 @@ Then describe what you're looking for (e.g., "check if VAD confirmed speech", "s
 ## Command
 
 ```bash
-grep -E "(stt|Speech|Partial|Detect|Finish|end_audio|VAD|silence|accumul|confirm|SpeechEnd|Segment)" voicebot.pro.log | tail -40
+grep -E "(stt|Speech|Partial|Detect|Finish|end_audio|VAD|silence|accumul|confirm|SpeechEnd|Segment)" seneschal.pro.log | tail -40
 ```
 
 ## What Each Pattern Shows
@@ -54,11 +54,11 @@ Look for `Task finished: true` followed by new `accumul` entries. If no new accu
 ## Full Log (if tail -40 isn't enough)
 
 ```bash
-grep -E "(stt|Speech|Partial|Detect|Finish|end_audio|VAD|silence|accumul|confirm)" voicebot.pro.log
+grep -E "(stt|Speech|Partial|Detect|Finish|end_audio|VAD|silence|accumul|confirm)" seneschal.pro.log
 ```
 
 ## Clear Log (before fresh test)
 
 ```bash
-> voicebot.pro.log
+> seneschal.pro.log
 ```
