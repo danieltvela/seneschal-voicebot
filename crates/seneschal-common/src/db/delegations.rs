@@ -51,7 +51,7 @@ impl DelegationStatus {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "running" => Self::Running,
             "recovering" => Self::Recovering,
@@ -99,7 +99,7 @@ impl DeliveryStatus {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "not_required" => Self::NotRequired,
             "pending" => Self::Pending,
@@ -129,7 +129,7 @@ impl ExecutionKind {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "in_process" => Self::InProcess,
             "external_session" => Self::ExternalSession,
@@ -157,7 +157,7 @@ impl RecoveryPolicy {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "no_retry" => Self::NoRetry,
             "resume_original_request" => Self::ResumeOriginalRequest,
@@ -193,7 +193,7 @@ impl DelegationKind {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "deep_worker" => Self::DeepWorker,
             "acp" => Self::Acp,
@@ -458,11 +458,11 @@ pub(crate) async fn migrate(pool: &SqlitePool) -> Result<()> {
 // ── Row mapping ───────────────────────────────────────────────────────────────
 
 fn parse_status(value: &str) -> DelegationStatus {
-    DelegationStatus::from_str(value).unwrap_or(DelegationStatus::Interrupted)
+    DelegationStatus::parse(value).unwrap_or(DelegationStatus::Interrupted)
 }
 
 fn parse_delivery(value: &str) -> DeliveryStatus {
-    DeliveryStatus::from_str(value).unwrap_or(DeliveryStatus::NotRequired)
+    DeliveryStatus::parse(value).unwrap_or(DeliveryStatus::NotRequired)
 }
 
 fn opt_text(row: &SqliteRow, column: &str) -> Option<String> {
@@ -477,9 +477,9 @@ fn row_to_record(row: &SqliteRow) -> DelegationRecord {
     DelegationRecord {
         delegation_id: row.try_get("delegation_id").unwrap_or_default(),
         backend: row.try_get("backend").unwrap_or_default(),
-        kind: DelegationKind::from_str(&row.try_get::<String, _>("kind").unwrap_or_default())
+        kind: DelegationKind::parse(&row.try_get::<String, _>("kind").unwrap_or_default())
             .unwrap_or(DelegationKind::Cli),
-        execution_kind: ExecutionKind::from_str(
+        execution_kind: ExecutionKind::parse(
             &row.try_get::<String, _>("execution_kind")
                 .unwrap_or_default(),
         )
@@ -498,7 +498,7 @@ fn row_to_record(row: &SqliteRow) -> DelegationRecord {
         ),
         correlation_id: row.try_get("correlation_id").unwrap_or_default(),
         idempotency_key: row.try_get("idempotency_key").unwrap_or_default(),
-        recovery_policy: RecoveryPolicy::from_str(
+        recovery_policy: RecoveryPolicy::parse(
             &row.try_get::<String, _>("recovery_policy")
                 .unwrap_or_default(),
         )

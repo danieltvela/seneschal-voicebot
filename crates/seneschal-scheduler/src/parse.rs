@@ -96,11 +96,9 @@ pub fn parse_duration_ms(raw: &str) -> Result<i64, String> {
         total_ms += value * multiplier;
         found = true;
     }
-    if !found {
-        if let Ok(seconds) = text.trim().parse::<f64>() {
-            total_ms = seconds * 1_000.0;
-            found = true;
-        }
+    if !found && let Ok(seconds) = text.trim().parse::<f64>() {
+        total_ms = seconds * 1_000.0;
+        found = true;
     }
     if !found {
         return Err(format!(

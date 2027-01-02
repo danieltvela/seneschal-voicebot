@@ -89,22 +89,19 @@ impl JobStatus {
 
 /// Recurrence rule. The wall-clock local time of the original `due_at` is
 /// preserved for calendar rules across DST transitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Recurrence {
+    #[default]
     Once,
-    EveryMinutes { minutes: u32 },
+    EveryMinutes {
+        minutes: u32,
+    },
     Hourly,
     Daily,
     Weekdays,
     Weekly,
     Monthly,
-}
-
-impl Default for Recurrence {
-    fn default() -> Self {
-        Self::Once
-    }
 }
 
 impl Recurrence {

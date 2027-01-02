@@ -2540,7 +2540,6 @@ done
             recovery_policy:
                 seneschal_common::db::delegations::RecoveryPolicy::ResumeOriginalRequest,
             delivery_required: true,
-            ..Default::default()
         };
         db.start_delegation(&new).await.expect("start delegation");
 
@@ -3402,7 +3401,6 @@ done
             recovery_policy:
                 seneschal_common::db::delegations::RecoveryPolicy::ResumeOriginalRequest,
             delivery_required: true,
-            ..Default::default()
         };
         db.start_delegation(&new).await.expect("start delegation");
 

@@ -76,7 +76,7 @@ impl ActionClass {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "read" => Self::Read,
             "reversible_write" => Self::ReversibleWrite,
