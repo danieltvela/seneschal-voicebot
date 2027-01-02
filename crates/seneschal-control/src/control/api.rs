@@ -1461,7 +1461,7 @@ mod tests {
     #[tokio::test]
     async fn onboarding_test_llm_reports_unreachable_endpoint() {
         let (state, _db_dir) = build_state(PipelineState::Idle).await;
-        let response = router(state)
+        let response = test_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")

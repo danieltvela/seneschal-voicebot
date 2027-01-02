@@ -61,7 +61,9 @@ stt_realtime_partials = true
 # turn boundary: a renewed onset within the commit grace merges into the same
 # logical turn. `command` keeps the old snappy behaviour; `dictation` is for
 # long monologues; `legacy` dispatches every acoustic segment immediately.
-turn_policy = "conversation"
+# Conservative default until corpus evidence approves conversational/adaptive
+# behavior and Smart Turn activation (see doc/voice-quality-evaluation.md).
+turn_policy = "legacy"
 # Total commit budget anchored at the estimated real speech end (VAD/ASR time
 # counts). VAD silence + post-roll + ASR already consume ~0.9 s, so 2000 ms
 # leaves a real pause window. A matching live partial never shortens it.
@@ -74,6 +76,9 @@ turn_explicit_wait_ms = 12000
 turn_eot_p_high = 0.70
 turn_eot_p_low = 0.35
 # Optional pinned Smart Turn v3.2 ONNX artifact. Empty disables the scorer.
+# Activation requires both the pinned model/SHA and explicit corpus evidence;
+# twice-opt-in via EOT_ACTIVATION_ENABLED=1 (restart tier, non-secret).
+eot_activation_enabled = false
 # eot_model_path = "models/smart-turn-v3.2-cpu.onnx"
 # eot_model_sha256 = "<64-char-sha256>"
 # Listener fillers and re-engage prompts are disabled by default. Silence is
@@ -89,7 +94,7 @@ reengage_phrase = "¿Quieres continuar?"
 # `vad` = cancel on every onset (historical). `adaptive` = duck playback at
 # onset and use Parakeet/live partials to cancel only on real content; neutral
 # fillers such as "mmm" keep the assistant running.
-interruption_mode = "adaptive"
+interruption_mode = "vad"
 interruption_min_ms = 600
 # Deprecated: in-session pause EMA is disabled; the commit budget is anchored
 # at the real end of speech instead.
@@ -390,7 +395,17 @@ s_dream_l2_min_messages = 50
 s_dream_jsonl_dir = "data/archives"
 
 # ── Remote device (WebSocket) ─────────────────────────────────────────────────
-ws_port = 9090
+# Disabled by default. When set, WS_HOST defaults to 127.0.0.1 and
+# WS_ACCESS_TOKEN (>=32 chars) is required.
+# ws_port = 9090
+# ws_host = "127.0.0.1"
+# WS_ACCESS_TOKEN=           # e.g. output of: openssl rand -hex 32
+
+# Control API (issue #52): disabled unless control_port is set. Loopback by
+# default; CONTROL_ACCESS_TOKEN (>=32 chars) is required when enabled.
+# control_port = 9001
+# control_host = "127.0.0.1"
+# CONTROL_ACCESS_TOKEN=      # e.g. output of: openssl rand -hex 32
 
 # ── Presentation Board (issue #47) ────────────────────────────────────────────
 # Dedicated read-only browser board; disabled unless presentation_port is set.
